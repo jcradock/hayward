@@ -1,0 +1,14 @@
+# This list is authoritative. Import existing teams before applying.
+version: 1
+organization: acme
+
+teams:
+  developers:
+    name: Developers
+    maintainers: [alice]
+    members: [bob]
+
+repositories:
+  website:
+    teams:
+      developers: write

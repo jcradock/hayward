@@ -1,0 +1,603 @@
+package access
+
+import (
+	"cmp"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+
+	"github.com/jcradock/hayward/internal/config"
+	"github.com/jcradock/hayward/internal/github"
+)
+
+type Op int
+
+const (
+	CreateTeam Op = iota
+	UpdateTeam
+	RemoveMember
+	ConvertMember
+	SetMemberRole
+	Invite
+	SetTeamMember
+	RemoveTeamMember
+	AddTeamRole
+	RemoveTeamRole
+	AddUserRole
+	RemoveUserRole
+	SetTeamRepo
+	RemoveTeamRepo
+	SetCollaborator
+	RemoveCollaborator
+	CancelRepoInvitation
+	DeleteTeam
+)
+
+type Change struct {
+	Op           Op
+	Text         string
+	Removal      bool
+	Team         string
+	User         string
+	UserID       int64
+	Repo         string
+	Permission   string
+	Teams        []string
+	InvitationID int64
+	Settings     config.Team
+}
+
+type Finding struct {
+	Kind string
+	Text string
+}
+
+type Plan struct {
+	Org        string
+	Changes    []Change
+	Waiting    []string
+	Undeclared []Finding
+	Renamed    []string
+	Blocked    []string
+}
+
+func (p *Plan) OnlyInvites() {
+	p.Changes = slices.DeleteFunc(p.Changes, func(change Change) bool { return change.Op != Invite })
+}
+
+func (p *Plan) Removals() int {
+	count := 0
+	for _, change := range p.Changes {
+		if change.Removal {
+			count++
+		}
+	}
+	return count
+}
+
+type builder struct {
+	head    *config.Org
+	live    *github.Live
+	plan    *Plan
+	users   map[string]string
+	known   map[string]bool
+	missing []string
+	held    map[string]bool
+	leaving map[string]bool
+	seats   int
+	limited bool
+}
+
+func Build(head *config.Org, live *github.Live) *Plan {
+	b := &builder{
+		head: head, live: live,
+		plan:    &Plan{Org: head.Name},
+		users:   map[string]string{},
+		known:   map[string]bool{},
+		missing: slices.Sorted(maps.Keys(live.MissingUsers)),
+		held:    map[string]bool{},
+		leaving: map[string]bool{},
+		seats:   live.Seats - live.FilledSeats,
+		limited: live.Seats > 0,
+	}
+
+	if head.Management.Members != config.Unmanaged {
+		b.members()
+	}
+	if head.Management.Teams != config.Unmanaged {
+		b.teams()
+	}
+	b.roles()
+	if head.Management.Repositories != config.Unmanaged {
+		b.repos()
+	}
+
+	slices.SortStableFunc(b.plan.Changes, func(x, y Change) int {
+		return cmp.Or(cmp.Compare(x.Op, y.Op), cmp.Compare(x.Settings.Depth, y.Settings.Depth), strings.Compare(x.Text, y.Text))
+	})
+	slices.Sort(b.plan.Waiting)
+	slices.Sort(b.plan.Renamed)
+	slices.Sort(b.plan.Blocked)
+	slices.SortFunc(b.plan.Undeclared, func(x, y Finding) int {
+		return cmp.Or(strings.Compare(x.Kind, y.Kind), strings.Compare(x.Text, y.Text))
+	})
+	return b.plan
+}
+
+func (b *builder) hold(login string) bool {
+	key := config.Key(login)
+	if len(b.missing) == 0 || b.known[key] {
+		return false
+	}
+	if !b.held[key] {
+		b.held[key] = true
+		b.blocked("%s is undeclared but may be a renamed user, so nothing is removed from them until these logins are fixed: %s", login, strings.Join(b.missing, ", "))
+	}
+	return true
+}
+
+func (b *builder) change(c Change, format string, args ...any) {
+	c.Text = fmt.Sprintf(format, args...)
+	b.plan.Changes = append(b.plan.Changes, c)
+}
+
+func (b *builder) undeclared(kind, format string, args ...any) {
+	b.plan.Undeclared = append(b.plan.Undeclared, Finding{kind, fmt.Sprintf(format, args...)})
+}
+
+func (b *builder) blocked(format string, args ...any) {
+	b.plan.Blocked = append(b.plan.Blocked, fmt.Sprintf(format, args...))
+}
+
+func (b *builder) user(login string) string {
+	if current, renamed := b.users[config.Key(login)]; renamed {
+		return current
+	}
+	return config.Key(login)
+}
+
+func (b *builder) members() {
+	byID := map[int64]string{}
+	for key, member := range b.live.Members {
+		byID[member.ID] = key
+	}
+	declared := map[string]config.Member{}
+	for key, member := range b.head.Members {
+		if current, exists := byID[member.ID]; member.ID != 0 && exists && current != key {
+			b.users[key] = current
+			b.plan.Renamed = append(b.plan.Renamed, fmt.Sprintf("user %s is now %s", member.Login, b.live.Members[current].Login))
+		}
+		declared[b.user(member.Login)] = member
+		b.known[b.user(member.Login)] = true
+	}
+	guests := map[string]bool{}
+	for _, repo := range b.head.Repos {
+		for key := range repo.Collaborators {
+			b.known[key] = true
+			guests[key] = true
+		}
+	}
+	pending := map[string]github.Invitation{}
+	for _, invitation := range b.live.Invitations {
+		key := config.Key(invitation.Login)
+		if invitation.Login == "" {
+			b.undeclared("email-only invitations", "invitation %d, sent %s", invitation.ID, invitation.CreatedAt.Format("2 Jan"))
+			continue
+		}
+		if _, wanted := declared[key]; wanted {
+			pending[key] = invitation
+			continue
+		}
+		if !b.hold(invitation.Login) {
+			b.leaving[key] = true
+			b.seats++
+			b.change(Change{Op: RemoveMember, User: invitation.Login, Removal: true}, "cancel the invitation for %s", invitation.Login)
+		}
+	}
+	for key, member := range b.live.Members {
+		if _, wanted := declared[key]; wanted {
+			continue
+		}
+		if guests[key] {
+			b.leaving[key] = true
+			b.change(Change{Op: ConvertMember, User: member.Login, Removal: true}, "make %s an outside collaborator instead of a member", member.Login)
+			continue
+		}
+		if !b.hold(member.Login) {
+			b.leaving[key] = true
+			b.seats++
+			b.change(Change{Op: RemoveMember, User: member.Login, Removal: true}, "remove %s from the organisation", member.Login)
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(declared)) {
+		member := declared[key]
+		if current, active := b.live.Members[key]; active {
+			if member.ID != 0 && member.ID != current.ID {
+				b.blocked("login %s has a different id", member.Login)
+				continue
+			}
+			if current.Admin != member.Admin {
+				b.change(Change{Op: SetMemberRole, User: current.Login, Permission: orgRole(member.Admin)}, "make %s %s (was %s)", current.Login, role(member.Admin), role(current.Admin))
+			}
+			continue
+		}
+		if invitation, waiting := pending[key]; waiting {
+			note := ""
+			if (invitation.Role == "admin") != member.Admin {
+				note = fmt.Sprintf(", invited as %s but declared %s", invitation.Role, orgRole(member.Admin))
+			}
+			b.plan.Waiting = append(b.plan.Waiting, fmt.Sprintf("%s has not accepted the invitation sent %s%s", member.Login, invitation.CreatedAt.Format("2 Jan"), note))
+			continue
+		}
+		if b.live.MissingUsers[key] {
+			b.blocked("user %s does not exist on GitHub, probably renamed or deleted", member.Login)
+			continue
+		}
+		if member.ID != 0 && member.ID != b.live.UserIDs[key] {
+			b.blocked("login %s now belongs to a different account than id %d", member.Login, member.ID)
+			continue
+		}
+		if !b.takeSeat() {
+			b.blocked("no seat left to invite %s", member.Login)
+			continue
+		}
+		var teams []string
+		for _, slug := range slices.Sorted(maps.Keys(b.head.Teams)) {
+			if slices.ContainsFunc(slices.Concat(b.head.Teams[slug].Members, b.head.Teams[slug].Maintainers), func(login string) bool { return b.user(login) == key }) {
+				teams = append(teams, slug)
+			}
+		}
+		b.change(Change{Op: Invite, User: member.Login, UserID: b.live.UserIDs[key], Permission: inviteRole(member.Admin), Teams: teams}, "invite %s as %s%s", member.Login, role(member.Admin), into(teams))
+	}
+}
+
+func (b *builder) takeSeat() bool {
+	if !b.limited {
+		return true
+	}
+	if b.seats <= 0 {
+		return false
+	}
+	b.seats--
+	return true
+}
+
+func (b *builder) teams() {
+	desired := b.head.Teams
+	for slug, team := range desired {
+		current, exists := b.live.Teams[slug]
+		if team.Notifications == "" {
+			team.Notifications = "notifications_enabled"
+		}
+		if team.Privacy == "" {
+			team.Privacy = "closed"
+		}
+		if !exists {
+			b.change(Change{Op: CreateTeam, Team: slug, Settings: team}, "create team %s", slug)
+			current = &github.Team{}
+		} else if fields := teamDifferences(team, current); len(fields) > 0 {
+			b.change(Change{Op: UpdateTeam, Team: slug, Settings: team}, "update team %s: %s", slug, strings.Join(fields, ", "))
+		}
+		b.teamMembers(slug, team, current)
+	}
+	for slug := range b.live.Teams {
+		if _, wanted := desired[slug]; wanted {
+			continue
+		}
+		b.change(Change{Op: DeleteTeam, Team: slug, Removal: true}, "delete team %s", slug)
+	}
+}
+
+func teamDifferences(want config.Team, have *github.Team) []string {
+	var fields []string
+	if want.Name != have.Name {
+		fields = append(fields, fmt.Sprintf("name %q to %q", have.Name, want.Name))
+	}
+	if have.Closed != (want.Privacy != "secret") {
+		fields = append(fields, "privacy to "+want.Privacy)
+	}
+	if want.Description != have.Description {
+		fields = append(fields, "description")
+	}
+	if want.Notifications != have.Notifications {
+		fields = append(fields, want.Notifications)
+	}
+	if have.Parent != want.Parent {
+		if want.Parent == "" {
+			fields = append(fields, "remove parent")
+		} else {
+			fields = append(fields, "parent to "+want.Parent)
+		}
+	}
+	return fields
+}
+
+func (b *builder) teamMembers(slug string, team config.Team, current *github.Team) {
+	wanted := map[string]bool{}
+	for _, login := range slices.Concat(team.Members, team.Maintainers) {
+		key := b.user(login)
+		wanted[key] = true
+		member, active := b.live.Members[key]
+		if !active {
+			if _, declared := b.head.Members[config.Key(login)]; !declared {
+				b.blocked("team %s: %s is not an organisation member", slug, login)
+			}
+			continue
+		}
+		role := "member"
+		if slices.Contains(team.Maintainers, login) {
+			role = "maintainer"
+		}
+		have, exists := current.Members[key]
+		if !exists {
+			b.change(Change{Op: SetTeamMember, Team: slug, User: member.Login, Permission: role}, "add %s to team %s", member.Login, slug)
+		} else if have.Maintainer != (role == "maintainer") {
+			b.change(Change{Op: SetTeamMember, Team: slug, User: member.Login, Permission: role}, "make %s a %s of team %s", member.Login, role, slug)
+		}
+	}
+	for key, member := range current.Members {
+		if wanted[key] || b.leaving[key] || b.hold(member.Login) {
+			continue
+		}
+		b.change(Change{Op: RemoveTeamMember, Team: slug, User: member.Login, Removal: true}, "remove %s from team %s", member.Login, slug)
+	}
+}
+
+func (b *builder) roles() {
+	for slug, team := range b.head.Teams {
+		have := b.live.TeamRoles[slug]
+		want := team.OrgRoles
+		if team.OrgRole != "" {
+			want = []string{team.OrgRole}
+		}
+		for _, name := range want {
+			if slices.Contains(have, name) {
+				continue
+			}
+			if _, exists := b.live.RoleIDs[name]; !exists {
+				b.blocked("team %s: organisation role %s does not exist", slug, name)
+				continue
+			}
+			b.change(Change{Op: AddTeamRole, Team: slug, Permission: name}, "give team %s the organisation role %s", slug, name)
+		}
+		for _, name := range have {
+			if slices.Contains(want, name) {
+				continue
+			}
+			b.change(Change{Op: RemoveTeamRole, Team: slug, Permission: name, Removal: true}, "take the organisation role %s from team %s", name, slug)
+		}
+	}
+	if b.head.Management.Members != config.Authoritative {
+		return
+	}
+	desired := map[string][]string{}
+	for _, m := range b.head.Members {
+		key := b.user(m.Login)
+		desired[key] = m.OrgRoles
+		current, active := b.live.Members[key]
+		for _, name := range m.OrgRoles {
+			if _, exists := b.live.RoleIDs[name]; !exists {
+				b.blocked("user %s: organisation role %s does not exist", m.Login, name)
+				continue
+			}
+			if active && !slices.Contains(b.live.UserRoles[current.Login], name) {
+				b.change(Change{Op: AddUserRole, User: current.Login, Permission: name}, "give user %s the organisation role %s", current.Login, name)
+			}
+		}
+	}
+	for login, names := range b.live.UserRoles {
+		if b.leaving[config.Key(login)] {
+			continue
+		}
+		for _, name := range names {
+			if slices.Contains(desired[config.Key(login)], name) {
+				continue
+			}
+			if !b.hold(login) {
+				b.change(Change{Op: RemoveUserRole, User: login, Permission: name, Removal: true}, "take the organisation role %s from user %s", name, login)
+			}
+		}
+	}
+}
+
+func (b *builder) repo(key string) string {
+	if current := b.live.RepoAliases[key]; current != "" {
+		return current
+	}
+	return key
+}
+
+func (b *builder) repos() {
+	head := map[string]config.Repo{}
+	for _, key := range slices.Sorted(maps.Keys(b.head.Repos)) {
+		repo, current := b.head.Repos[key], b.repo(key)
+		live, exists := b.live.Repos[current]
+		if !exists {
+			b.blocked("repository %s does not exist", repo.Name)
+			continue
+		}
+		if current != key {
+			if _, both := b.head.Repos[current]; both {
+				b.blocked("repository %s was renamed to %s, which is also declared", repo.Name, live.Name)
+				continue
+			}
+			b.plan.Renamed = append(b.plan.Renamed, fmt.Sprintf("repository %s is now %s", repo.Name, live.Name))
+		}
+		head[current] = repo
+	}
+	for _, key := range slices.Sorted(maps.Keys(b.live.Repos)) {
+		live := b.live.Repos[key]
+		repo, wanted := head[key]
+		start := len(b.plan.Changes)
+		b.repoTeams(key, live, repo)
+		b.repoCollaborators(key, live, repo, wanted)
+		if count := len(b.plan.Changes) - start; live.Archived && count > 0 {
+			b.plan.Changes = b.plan.Changes[:start]
+			b.blocked("repository %s is archived, so %d access changes cannot be made", live.Name, count)
+		}
+	}
+}
+
+func (b *builder) repoTeams(key string, live *github.Repo, head config.Repo) {
+	for team, want := range head.Teams {
+		if _, exists := b.live.Teams[team]; !exists {
+			if _, declared := b.head.Teams[team]; !declared {
+				b.blocked("repository %s: missing team %s", live.Name, team)
+				continue
+			}
+		}
+		have, inherited := b.teamAccess(team, key)
+		if have == want || (have != "" && have == inherited && config.Rank(want) < config.Rank(have)) {
+			continue
+		}
+		b.change(Change{Op: SetTeamRepo, Team: team, Repo: live.Name, Permission: want}, "give team %s %s on %s%s", team, want, live.Name, was(have))
+	}
+	for slug := range b.live.Teams {
+		have, inherited := b.teamAccess(slug, key)
+		_, wanted := head.Teams[slug]
+		_, declared := b.head.Teams[slug]
+		if have == "" || wanted || have == inherited || (!declared && (head.Name == "" || b.head.Management.Teams == config.Authoritative)) {
+			continue
+		}
+		if live.Archived {
+			b.undeclared("team access", "%s: team %s has %s", live.Name, slug, have)
+			continue
+		}
+		b.change(Change{Op: RemoveTeamRepo, Team: slug, Repo: live.Name, Removal: true}, "take %s on %s from team %s", have, live.Name, slug)
+	}
+}
+
+func (b *builder) teamAccess(slug, repo string) (have, inherited string) {
+	team, exists := b.live.Teams[slug]
+	if !exists {
+		return "", ""
+	}
+	if parent, exists := b.live.Teams[team.Parent]; exists {
+		inherited = parent.Repos[repo]
+	}
+	return team.Repos[repo], inherited
+}
+
+func (b *builder) levelHidden(repo string, access github.DirectAccess) bool {
+	if !access.Overall {
+		return false
+	}
+	key := config.Key(access.Login)
+	if b.live.Members[key].Admin {
+		return true
+	}
+	explains := func(permission string) bool {
+		return config.Rank(permission) >= config.Rank(access.Permission)
+	}
+	for _, name := range b.live.UserRoles[access.Login] {
+		if explains(b.live.RoleLevels[name]) {
+			return true
+		}
+	}
+	for slug, team := range b.live.Teams {
+		if _, member := team.Members[key]; !member {
+			continue
+		}
+		if explains(team.Repos[repo]) || slices.ContainsFunc(b.live.TeamRoles[slug], func(name string) bool { return explains(b.live.RoleLevels[name]) }) {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *builder) repoCollaborators(key string, live *github.Repo, head config.Repo, managed bool) {
+	invited := map[string]github.RepoInvitation{}
+	for _, invitation := range b.live.RepoInvitations[key] {
+		if invitation.Login == "" {
+			b.undeclared("email-only invitations", "invitation %d to %s, sent %s", invitation.ID, live.Name, invitation.CreatedAt.Format("2 Jan"))
+			continue
+		}
+		invited[config.Key(invitation.Login)] = invitation
+	}
+	for _, login := range slices.Sorted(maps.Keys(head.Collaborators)) {
+		want := head.Collaborators[login]
+		have, active := live.Direct[login]
+		if active && (have.Permission == want.Permission || (b.levelHidden(key, have) && config.Rank(want.Permission) < config.Rank(have.Permission))) {
+			continue
+		}
+		if !active {
+			if invitation, waiting := invited[login]; waiting {
+				note := ""
+				if invitation.Permission != want.Permission {
+					note = fmt.Sprintf(", invited with %s but declared %s", invitation.Permission, want.Permission)
+				}
+				b.plan.Waiting = append(b.plan.Waiting, fmt.Sprintf("%s has not accepted access to %s, sent %s%s", want.Login, live.Name, invitation.CreatedAt.Format("2 Jan"), note))
+				continue
+			}
+			if b.live.MissingUsers[login] {
+				b.blocked("collaborator %s on %s does not exist on GitHub, probably renamed or deleted", want.Login, live.Name)
+				continue
+			}
+		}
+		b.change(Change{Op: SetCollaborator, User: want.Login, Repo: live.Name, Permission: want.Permission}, "give collaborator %s %s on %s%s", want.Login, want.Permission, live.Name, was(have.Permission))
+	}
+	for login, have := range live.Direct {
+		if _, wanted := head.Collaborators[login]; wanted || b.leaving[login] {
+			continue
+		}
+		text := have.Permission
+		if b.levelHidden(key, have) {
+			text = "at most " + have.Permission
+		}
+		switch {
+		case !managed:
+			b.undeclared("direct access on undeclared repositories", "%s: %s has %s", live.Name, have.Login, text)
+		case live.Archived:
+			b.undeclared("direct access", "%s: %s has %s", live.Name, have.Login, text)
+		case !b.hold(have.Login):
+			b.change(Change{Op: RemoveCollaborator, User: have.Login, Repo: live.Name, Removal: true}, "take direct access to %s from %s, who has %s", live.Name, have.Login, text)
+		}
+	}
+	for login, invitation := range invited {
+		if _, wanted := head.Collaborators[login]; wanted {
+			continue
+		}
+		switch {
+		case !managed:
+			b.undeclared("invitations to undeclared repositories", "%s: %s is invited with %s", live.Name, invitation.Login, invitation.Permission)
+		case !b.hold(invitation.Login):
+			b.change(Change{Op: CancelRepoInvitation, User: invitation.Login, Repo: live.Name, InvitationID: invitation.ID, Removal: true}, "cancel the invitation for %s to %s", invitation.Login, live.Name)
+		}
+	}
+}
+
+func role(admin bool) string {
+	if admin {
+		return "an admin"
+	}
+	return "a member"
+}
+
+func orgRole(admin bool) string {
+	if admin {
+		return "admin"
+	}
+	return "member"
+}
+
+func inviteRole(admin bool) string {
+	if admin {
+		return "admin"
+	}
+	return "direct_member"
+}
+
+func was(permission string) string {
+	if permission == "" {
+		return ""
+	}
+	return " (was " + permission + ")"
+}
+
+func into(teams []string) string {
+	if len(teams) == 0 {
+		return ""
+	}
+	return ", joining " + strings.Join(teams, ", ")
+}

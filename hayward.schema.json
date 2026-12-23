@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hayward configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "organization"],
+  "properties": {
+    "version": { "const": 1 },
+    "organization": { "$ref": "#/$defs/identifier" },
+    "include": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+    "management": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "members": { "$ref": "#/$defs/mode" },
+        "teams": { "$ref": "#/$defs/mode" },
+        "repositories": { "$ref": "#/$defs/mode" }
+      }
+    },
+    "members": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/identifier" },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "org_roles": { "$ref": "#/$defs/roles" },
+          "role": { "enum": ["member", "admin"], "default": "member" },
+          "id": { "type": "integer", "minimum": 1 }
+        }
+      }
+    },
+    "teams": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/identifier" },
+      "additionalProperties": {
+        "type": "object",
+        "required": ["name"],
+        "not": { "required": ["org_roles", "org_role"] },
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "description": { "type": "string" },
+          "parent": { "$ref": "#/$defs/identifier" },
+          "privacy": { "enum": ["closed", "secret"] },
+          "notification_setting": { "enum": ["notifications_enabled", "notifications_disabled"] },
+          "org_roles": { "$ref": "#/$defs/roles" },
+          "org_role": { "type": "string" },
+          "members": { "$ref": "#/$defs/logins" },
+          "maintainers": { "$ref": "#/$defs/logins" }
+        }
+      }
+    },
+    "defaults": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repositories": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": { "teams": { "$ref": "#/$defs/grants" } }
+        }
+      }
+    },
+    "repositories": {
+      "type": "object",
+      "propertyNames": { "pattern": "^[a-zA-Z0-9_.-]+$", "not": { "enum": [".", ".."] } },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "teams": {
+            "type": "object",
+            "propertyNames": { "$ref": "#/$defs/identifier" },
+            "additionalProperties": { "anyOf": [{ "$ref": "#/$defs/permission" }, { "const": "none" }] }
+          },
+          "collaborators": { "$ref": "#/$defs/grants" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "roles": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true },
+    "mode": { "enum": ["unmanaged", "authoritative"] },
+    "identifier": { "type": "string", "pattern": "^[a-zA-Z0-9_][a-zA-Z0-9_-]*$" },
+    "logins": { "type": "array", "items": { "$ref": "#/$defs/identifier" }, "uniqueItems": true },
+    "permission": { "enum": ["read", "triage", "write", "maintain", "admin"] },
+    "grants": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/identifier" },
+      "additionalProperties": { "$ref": "#/$defs/permission" }
+    }
+  }
+}

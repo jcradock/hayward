@@ -1,0 +1,347 @@
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"maps"
+	"regexp"
+	"slices"
+	"strings"
+
+	"go.yaml.in/yaml/v4"
+)
+
+type Mode string
+
+const (
+	Authoritative Mode = "authoritative"
+	Unmanaged     Mode = "unmanaged"
+)
+
+type Management struct {
+	Members      Mode
+	Teams        Mode
+	Repositories Mode
+}
+
+var Levels = []string{"pull", "triage", "moderate", "push", "maintain", "admin"}
+
+type Org struct {
+	Name       string
+	Members    map[string]Member
+	Management Management
+	Teams      map[string]Team
+	Repos      map[string]Repo
+}
+
+type Member struct {
+	OrgRoles []string `yaml:"org_roles,omitempty"`
+	Login    string   `yaml:"-"`
+	Role     string   `yaml:"role,omitempty"`
+	ID       int64    `yaml:"id,omitempty"`
+	Admin    bool     `yaml:"-"`
+}
+
+type Team struct {
+	OrgRoles      []string `yaml:"org_roles,omitempty"`
+	Parent        string   `yaml:"parent,omitempty"`
+	Privacy       string   `yaml:"privacy,omitempty"`
+	Maintainers   []string `yaml:"maintainers,omitempty"`
+	Depth         int      `yaml:"-"`
+	Name          string   `yaml:"name"`
+	Description   string   `yaml:"description,omitempty"`
+	Notifications string   `yaml:"notification_setting,omitempty"`
+	OrgRole       string   `yaml:"org_role,omitempty"`
+	Members       []string `yaml:"members,omitempty"`
+}
+
+type Repo struct {
+	Name          string
+	Teams         map[string]string
+	Collaborators map[string]Collaborator
+}
+
+type Collaborator struct{ Login, Permission string }
+
+type grants struct {
+	Teams         map[string]string
+	Collaborators map[string]string
+}
+type fragment struct {
+	Members      map[string]Member
+	Teams        map[string]Team
+	Repositories map[string]grants
+	Defaults     struct {
+		Repositories struct{ Teams map[string]string }
+	}
+}
+type manifest struct {
+	Version      int
+	Organization string
+	Management   Management
+	Include      []string
+	Fragment     fragment `yaml:",inline"`
+}
+
+func Key(name string) string { return strings.ToLower(name) }
+
+func Rank(permission string) int { return slices.Index(Levels, permission) }
+
+func decode(root fs.FS, file string, out any) error {
+	data, err := fs.ReadFile(root, file)
+	if err != nil {
+		return err
+	}
+	return decodeBytes(data, file, out)
+}
+
+func decodeBytes(data []byte, file string, out any) error {
+	d := yaml.NewDecoder(bytes.NewReader(data))
+	d.KnownFields(true)
+	if err := d.Decode(out); err != nil {
+		return fmt.Errorf("%s: %w", file, err)
+	}
+	if err := d.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("%s: expected one YAML document", file)
+	}
+	return nil
+}
+
+var slugSeparators = regexp.MustCompile(`[^a-z0-9_]+`)
+
+func slugify(name string) string {
+	return strings.Trim(slugSeparators.ReplaceAllString(strings.ToLower(name), "-"), "-")
+}
+
+var identifier = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_-]*$`)
+var repository = regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`)
+var permissions = map[string]string{"read": "pull", "triage": "triage", "write": "push", "maintain": "maintain", "admin": "admin"}
+
+func ValidOrganization(name string) bool { return identifier.MatchString(name) }
+
+func Load(root fs.FS, file string) (*Org, error) {
+	var m manifest
+	if err := decode(root, file, &m); err != nil {
+		return nil, err
+	}
+	return m.load(root, file)
+}
+
+// ParseStandalone validates a self-contained export before it reaches stdout.
+func ParseStandalone(data []byte) (*Org, error) {
+	var m manifest
+	if err := decodeBytes(data, "import", &m); err != nil {
+		return nil, err
+	}
+	if len(m.Include) != 0 {
+		return nil, errors.New("standalone configuration cannot include files")
+	}
+	return m.load(nil, "import")
+}
+
+func (m manifest) load(root fs.FS, file string) (*Org, error) {
+	if m.Version != 1 || !ValidOrganization(m.Organization) {
+		return nil, errors.New("expected version: 1 and a valid organization")
+	}
+	o := &Org{Name: m.Organization, Management: m.Management}
+	seen := map[string]bool{file: true}
+	if err := o.merge(m.Fragment); err != nil {
+		return nil, fmt.Errorf("%s: %w", file, err)
+	}
+	for _, pattern := range m.Include {
+		if !fs.ValidPath(pattern) {
+			return nil, fmt.Errorf("invalid include %q", pattern)
+		}
+		files, err := fs.Glob(root, pattern)
+		if err != nil || len(files) == 0 {
+			return nil, fmt.Errorf("invalid or unmatched include %q", pattern)
+		}
+		for _, name := range files {
+			if seen[name] {
+				return nil, fmt.Errorf("%s included twice", name)
+			}
+			seen[name] = true
+			var f fragment
+			if err := decode(root, name, &f); err != nil {
+				return nil, err
+			}
+			if err := o.merge(f); err != nil {
+				return nil, fmt.Errorf("%s: %w", name, err)
+			}
+		}
+	}
+	for _, section := range []struct {
+		name    string
+		mode    *Mode
+		present bool
+	}{
+		{"members", &o.Management.Members, o.Members != nil},
+		{"teams", &o.Management.Teams, o.Teams != nil},
+		{"repositories", &o.Management.Repositories, o.Repos != nil},
+	} {
+		switch *section.mode {
+		case "":
+			*section.mode = Unmanaged
+			if section.present {
+				*section.mode = Authoritative
+			}
+		case Authoritative:
+			if !section.present {
+				return nil, fmt.Errorf("management.%s requires an explicit %s section", section.name, section.name)
+			}
+		case Unmanaged:
+		default:
+			return nil, fmt.Errorf("invalid management mode for %s: %q", section.name, *section.mode)
+		}
+	}
+	if err := o.validate(); err != nil {
+		return nil, err
+	}
+	if o.Management.Members == Unmanaged {
+		o.Members = nil
+	}
+	if o.Management.Teams == Unmanaged {
+		o.Teams = nil
+	}
+	if o.Management.Repositories == Unmanaged {
+		o.Repos = nil
+	}
+	return o, nil
+}
+
+func (o *Org) merge(f fragment) error {
+	if f.Members != nil && o.Members == nil {
+		o.Members = map[string]Member{}
+	}
+	if f.Teams != nil && o.Teams == nil {
+		o.Teams = map[string]Team{}
+	}
+	if f.Repositories != nil && o.Repos == nil {
+		o.Repos = map[string]Repo{}
+	}
+	for login, m := range f.Members {
+		if !identifier.MatchString(login) || m.ID < 0 || !slices.Contains([]string{"", "member", "admin"}, m.Role) {
+			return fmt.Errorf("invalid member %q or role %q", login, m.Role)
+		}
+		if _, ok := o.Members[Key(login)]; ok {
+			return fmt.Errorf("duplicate member %s", login)
+		}
+		m.Login = login
+		m.Admin = m.Role == "admin"
+		o.Members[Key(login)] = m
+	}
+	for slug, t := range f.Teams {
+		if _, ok := o.Teams[slug]; ok {
+			return fmt.Errorf("duplicate team %s", slug)
+		}
+		if !identifier.MatchString(slug) || t.Name == "" || !slices.Contains([]string{"", "closed", "secret"}, t.Privacy) || !slices.Contains([]string{"", "notifications_enabled", "notifications_disabled"}, t.Notifications) {
+			return fmt.Errorf("invalid settings for team %s", slug)
+		}
+		if expected := slugify(t.Name); expected != slug {
+			return fmt.Errorf("team %s: expected slug %q for name %q", slug, expected, t.Name)
+		}
+		o.Teams[slug] = t
+	}
+	defaults := f.Defaults.Repositories.Teams
+	for slug, v := range defaults {
+		if permissions[v] == "" || !identifier.MatchString(slug) {
+			return fmt.Errorf("invalid default for team %s", slug)
+		}
+	}
+	for name, g := range f.Repositories {
+		if !repository.MatchString(name) || name == "." || name == ".." {
+			return fmt.Errorf("invalid repository %q", name)
+		}
+		if _, ok := o.Repos[Key(name)]; ok {
+			return fmt.Errorf("duplicate repository %s", name)
+		}
+		r := Repo{Name: name, Teams: map[string]string{}, Collaborators: map[string]Collaborator{}}
+		maps.Copy(r.Teams, defaults)
+		maps.Copy(r.Teams, g.Teams)
+		for slug, v := range r.Teams {
+			if v == "none" {
+				delete(r.Teams, slug)
+				continue
+			}
+			if permissions[v] == "" || !identifier.MatchString(slug) {
+				return fmt.Errorf("%s: invalid permission or team %s: %s", name, slug, v)
+			}
+			r.Teams[slug] = permissions[v]
+		}
+		for login, v := range g.Collaborators {
+			if _, ok := r.Collaborators[Key(login)]; ok || !identifier.MatchString(login) || permissions[v] == "" {
+				return fmt.Errorf("%s: invalid or duplicate collaborator %s", name, login)
+			}
+			r.Collaborators[Key(login)] = Collaborator{login, permissions[v]}
+		}
+		o.Repos[Key(name)] = r
+	}
+	return nil
+}
+
+func validRoles(roles []string) bool {
+	seen := map[string]bool{}
+	for _, name := range roles {
+		if strings.TrimSpace(name) == "" || seen[name] {
+			return false
+		}
+		seen[name] = true
+	}
+	return true
+}
+
+func (o *Org) validate() error {
+	admin := false
+	ids := map[int64]bool{}
+	for _, m := range o.Members {
+		if !validRoles(m.OrgRoles) {
+			return fmt.Errorf("invalid or duplicate organisation role for %s", m.Login)
+		}
+		admin = admin || m.Admin
+		if m.ID != 0 && ids[m.ID] {
+			return fmt.Errorf("duplicate member id %d", m.ID)
+		}
+		ids[m.ID] = true
+	}
+	if o.Management.Members == Authoritative && !admin {
+		return errors.New("authoritative members require an admin")
+	}
+	for slug, t := range o.Teams {
+		if !validRoles(t.OrgRoles) || (t.OrgRole != "" && len(t.OrgRoles) > 0) {
+			return fmt.Errorf("team %s: invalid or conflicting organisation roles", slug)
+		}
+		seen := map[string]bool{}
+		for _, login := range slices.Concat(t.Members, t.Maintainers) {
+			if !identifier.MatchString(login) || seen[Key(login)] {
+				return fmt.Errorf("team %s: invalid or duplicate login %s", slug, login)
+			}
+			seen[Key(login)] = true
+			if _, ok := o.Members[Key(login)]; !ok && o.Management.Members == Authoritative && o.Management.Teams != Unmanaged {
+				return fmt.Errorf("team %s: undeclared member %s", slug, login)
+			}
+		}
+		for parent := t.Parent; parent != ""; {
+			p, ok := o.Teams[parent]
+			if !ok || p.Privacy == "secret" || t.Privacy == "secret" {
+				return fmt.Errorf("team %s: invalid parent %s", slug, parent)
+			}
+			t.Depth++
+			if t.Depth >= len(o.Teams) {
+				return fmt.Errorf("team %s: parent cycle", slug)
+			}
+			parent = p.Parent
+		}
+		o.Teams[slug] = t
+	}
+	for _, r := range o.Repos {
+		for slug := range r.Teams {
+			if _, ok := o.Teams[slug]; !ok && o.Management.Teams == Authoritative && o.Management.Repositories != Unmanaged {
+				return fmt.Errorf("%s: undeclared team %s", r.Name, slug)
+			}
+		}
+	}
+	return nil
+}

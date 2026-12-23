@@ -1,0 +1,210 @@
+package github
+
+import (
+	"github.com/jcradock/hayward/internal/config"
+	"strings"
+
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+)
+
+type clock struct {
+	time  time.Time
+	slept []time.Duration
+}
+
+func testClient(t *testing.T, handler http.HandlerFunc) (*Client, *clock) {
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	fake := &clock{time: time.Unix(1_000_000, 0)}
+	client := NewClient("token", 10*time.Minute, io.Discard)
+	client.BaseURL = server.URL
+	client.now = func() time.Time { return fake.time }
+	client.sleep = func(_ context.Context, d time.Duration) error {
+		fake.slept = append(fake.slept, d)
+		fake.time = fake.time.Add(d)
+		return nil
+	}
+	return client, fake
+}
+
+func TestRateLimitWaits(t *testing.T) {
+	for name, test := range map[string]struct {
+		path    string
+		respond func(http.ResponseWriter)
+		want    time.Duration
+	}{
+		"retry-after": {"/x", func(w http.ResponseWriter) {
+			w.Header().Set("Retry-After", "7")
+			w.WriteHeader(403)
+		}, 7 * time.Second},
+		"primary reset": {"/x", func(w http.ResponseWriter) {
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.Header().Set("X-RateLimit-Reset", "1000030")
+			w.WriteHeader(429)
+		}, 31 * time.Second},
+		"secondary without headers": {"/x", func(w http.ResponseWriter) {
+			w.WriteHeader(403)
+			fmt.Fprint(w, `{"message":"You have exceeded a secondary rate limit"}`)
+		}, time.Minute},
+		"graphql with status 200": {"/graphql", func(w http.ResponseWriter) {
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.Header().Set("X-RateLimit-Reset", "1000010")
+			fmt.Fprint(w, `{"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}`)
+		}, 11 * time.Second},
+		"server error": {"/graphql", func(w http.ResponseWriter) { w.WriteHeader(502) }, 2 * time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			calls := 0
+			client, fake := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
+				if calls++; calls == 1 {
+					test.respond(w)
+					return
+				}
+				fmt.Fprint(w, `{}`)
+			})
+			method := "GET"
+			if test.path == "/graphql" {
+				method = "POST"
+			}
+			if _, err := client.send(context.Background(), method, test.path, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			if calls != 2 || len(fake.slept) != 1 || fake.slept[0] != test.want {
+				t.Errorf("calls = %d, slept = %v, want %v", calls, fake.slept, test.want)
+			}
+		})
+	}
+}
+
+func TestPermissionErrorIsNotRetried(t *testing.T) {
+	calls := 0
+	client, _ := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		w.Header().Set("X-RateLimit-Remaining", "4000")
+		w.WriteHeader(403)
+		fmt.Fprint(w, `{"message":"Resource not accessible by integration"}`)
+	})
+	_, err := client.send(context.Background(), "GET", "/x", nil, nil)
+	var status *StatusError
+	if !errors.As(err, &status) || calls != 1 {
+		t.Errorf("err = %v after %d calls", err, calls)
+	}
+}
+
+func TestPostIsNotRepeatedAfterServerError(t *testing.T) {
+	calls := 0
+	client, _ := testClient(t, func(w http.ResponseWriter, _ *http.Request) { calls++; w.WriteHeader(502) })
+	if _, err := client.send(context.Background(), "POST", "/orgs/acme/invitations", nil, nil); err == nil || calls != 1 {
+		t.Errorf("err = %v after %d calls", err, calls)
+	}
+}
+
+func TestWaitBeyondMaximumStops(t *testing.T) {
+	client, fake := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "3000")
+		w.WriteHeader(429)
+	})
+	_, err := client.send(context.Background(), "GET", "/x", nil, nil)
+	var limit *RateLimitError
+	if !errors.As(err, &limit) || len(fake.slept) != 0 {
+		t.Errorf("err = %v, slept = %v", err, fake.slept)
+	}
+}
+
+func TestWritesArePaced(t *testing.T) {
+	client, fake := testClient(t, func(http.ResponseWriter, *http.Request) {})
+	start := fake.time
+	for range writesPerHour {
+		if err := client.write(context.Background(), "PUT", "/x", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, want := fake.time.Sub(start), (writesPerHour-1)*writeInterval; got != want {
+		t.Errorf("took %v, want %v", got, want)
+	}
+	var limit *RateLimitError
+	if err := client.write(context.Background(), "PUT", "/x", nil); !errors.As(err, &limit) {
+		t.Errorf("write over the hourly budget: %v", err)
+	}
+}
+
+func TestPartialGraphQLResultFails(t *testing.T) {
+	client, _ := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"data":{"organization":null},"errors":[{"message":"Resource limits exceeded"}]}`)
+	})
+	if err := client.fetchMembers(context.Background(), "acme", &Live{Members: map[string]Member{}}); err == nil {
+		t.Error("partial result was accepted")
+	}
+}
+
+func TestListFollowsPages(t *testing.T) {
+	client, _ := testClient(t, nil)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("page") == "" {
+			w.Header().Set("Link", fmt.Sprintf(`<http://%s/x?page=2>; rel="next"`, r.Host))
+			fmt.Fprint(w, `[1]`)
+			return
+		}
+		fmt.Fprint(w, `[2]`)
+	}))
+	defer server.Close()
+	client.BaseURL = server.URL
+	got, err := list[int](context.Background(), client, "/x")
+	if err != nil || len(got) != 2 {
+		t.Errorf("got %v, %v", got, err)
+	}
+}
+
+func TestResolveChecksInvitations(t *testing.T) {
+	for _, all := range []bool{false, true} {
+		var paths []string
+		client, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+			paths = append(paths, r.URL.Path)
+			fmt.Fprint(w, `[{"id":1,"permissions":"write","invitee":{"login":"zed"}},{"id":2,"expired":true,"invitee":{"login":"old"}},{"id":3,"permissions":"read","invitee":null}]`)
+		})
+		live := &Live{
+			Repos:           map[string]*Repo{"app": {Name: "app"}, "gone": {Name: "gone", Archived: true}},
+			RepoInvitations: map[string][]RepoInvitation{},
+		}
+		if err := client.Resolve(context.Background(), live, &config.Org{Name: "acme"}, all); err != nil {
+			t.Fatal(err)
+		}
+		got := strings.Join(paths, " ")
+		if want := map[bool]string{true: "/repos/acme/app/invitations"}[all]; got != want {
+			t.Errorf("all=%v requested %q, want %q", all, got, want)
+		}
+		if found := live.RepoInvitations["app"]; all && (len(found) != 2 || found[0].Permission != "push" || found[1].Login != "") {
+			t.Errorf("invitations = %v", found)
+		}
+	}
+}
+
+func TestDirectAccessWithoutSourcesIsOverall(t *testing.T) {
+	client, _ := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"data":{"organization":{"repositories":{"nodes":[{"name":"app","collaborators":{"edges":[
+			{"permission":"ADMIN","permissionSources":[],"node":{"login":"ann"}},
+			{"permission":"ADMIN","permissionSources":[{"roleName":"write","source":{"__typename":"Repository"}},{"roleName":"admin","source":{"__typename":"Team"}}],"node":{"login":"bob"}}
+		]}}]}}}}`)
+	})
+	live := &Live{Repos: map[string]*Repo{}}
+	if err := client.fetchRepos(context.Background(), "acme", live); err != nil {
+		t.Fatal(err)
+	}
+	direct := live.Repos["app"].Direct
+	if got, want := direct["ann"], (DirectAccess{Login: "ann", Permission: "admin", Overall: true}); got != want {
+		t.Errorf("ann = %+v, want %+v", got, want)
+	}
+	if got, want := direct["bob"], (DirectAccess{Login: "bob", Permission: "push"}); got != want {
+		t.Errorf("bob = %+v, want %+v", got, want)
+	}
+	if !live.OverallOnly() {
+		t.Error("OverallOnly = false")
+	}
+}

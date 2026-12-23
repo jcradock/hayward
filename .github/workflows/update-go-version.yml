@@ -1,0 +1,76 @@
+---
+name: Update Go version
+
+'on':
+  schedule:
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: update-go-version
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Move go.mod to the latest stable Go
+        id: go
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          current=$(go mod edit -json | jq -r .Go)
+          go get go@latest toolchain@none
+          latest=$(go mod edit -json | jq -r .Go)
+          echo "go.mod: $current, latest stable: $latest"
+          if [ "$current" != "$latest" ]; then
+            echo "current=$current" >> "$GITHUB_OUTPUT"
+            echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Test with the new version
+        if: steps.go.outputs.latest != ''
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          go version
+          test -z "$(gofmt -l . | tee /dev/stderr)"
+          go vet ./...
+          go test -race ./...
+
+      - name: Open pull request
+        if: steps.go.outputs.latest != ''
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03  # v8.1.4
+        with:
+          token: ${{ github.token }}
+          add-paths: |
+            go.mod
+            go.sum
+          branch: chore/update-go
+          delete-branch: true
+          title: 'chore: update Go to ${{ steps.go.outputs.latest }}'
+          commit-message: 'chore: update Go to ${{ steps.go.outputs.latest }}'
+          body: |
+            Updates Go from ${{ steps.go.outputs.current }} to ${{ steps.go.outputs.latest }}. Formatting, vet and race-enabled tests passed with the new version before this was opened.
+
+            GitHub holds CI on pull requests opened by a workflow until someone approves the run.
+          labels: dependencies
+          reviewers: jcradock

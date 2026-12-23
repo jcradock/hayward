@@ -1,0 +1,81 @@
+name: Hayward
+description: Compare a GitHub organisation with its declared access, and optionally apply it
+
+inputs:
+  token:
+    description: GitHub App installation token for the organisation
+    required: true
+  config:
+    description: Path to the configuration file
+    default: hayward.yaml
+  check-invitations:
+    description: Look for pending invitations on every repository
+    default: 'false'
+  strict:
+    description: Fail if there are changes or renames. Ignored when applying
+    default: 'false'
+  apply:
+    description: Make the changes instead of only planning them
+    default: 'false'
+  only-invites:
+    description: Only invite declared members who are neither members nor invited
+    default: 'false'
+  max-changes:
+    description: Maximum total changes per run. Empty uses the default in Hayward
+    default: ''
+  max-removals:
+    description: Most removals to apply. Empty uses the default in Hayward
+    default: ''
+
+outputs:
+  report:
+    description: Path of a file holding the output
+    value: ${{ steps.run.outputs.report }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+      with:
+        go-version-file: ${{ github.action_path }}/go.mod
+        cache: false
+
+    - id: run
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        APPLY: ${{ inputs.apply }}
+        CHECK_INVITATIONS: ${{ inputs.check-invitations }}
+        CONFIG: ${{ inputs.config }}
+        GITHUB_TOKEN: ${{ inputs.token }}
+        MAX_CHANGES: ${{ inputs.max-changes }}
+        MAX_REMOVALS: ${{ inputs.max-removals }}
+        ONLY_INVITES: ${{ inputs.only-invites }}
+        STRICT: ${{ inputs.strict }}
+      run: |
+        set -o pipefail
+        report=$(mktemp "$RUNNER_TEMP/hayward.XXXXXXXX")
+        echo "report=$report" >> "$GITHUB_OUTPUT"
+        go build -C "$ACTION_PATH" -o "$RUNNER_TEMP/hayward" .
+
+        arguments=(--only-invites="$ONLY_INVITES" --config "$CONFIG" --check-invitations="$CHECK_INVITATIONS")
+        if [ -n "$MAX_CHANGES" ]; then
+          arguments+=(--max-changes "$MAX_CHANGES")
+        fi
+        if [ -n "$MAX_REMOVALS" ]; then
+          arguments+=(--max-removals "$MAX_REMOVALS")
+        fi
+        if [ "$APPLY" = true ]; then
+          arguments+=(--apply)
+        else
+          arguments+=(--strict="$STRICT")
+        fi
+
+        code=0
+        "$RUNNER_TEMP/hayward" "${arguments[@]}" 2>&1 | tee "$report" || code=$?
+        {
+          echo '```'
+          cat "$report"
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+        exit "$code"
