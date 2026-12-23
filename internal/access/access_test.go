@@ -98,28 +98,18 @@ func TestBuild(t *testing.T) {
 		"undeclared access is removed": {func(_ *config.Org, live *github.Live) {
 			addUndeclared(live)
 		}, []string{
-			"- remove eve from the organisation", "- delete team old", "- take the organisation role all_repo_write from user zed",
+			"- remove eve from the organisation", "- delete team old",
 			"- take direct access to app from zed, who has admin", "- take push on side from team core", "! side: zed has admin",
 		}},
 		"member declared as a collaborator is converted": {func(_ *config.Org, live *github.Live) {
 			live.Members["guest"] = github.Member{Login: "guest", ID: 6}
 		}, []string{"- make guest an outside collaborator instead of a member"}},
-		"level explained by a team is not compared": {func(head *config.Org, live *github.Live) {
-			live.Repos["app"].Direct["ann"] = github.DirectAccess{Login: "ann", Permission: "push", Overall: true}
-			head.Repos["app"].Collaborators["ann"] = config.Collaborator{Login: "ann", Permission: "pull"}
-		}, nil},
-		"level above every team is direct": {func(head *config.Org, live *github.Live) {
+		"ambiguous declared grant blocks comparison": {func(head *config.Org, live *github.Live) {
+			live.Repos["app"].Direct["guest"] = github.DirectAccess{Login: "guest", Permission: "pull", Overall: true}
+		}, []string{"x repository app: cannot verify direct access for guest (classic tokens require admin:org)"}},
+		"ambiguous undeclared grant blocks removal": {func(head *config.Org, live *github.Live) {
 			live.Repos["app"].Direct["ann"] = github.DirectAccess{Login: "ann", Permission: "admin", Overall: true}
-		}, []string{"- take direct access to app from ann, who has admin"}},
-		"moderate ranks between triage and push": {func(head *config.Org, live *github.Live) {
-			live.Teams["core"].Repos["app"] = "pull"
-			head.Repos["app"].Teams["core"] = "pull"
-			live.Repos["app"].Direct["ann"] = github.DirectAccess{Login: "ann", Permission: "moderate", Overall: true}
-			live.Repos["app"].Direct["zed"] = github.DirectAccess{Login: "zed", Permission: "moderate"}
-		}, []string{"- take direct access to app from ann, who has moderate", "- take direct access to app from zed, who has moderate"}},
-		"hidden level that is not listed is removed": {func(_ *config.Org, live *github.Live) {
-			live.Repos["app"].Direct["ann"] = github.DirectAccess{Login: "ann", Permission: "push", Overall: true}
-		}, []string{"- take direct access to app from ann, who has at most push"}},
+		}, []string{"x repository app: cannot verify direct access for ann (classic tokens require admin:org)"}},
 		"possible rename holds removals": {func(head *config.Org, live *github.Live) {
 			head.Members["old"] = config.Member{Login: "old"}
 			head.Teams["core"] = config.Team{Name: "Core", Parent: "engineering", Members: []string{"ann", "old"}}
@@ -353,6 +343,32 @@ func TestRepoOnlyCorrectsTeamDrift(t *testing.T) {
 	live.Teams["extra"] = &github.Team{Slug: "extra", Repos: map[string]string{"app": "push", "other": "pull"}}
 	p := Build(head, live)
 	if len(p.Changes) != 1 || p.Changes[0].Op != RemoveTeamRepo || p.Changes[0].Team != "extra" {
+		t.Fatal(lines(p))
+	}
+}
+
+func TestRoleManagementPerEntry(t *testing.T) {
+	head, live := declared(), matching()
+	live.TeamRoles["core"] = []string{"security"}
+	live.UserRoles["ann"] = []string{"security"}
+	live.UserRoles["boss"] = []string{"security"}
+	if head.ManagesRoles() || len(Build(head, live).Changes) > 0 {
+		t.Fatal("omitted assignments must be preserved")
+	}
+	ann := head.Members["ann"]
+	ann.OrgRoles = []string{}
+	head.Members["ann"] = ann
+	if !head.ManagesRoles() {
+		t.Fatal("empty list should request role access")
+	}
+	p := Build(head, live)
+	if len(p.Changes) != 1 || p.Changes[0].Op != RemoveUserRole || p.Changes[0].User != "ann" {
+		t.Fatal(lines(p))
+	}
+	core := head.Teams["core"]
+	core.OrgRoles = []string{}
+	head.Teams["core"] = core
+	if p := Build(head, live); len(p.Changes) != 2 {
 		t.Fatal(lines(p))
 	}
 }

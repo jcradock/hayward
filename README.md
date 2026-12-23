@@ -7,12 +7,8 @@ previews changes. Only `--apply` writes to GitHub.
 ## First run
 
 With Go installed, run `go install .` from this checkout.
-Set `GITHUB_TOKEN` to a GitHub App installation token or a personal token with
-access to the target organisation. Hayward reads members, teams, invitations,
-organisation roles, repositories and collaborators even when managing a subset.
-Grant access to all relevant repositories. Applying changes also requires write
-access for the resources being managed. Keep write credentials out of untrusted
-pull request workflows.
+Set `GITHUB_TOKEN` using the [GitHub permissions](#github-permissions) below.
+`hayward --validate` runs offline and needs no token.
 
 For an existing organisation, start by importing into a **new file**.
 Shell redirection truncates an existing file even if the command fails.
@@ -25,7 +21,7 @@ hayward --apply       # Fetch current access again and make changes
 ```
 
 Import reads GitHub and writes YAML to stdout. It includes visible members,
-IDs, team hierarchies, maintainers, organisation roles, repository grants and
+IDs, team hierarchies, maintainers, repository grants and
 pending invitations with logins. Email-only invitations remain unmanaged.
 Use a token with full visibility of the organisation. If GitHub only returns
 overall collaborator permissions, retry with an organisation owner's token.
@@ -39,6 +35,70 @@ Each file targets one organisation. Use `--config path/to/hayward.yaml` to
 choose a different file. For a new organisation, see the
 [example](examples/hayward.yaml). **Declaring a section makes it authoritative.**
 Applying a partial team list can delete other teams.
+
+## GitHub permissions
+
+Import, preview and apply all start by reading the organisation's members,
+teams, invitations, repositories and collaborators. This includes
+`--strict` and `--only-invites` runs, even if some sections are unmanaged.
+Import also checks invitations on every active repository.
+
+### GitHub CLI and classic personal access tokens
+
+Start with an organisation owner's account and the usual GitHub CLI
+[OAuth scopes](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps)
+`read:org` and `repo`. Check the active account with `gh auth status`.
+The `repo` scope covers private repositories and grants write access as well.
+Hayward only writes to GitHub with `--apply`.
+
+```sh
+GITHUB_TOKEN="$(gh auth token --hostname github.com)" hayward --import --org acme
+GITHUB_TOKEN="$(gh auth token --hostname github.com)" hayward --strict
+```
+
+Two features can require the broader `admin:org` scope.
+
+- **Organisation role assignments** are optional. Use
+  `hayward --import --org acme --include-roles` to include existing assignments.
+  Hayward [reads roles](https://docs.github.com/en/rest/orgs/organization-roles#get-all-organization-roles-for-an-organization)
+  during preview and apply only if the configuration explicitly manages them.
+  The ordinary `member` and `admin` membership roles are always imported.
+- **Direct collaborator levels** can differ from [overall access](https://docs.github.com/en/rest/collaborators/collaborators#list-repository-collaborators).
+  Hayward uses GitHub's GraphQL `permissionSources` field when available.
+  If a direct grant cannot be verified, import stops without emitting YAML.
+  A preview flags ambiguous grants on managed repositories as blocked,
+  preventing apply.
+
+If you need these features, use an organisation owner's token with `admin:org`.
+To [expand your stored CLI credentials](https://cli.github.com/manual/gh_auth_refresh),
+run `gh auth refresh --hostname github.com --scopes admin:org`. This grants broad
+organisation management access and persists beyond the current command.
+
+### GitHub Apps and fine-grained personal access tokens
+
+Install the app on the target organisation or choose it as the token's resource
+owner. Select **All repositories** for an organisation-wide inventory. Use
+these permissions for the REST endpoints Hayward calls.
+
+| Scope | GitHub permission | Import and preview | Apply |
+| --- | --- | --- | --- |
+| Organisation | [Members](https://docs.github.com/en/rest/orgs/members) | Read | Read and write for members, invitations, teams and role assignments |
+| Organisation | [Custom organization roles](https://docs.github.com/en/rest/orgs/organization-roles) | Read if managing roles | Read if managing roles |
+| Repository | [Metadata](https://docs.github.com/en/rest/collaborators/collaborators) | Read | Read |
+| Repository | [Administration](https://docs.github.com/en/rest/collaborators/invitations) | Read | Read and write for [team grants](https://docs.github.com/en/rest/teams/teams#add-or-update-team-repository-permissions), collaborators and invitations |
+
+Keep the read permissions for every apply. Enable write access only for the
+operations you intend to run. Hayward assigns existing organisation roles
+through **Members** and never edits role definitions.
+
+GraphQL can still return only a collaborator's overall access level. Import
+stops if it cannot distinguish direct grants from inherited access. Retry with
+an organisation owner's token using the scopes above.
+
+In GitHub Actions, the [built-in workflow token](https://docs.github.com/en/actions/concepts/security/github_token)
+is scoped to the workflow repository. Pass a separate organisation-authorised
+token through the action's `token` input. Keep privileged tokens out of
+untrusted pull request workflows.
 
 ## Configuration
 
@@ -81,7 +141,10 @@ repositories:
   or `notifications_disabled`). Declare parents in the same
   configuration. Secret teams cannot be nested. List each login once per team.
 - Use `org_roles` on members and teams for a list of direct organisation roles.
-  A team can also use `org_role` for one role.
+  A team can also use `org_role` for one role. Omission leaves that member's
+  or team's assignments unmanaged, even if another entry specifies roles.
+  Set `org_roles: []` explicitly to remove all direct role assignments.
+  Deleting the member or team still removes its access.
 - Repository permissions are `read`, `triage`, `write`, `maintain` and `admin`.
   Reports use GitHub's API names `pull` and `push` for read and write.
   Team grants override defaults. `none` cancels a default for that repository.
@@ -117,8 +180,8 @@ management:
 ```
 
 - **Members** require at least one declared admin. Hayward can remove members,
-  cancel invitations, convert members to outside collaborators and revoke
-  undeclared organisation roles.
+  cancel invitations, convert members to outside collaborators and reconcile
+  explicitly managed organisation roles.
 - **Teams** can be deleted or reparented. Hayward also reconciles settings,
   membership and roles. Removing a member or team affects its other grants.
 - **Repositories** reconcile team grants and direct collaborators on declared
@@ -176,8 +239,8 @@ summary and returns its file path in the `report` output.
 ## Limits
 
 - A repository with more than 100 direct collaborators stops the run.
-- GitHub App tokens may only expose overall access levels. Hayward reports
-  ambiguous direct access as `at most` when team or role grants explain it.
+- GitHub App tokens may only expose overall access levels. See
+  [GitHub permissions](#github-permissions) for how this affects direct grants.
 - Seat checks require visibility of the organisation's plan.
 - Writes are spaced at least a second apart and limited to 450 per hour.
   The default rate-limit wait budget is 10 minutes. Adjust it with `--max-wait`.

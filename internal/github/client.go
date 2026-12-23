@@ -31,11 +31,12 @@ type Client struct {
 	Requests  int
 	Remaining map[string]int
 
-	http   *http.Client
-	now    func() time.Time
-	sleep  func(context.Context, time.Duration) error
-	waited time.Duration
-	writes []time.Time
+	omitPermissionSources bool
+	http                  *http.Client
+	now                   func() time.Time
+	sleep                 func(context.Context, time.Duration) error
+	waited                time.Duration
+	writes                []time.Time
 }
 
 type StatusError struct {

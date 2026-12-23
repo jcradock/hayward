@@ -35,6 +35,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	apply := flags.Bool("apply", false, "apply changes to GitHub")
 	validate := flags.Bool("validate", false, "check configuration offline")
 	importing := flags.Bool("import", false, "write existing GitHub access to stdout as YAML")
+	includeRoles := flags.Bool("include-roles", false, "import direct organisation role assignments (requires role access)")
 	org := flags.String("org", "", "organisation to import")
 	maxChanges := flags.Int("max-changes", 25, "maximum total changes per run")
 	maxWait := flags.Duration("max-wait", 10*time.Minute, "total rate limit wait")
@@ -61,7 +62,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		var bad string
 		flags.Visit(func(f *flag.Flag) {
 			switch f.Name {
-			case "import", "org", "max-wait":
+			case "import", "org", "max-wait", "include-roles":
 			default:
 				bad = f.Name
 			}
@@ -73,12 +74,15 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			return errors.New("GITHUB_TOKEN is required")
 		}
 		client := github.NewClient(token, *maxWait, os.Stderr)
-		live, err := client.Fetch(ctx, *org)
+		live, err := client.Fetch(ctx, *org, *includeRoles)
 		if err != nil {
 			return err
 		}
 		if err := client.Resolve(ctx, live, &config.Org{Name: *org}, true); err != nil {
 			return err
+		}
+		if !*includeRoles {
+			fmt.Fprintln(os.Stderr, "Organisation role assignments are unmanaged. Use --include-roles to import them.")
 		}
 		data, err := access.Import(*org, live)
 		if err != nil {
@@ -86,6 +90,9 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		}
 		_, err = out.Write(data)
 		return err
+	}
+	if *includeRoles {
+		return errors.New("--include-roles requires --import")
 	}
 	if *org != "" {
 		return errors.New("--org is only used with --import")
@@ -112,7 +119,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	}
 	client := github.NewClient(token, *maxWait, os.Stderr)
 	started := time.Now()
-	live, err := client.Fetch(ctx, head.Name)
+	live, err := client.Fetch(ctx, head.Name, head.ManagesRoles())
 	if err != nil {
 		return err
 	}

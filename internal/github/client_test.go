@@ -204,7 +204,48 @@ func TestDirectAccessWithoutSourcesIsOverall(t *testing.T) {
 	if got, want := direct["bob"], (DirectAccess{Login: "bob", Permission: "push"}); got != want {
 		t.Errorf("bob = %+v, want %+v", got, want)
 	}
-	if !live.OverallOnly() {
-		t.Error("OverallOnly = false")
+
+}
+
+func TestPermissionSourceSelection(t *testing.T) {
+	for _, tc := range []struct {
+		scopes string
+		retry  bool
+		want   string
+	}{
+		{"read:org, repo", false, "-"}, {"repo, admin:org", false, "+"}, {"", false, "+"}, {"", true, "+-"},
+	} {
+		var queries strings.Builder
+		client, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/orgs/acme":
+				w.Header().Set("X-OAuth-Scopes", tc.scopes)
+				io.WriteString(w, "{}")
+			case "/graphql":
+				body, _ := io.ReadAll(r.Body)
+				if strings.Contains(string(body), "permissionSources") {
+					queries.WriteString("+")
+					if tc.retry {
+						io.WriteString(w, `{"errors":[{"message":"permissionSources requires admin:org"}]}`)
+						return
+					}
+				} else {
+					queries.WriteString("-")
+				}
+				io.WriteString(w, `{"data":{"organization":{"repositories":{"nodes":[]}}}}`)
+			default:
+				t.Errorf("unexpected request %s", r.URL.Path)
+			}
+		})
+		live := &Live{}
+		if err := client.fetchSeats(t.Context(), "acme", live); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.fetchRepos(t.Context(), "acme", live); err != nil {
+			t.Fatal(err)
+		}
+		if got := queries.String(); got != tc.want {
+			t.Errorf("%+v: got %s", tc, got)
+		}
 	}
 }

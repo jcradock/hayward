@@ -1,0 +1,168 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+
+	"go.yaml.in/yaml/v4"
+)
+
+// Exercise the actual CLI with an isolated transport. Report unexpected calls
+// even if a future client swallows the error or retries with less access.
+func TestLeastPrivilegeCLI(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("GITHUB_TOKEN", "fake-token")
+	old := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = old })
+	var mode string
+	var drift bool
+	http.DefaultTransport = fakeTransport(func(r *http.Request) (*http.Response, error) {
+		deny := func(reason string) (*http.Response, error) {
+			t.Errorf("%s permission regression: %s (%s %s). Keep default reads within read:org + repo and gate writes behind --apply.", mode, reason, r.Method, r.URL.Path)
+			return &http.Response{StatusCode: 403, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{}"))}, nil
+		}
+		if mode == "validate" {
+			return deny("offline validation contacted GitHub")
+		}
+		if r.URL.Scheme != "https" || r.URL.Host != "api.github.com" {
+			return deny("unexpected destination")
+		}
+		var body string
+		switch r.Method + " " + r.URL.Path {
+		case "GET /orgs/acme":
+			body = `{"plan":{"name":"free"}}`
+		case "GET /orgs/acme/invitations", "GET /repos/acme/app/invitations":
+			body = "[]"
+		case "POST /graphql":
+			var payload struct{ Query string }
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				return deny("invalid GraphQL payload")
+			}
+			if err := checkReadQuery(payload.Query); err != nil {
+				return deny(err.Error())
+			}
+			members := `{"role":"ADMIN","node":{"login":"alice","databaseId":1}}`
+			if drift {
+				members += `,{"role":"MEMBER","node":{"login":"unexpected","databaseId":2}}`
+			}
+			body = fmt.Sprintf(`{"data":{"organization":{
+ "membersWithRole":{"edges":[%s]},
+ "teams":{"nodes":[]},
+ "repositories":{"nodes":[{"name":"app","collaborators":{"edges":[]}}]}
+ }}}`, members)
+		default:
+			return deny("unreviewed endpoint or write")
+		}
+		headers := make(http.Header)
+		headers.Set("X-OAuth-Scopes", "read:org, repo")
+		return &http.Response{StatusCode: 200, Header: headers, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	mode = "import"
+	var export strings.Builder
+	if err := run(t.Context(), []string{"--import", "--org", "acme"}, &export); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(export.String(), "alice:") || !strings.Contains(export.String(), "app:") {
+		t.Fatalf("incomplete import: %s", export.String())
+	}
+	if err := os.WriteFile("hayward.yaml", []byte(export.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mode = "validate"
+	if err := run(t.Context(), []string{"--validate"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	mode = "strict preview"
+	if err := run(t.Context(), []string{"--strict", "--check-invitations"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	mode = "preview with drift"
+	drift = true
+	var preview strings.Builder
+	if err := run(t.Context(), nil, &preview); err != nil || !strings.Contains(preview.String(), "remove unexpected") {
+		t.Fatalf("expected a proposed removal, got %v, %s", err, preview.String())
+	}
+}
+
+// This is a review list for Hayward's fixed GraphQL queries, not a general
+// GraphQL parser. New identifiers require checking the scopes they need.
+func checkReadQuery(query string) error {
+	const reviewed = `query org String after organization login membersWithRole first
+ pageInfo hasNextPage endCursor edges role node databaseId teams nodes slug name
+ description privacy notificationSetting parentTeam members membership IMMEDIATE
+ repositories permission isArchived collaborators affiliation DIRECT`
+	names := regexp.MustCompile(`[_A-Za-z][_0-9A-Za-z]*`).FindAllString(query, -1)
+	if len(names) == 0 || names[0] != "query" {
+		return fmt.Errorf("expected a GraphQL query")
+	}
+	allowed := strings.Fields(reviewed)
+	for _, name := range names {
+		if !slices.Contains(allowed, name) {
+			return fmt.Errorf("unreviewed GraphQL identifier %q", name)
+		}
+	}
+	return nil
+}
+
+func TestLeastPrivilegeWorkflows(t *testing.T) {
+	// Only the dependency updater needs to push a branch and open a PR.
+	paths, err := filepath.Glob(".github/workflows/*")
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("cannot find workflows: %v", err)
+	}
+	for _, path := range paths {
+		if !strings.HasSuffix(path, ".yml") && !strings.HasSuffix(path, ".yaml") {
+			continue
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var workflow struct {
+			Permissions map[string]string
+			Jobs        map[string]struct{ Permissions map[string]string }
+		}
+		if err := yaml.Unmarshal(data, &workflow); err != nil {
+			t.Errorf("%s: use explicit permission maps: %v", path, err)
+			continue
+		}
+		if workflow.Permissions == nil || len(workflow.Permissions) != 0 {
+			t.Errorf("%s: set workflow permissions to {} and grant only what each job needs", path)
+		}
+		for job, spec := range workflow.Jobs {
+			for scope, level := range spec.Permissions {
+				if level == "none" || scope == "contents" && level == "read" {
+					continue
+				}
+				if filepath.Base(path) == "update-go-version.yml" && job == "update" && (scope == "contents" || scope == "pull-requests") && level == "write" {
+					continue
+				}
+				t.Errorf("%s job %s: unexpected token permission %s: %s. Review why this job needs additional access.", path, job, scope, level)
+			}
+		}
+	}
+}
+
+func TestLeastPrivilegeAction(t *testing.T) {
+	data, err := os.ReadFile("action.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var action struct {
+		Inputs map[string]struct{ Default string }
+	}
+	if err := yaml.Unmarshal(data, &action); err != nil {
+		t.Fatal(err)
+	}
+	if action.Inputs["apply"].Default != "false" {
+		t.Error("action.yml must default to a preview. Set inputs.apply.default to 'false'.")
+	}
+}

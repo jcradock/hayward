@@ -2,7 +2,7 @@ package access
 
 import (
 	"bytes"
-	"errors"
+
 	"fmt"
 	"slices"
 
@@ -30,9 +30,7 @@ func publicPermission(level string) string {
 
 // Import emits only configurations that reproduce the observed access without writes.
 func Import(org string, live *github.Live) ([]byte, error) {
-	if live.OverallOnly() {
-		return nil, errors.New("cannot distinguish direct from overall permissions, retry with an organisation owner's token")
-	}
+
 	doc := struct {
 		Version      int
 		Organization string
@@ -63,6 +61,9 @@ func Import(org string, live *github.Live) ([]byte, error) {
 	for key, repo := range live.Repos {
 		r := importedRepo{Teams: map[string]string{}, Collaborators: map[string]string{}}
 		for _, a := range repo.Direct {
+			if a.Overall {
+				return nil, fmt.Errorf("repository %s: cannot verify direct access for %s, retry with an organisation owner token (admin:org for classic tokens)", repo.Name, a.Login)
+			}
 			r.Collaborators[a.Login] = publicPermission(a.Permission)
 		}
 		for _, inv := range live.RepoInvitations[key] {

@@ -21,12 +21,15 @@ func TestCLI(t *testing.T) {
 	}
 	old := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = old })
-	writes, requests := 0, 0
+	writes, requests, roleReads := 0, 0, 0
 	http.DefaultTransport = fakeTransport(func(r *http.Request) (*http.Response, error) {
 		requests++
 		body := "{}"
 		switch r.Method + " " + r.URL.Path {
-		case "GET /orgs/acme", "GET /orgs/acme/organization-roles":
+		case "GET /orgs/acme":
+		case "GET /orgs/acme/organization-roles":
+			roleReads++
+			return &http.Response{StatusCode: 404, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{}"))}, nil
 		case "GET /orgs/acme/invitations":
 			body = "[]"
 		case "POST /graphql":
@@ -56,6 +59,13 @@ func TestCLI(t *testing.T) {
 	}
 	if err := run(ctx, []string{"--config", "export.yaml", "--strict"}, io.Discard); err != nil || writes != 0 {
 		t.Fatalf("import did not round trip: %v, %d writes, %s", err, writes, output.String())
+	}
+	if roleReads != 0 {
+		t.Fatal("ordinary import or preview requested roles")
+	}
+	output.Reset()
+	if err := run(ctx, []string{"--import", "--org", "acme", "--include-roles"}, &output); err == nil || roleReads == 0 || output.Len() != 0 {
+		t.Fatalf("expected role failure without YAML: %v", err)
 	}
 	for _, tc := range []struct {
 		args   string

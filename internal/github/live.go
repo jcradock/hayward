@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,7 +19,6 @@ type Live struct {
 	Teams           map[string]*Team
 	Repos           map[string]*Repo
 	RoleIDs         map[string]int64
-	RoleLevels      map[string]string
 	TeamRoles       map[string][]string
 	UserRoles       map[string][]string
 	RepoAliases     map[string]string
@@ -69,17 +69,6 @@ type DirectAccess struct {
 	Overall    bool
 }
 
-func (l *Live) OverallOnly() bool {
-	for _, repo := range l.Repos {
-		for _, access := range repo.Direct {
-			if access.Overall {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 type RepoInvitation struct {
 	ID         int64
 	Login      string
@@ -116,13 +105,12 @@ type repoPage struct {
 const teamMembersFields = `pageInfo{hasNextPage endCursor} edges{role node{login databaseId}}`
 const teamReposFields = `pageInfo{hasNextPage endCursor} edges{permission node{name}}`
 
-func (c *Client) Fetch(ctx context.Context, org string) (*Live, error) {
+func (c *Client) Fetch(ctx context.Context, org string, includeRoles bool) (*Live, error) {
 	live := &Live{
 		Members:         map[string]Member{},
 		Teams:           map[string]*Team{},
 		Repos:           map[string]*Repo{},
 		RoleIDs:         map[string]int64{},
-		RoleLevels:      map[string]string{},
 		TeamRoles:       map[string][]string{},
 		UserRoles:       map[string][]string{},
 		RepoAliases:     map[string]string{},
@@ -131,11 +119,19 @@ func (c *Client) Fetch(ctx context.Context, org string) (*Live, error) {
 		RepoInvitations: map[string][]RepoInvitation{},
 	}
 	for _, step := range []func(context.Context, string, *Live) error{
-		c.fetchSeats, c.fetchMembers, c.fetchInvitations, c.fetchTeams, c.fetchRoles, c.fetchRepos,
+		c.fetchSeats, c.fetchMembers, c.fetchInvitations, c.fetchTeams,
 	} {
 		if err := step(ctx, org, live); err != nil {
 			return nil, err
 		}
+	}
+	if includeRoles {
+		if err := c.fetchRoles(ctx, org, live); err != nil {
+			return nil, fmt.Errorf("cannot read organisation roles (classic tokens require admin:org): %w", err)
+		}
+	}
+	if err := c.fetchRepos(ctx, org, live); err != nil {
+		return nil, err
 	}
 	return live, nil
 }
@@ -148,9 +144,13 @@ func (c *Client) fetchSeats(ctx context.Context, org string, live *Live) error {
 			Filled int    `json:"filled_seats"`
 		} `json:"plan"`
 	}
-	if _, err := c.send(ctx, "GET", "/orgs/"+org, nil, &result); err != nil {
+	headers, err := c.send(ctx, "GET", "/orgs/"+org, nil, &result)
+	if err != nil {
 		return err
 	}
+	// Classic tokens advertise their scopes. App tokens may omit the header.
+	scopes := headers.Get("X-OAuth-Scopes")
+	c.omitPermissionSources = scopes != "" && !slices.Contains(strings.Fields(strings.ReplaceAll(scopes, ",", " ")), "admin:org")
 	if result.Plan == nil {
 		fmt.Fprintln(c.Log, "this token cannot read the plan, so seats are not checked")
 	} else if result.Plan.Name != "free" {
@@ -273,9 +273,8 @@ func (c *Client) fillTeam(ctx context.Context, org string, team *Team, members m
 func (c *Client) fetchRoles(ctx context.Context, org string, live *Live) error {
 	var result struct {
 		Roles []struct {
-			ID       int64  `json:"id"`
-			Name     string `json:"name"`
-			BaseRole string `json:"base_role"`
+			ID   int64  `json:"id"`
+			Name string `json:"name"`
 		} `json:"roles"`
 	}
 	base := "/orgs/" + org + "/organization-roles"
@@ -284,7 +283,7 @@ func (c *Client) fetchRoles(ctx context.Context, org string, live *Live) error {
 	}
 	for _, role := range result.Roles {
 		live.RoleIDs[role.Name] = role.ID
-		live.RoleLevels[role.Name] = permission(role.BaseRole)
+
 		teams, err := list[struct {
 			Slug       string `json:"slug"`
 			Assignment string `json:"assignment"`
@@ -314,6 +313,11 @@ func (c *Client) fetchRoles(ctx context.Context, org string, live *Live) error {
 }
 
 func (c *Client) fetchRepos(ctx context.Context, org string, live *Live) error {
+	const sources = "permissionSources{roleName source{__typename}}"
+	repoQuery := `query($org:String!,$after:String){organization(login:$org){repositories(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{name isArchived collaborators(affiliation:DIRECT,first:100){pageInfo{hasNextPage} edges{permission ` + sources + ` node{login databaseId}}}}}}}`
+	if c.omitPermissionSources {
+		repoQuery = strings.Replace(repoQuery, sources, "", 1)
+	}
 	for cursor := (*string)(nil); ; {
 		result, err := query[struct {
 			Organization struct {
@@ -338,9 +342,14 @@ func (c *Client) fetchRepos(ctx context.Context, org string, live *Live) error {
 					}
 				}
 			}
-		}](ctx, c, `query($org:String!,$after:String){organization(login:$org){repositories(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{name isArchived collaborators(affiliation:DIRECT,first:100){pageInfo{hasNextPage} edges{permission permissionSources{roleName source{__typename}} node{login databaseId}}}}}}}`,
+		}](ctx, c, repoQuery,
 			map[string]any{"org": org, "after": cursor})
 		if err != nil {
+			// Only retry a denial specific to this optional GraphQL field.
+			if strings.Contains(repoQuery, sources) && strings.Contains(err.Error(), "permissionSources") && strings.Contains(err.Error(), "admin:org") {
+				repoQuery = strings.Replace(repoQuery, sources, "", 1)
+				continue
+			}
 			return fmt.Errorf("repositories: %w", err)
 		}
 		for _, node := range result.Organization.Repositories.Nodes {

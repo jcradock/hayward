@@ -73,3 +73,17 @@ func TestRejects(t *testing.T) {
 		t.Error("accepted duplicate repository")
 	}
 }
+
+func TestExplicitRoleOptIn(t *testing.T) {
+	for body, want := range map[string]bool{
+		"members: {alice: {role: admin}}":                 false,
+		"members: {alice: {role: admin, org_roles: []}}":  true,
+		"teams: {core: {name: Core, org_role: security}}": true,
+		"teams: {core: {name: Core, org_roles: []}}":      true,
+	} {
+		o, err := load(body, nil)
+		if err != nil || o.ManagesRoles() != want {
+			t.Errorf("%s: %+v %v", body, o, err)
+		}
+	}
+}

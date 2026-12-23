@@ -345,3 +345,18 @@ func (o *Org) validate() error {
 	}
 	return nil
 }
+
+// An omitted role list leaves assignments alone. An explicit [] clears them.
+func (o *Org) ManagesRoles() bool {
+	for _, m := range o.Members {
+		if m.OrgRoles != nil {
+			return true
+		}
+	}
+	for _, t := range o.Teams {
+		if t.OrgRoles != nil || t.OrgRole != "" {
+			return true
+		}
+	}
+	return false
+}

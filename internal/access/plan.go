@@ -351,6 +351,9 @@ func (b *builder) roles() {
 		if team.OrgRole != "" {
 			want = []string{team.OrgRole}
 		}
+		if want == nil {
+			continue
+		}
 		for _, name := range want {
 			if slices.Contains(have, name) {
 				continue
@@ -387,7 +390,7 @@ func (b *builder) roles() {
 		}
 	}
 	for login, names := range b.live.UserRoles {
-		if b.leaving[config.Key(login)] {
+		if b.leaving[config.Key(login)] || desired[config.Key(login)] == nil {
 			continue
 		}
 		for _, name := range names {
@@ -479,33 +482,6 @@ func (b *builder) teamAccess(slug, repo string) (have, inherited string) {
 	return team.Repos[repo], inherited
 }
 
-func (b *builder) levelHidden(repo string, access github.DirectAccess) bool {
-	if !access.Overall {
-		return false
-	}
-	key := config.Key(access.Login)
-	if b.live.Members[key].Admin {
-		return true
-	}
-	explains := func(permission string) bool {
-		return config.Rank(permission) >= config.Rank(access.Permission)
-	}
-	for _, name := range b.live.UserRoles[access.Login] {
-		if explains(b.live.RoleLevels[name]) {
-			return true
-		}
-	}
-	for slug, team := range b.live.Teams {
-		if _, member := team.Members[key]; !member {
-			continue
-		}
-		if explains(team.Repos[repo]) || slices.ContainsFunc(b.live.TeamRoles[slug], func(name string) bool { return explains(b.live.RoleLevels[name]) }) {
-			return true
-		}
-	}
-	return false
-}
-
 func (b *builder) repoCollaborators(key string, live *github.Repo, head config.Repo, managed bool) {
 	invited := map[string]github.RepoInvitation{}
 	for _, invitation := range b.live.RepoInvitations[key] {
@@ -518,7 +494,7 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 	for _, login := range slices.Sorted(maps.Keys(head.Collaborators)) {
 		want := head.Collaborators[login]
 		have, active := live.Direct[login]
-		if active && (have.Permission == want.Permission || (b.levelHidden(key, have) && config.Rank(want.Permission) < config.Rank(have.Permission))) {
+		if active && (have.Overall || have.Permission == want.Permission) {
 			continue
 		}
 		if !active {
@@ -538,11 +514,15 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 		b.change(Change{Op: SetCollaborator, User: want.Login, Repo: live.Name, Permission: want.Permission}, "give collaborator %s %s on %s%s", want.Login, want.Permission, live.Name, was(have.Permission))
 	}
 	for login, have := range live.Direct {
+		if managed && have.Overall {
+			b.blocked("repository %s: cannot verify direct access for %s (classic tokens require admin:org)", live.Name, have.Login)
+			continue
+		}
 		if _, wanted := head.Collaborators[login]; wanted || b.leaving[login] {
 			continue
 		}
 		text := have.Permission
-		if b.levelHidden(key, have) {
+		if have.Overall {
 			text = "at most " + have.Permission
 		}
 		switch {
