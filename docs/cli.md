@@ -88,11 +88,13 @@ Top-level fields are stable `snake_case`, deterministic for a given plan and out
 - `strict` (boolean): Whether `--strict` was set.
 - `only_invites` (boolean): Whether `--only-invites` was set.
 - `limits` (object): `max_changes`, `max_removals`, `changes`, `removals`, `exceeded`, and optional `error`.
+  - `limits.removals` counts every planned change with `removal: true` (matching `Plan.Removals()` and `--max-removals`). This can be higher than `summary.removals` when a privilege-reducing modification (such as a role downgrade with `kind: "modification"` and `removal: true`) counts against `--max-removals`.
 - `summary` (object): `total_changes`, `additions`, `modifications`, `removals`, `risky`, `blocked`, `renamed`, `waiting`, `undeclared`, and `in_sync`.
+  - `summary.additions`, `summary.modifications`, and `summary.removals` partition `summary.total_changes` by semantic `kind` (`"addition"`, `"modification"`, `"removal"`).
 - `changes` (array): Ordered list of planned changes:
   - `op` (string): Stable operation name (`create_team`, `update_team`, `remove_member`, `convert_member`, `set_member_role`, `invite`, `set_team_member`, `remove_team_member`, `add_team_role`, `remove_team_role`, `add_user_role`, `remove_user_role`, `set_team_repo`, `remove_team_repo`, `set_collaborator`, `remove_collaborator`, `cancel_repo_invitation`, `delete_team`).
   - `kind` (string): `"addition"`, `"modification"`, or `"removal"`.
-  - `removal` (boolean): Whether the change counts toward `--max-removals`.
+  - `removal` (boolean): Whether the change counts toward `--max-removals` (`limits.removals`).
   - `risky` (boolean): Whether the change is flagged as high-impact.
   - `risk_reason` (string, omitted when not risky): Short reason for the risk flag.
   - `text` (string): Human-readable description of the operation.
@@ -102,8 +104,8 @@ Top-level fields are stable `snake_case`, deterministic for a given plan and out
 - `waiting` (array of strings): Pending invitations waiting to be accepted.
 - `undeclared` (array of objects): All undeclared access findings (`kind`, `text`), regardless of `--all`.
 - `apply` (object, omitted in preview mode, present when `--apply` is set):
-  - `attempted` (boolean): `true` if apply began writing, `false` if skipped (no changes, blockers, or limit exceeded).
-  - `applied`, `failed`, `skipped` (integers): Per-change outcome counts.
+  - `attempted` (boolean): `true` once at least one write operation is attempted; `false` if apply stopped during preflight (no changes, blockers, exceeded limits, or preflight budget/policy refusals) before any write started.
+  - `applied`, `failed`, `skipped` (integers): Per-change outcome counts. A write that hits a rate-limit stop or fails mid-flight is recorded as `"failed"` with its `error`, while later untouched changes remain `"skipped"`.
   - `error` (string, omitted on success): Combined apply error message.
   - `results` (array): Per-change outcomes with `op`, `kind`, `risky`, optional `risk_reason`, `text`, `status` (`"applied"`, `"failed"`, or `"skipped"`), and optional `error`.
 

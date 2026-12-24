@@ -1,11 +1,9 @@
 package access
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"io"
-	"strings"
 
 	"github.com/jcradock/hayward/internal/github"
 )
@@ -118,8 +116,8 @@ func BuildJSONReport(plan *Plan, opts JSONOptions, apply *JSONApply, runErr erro
 	limits := JSONLimits{
 		MaxChanges:  opts.Limits.Changes,
 		MaxRemovals: opts.Limits.Removals,
-		Changes:     summary.TotalChanges,
-		Removals:    summary.Removals,
+		Changes:     len(plan.Changes),
+		Removals:    plan.Removals(),
 		Exceeded:    limitErr != nil,
 	}
 	if limitErr != nil {
@@ -231,57 +229,43 @@ func SkippedApplyReport(plan *Plan, err error) *JSONApply {
 	return report
 }
 
-// ApplyWithReport runs Apply without writing plain text to stdout and returns
-// a structured JSONApply report alongside the apply error.
-func ApplyWithReport(ctx context.Context, client *github.Client, plan *Plan, live *github.Live, limits Limits) (*JSONApply, error) {
-	var buf bytes.Buffer
-	err := Apply(ctx, client, plan, live, limits, &buf)
+type applyObserver interface {
+	recordRefusal(index int, err error)
+	recordApply(index int, applied bool, err error)
+}
 
-	var joined []error
+type applyRecorder struct {
+	report *JSONApply
+}
+
+func (r *applyRecorder) Write(p []byte) (int, error) { return len(p), nil }
+
+func (r *applyRecorder) recordRefusal(index int, err error) {
+	// The operation was skipped locally, before any write to GitHub.
+	r.report.Results[index].Error = err.Error()
+}
+
+func (r *applyRecorder) recordApply(index int, applied bool, err error) {
+	r.report.Attempted = true
+	if applied {
+		r.report.Results[index].Status = "applied"
+		r.report.Applied++
+		r.report.Skipped--
+		return
+	}
+	r.report.Results[index].Status = "failed"
 	if err != nil {
-		if multi, ok := err.(interface{ Unwrap() []error }); ok {
-			joined = multi.Unwrap()
-		} else {
-			joined = []error{err}
-		}
+		r.report.Results[index].Error = err.Error()
 	}
+	r.report.Failed++
+	r.report.Skipped--
+}
 
-	report := &JSONApply{
-		Attempted: true,
-		Results:   make([]JSONApplyResult, 0, len(plan.Changes)),
-	}
-	remaining := buf.String()
-	failIdx := 0
-	for _, change := range plan.Changes {
-		cl := Classify(change)
-		res := JSONApplyResult{
-			Op:         change.Op.String(),
-			Kind:       cl.Kind,
-			Risky:      cl.Risky,
-			RiskReason: cl.RiskReason,
-			Text:       change.Text,
-		}
-		donePrefix := "  done: " + change.Text + "\n"
-		failPrefix := "  failed: " + change.Text + "\n"
-		switch {
-		case strings.HasPrefix(remaining, donePrefix):
-			remaining = remaining[len(donePrefix):]
-			res.Status = "applied"
-			report.Applied++
-		case strings.HasPrefix(remaining, failPrefix):
-			remaining = remaining[len(failPrefix):]
-			res.Status = "failed"
-			if failIdx < len(joined) {
-				res.Error = strings.TrimPrefix(joined[failIdx].Error(), change.Text+": ")
-				failIdx++
-			}
-			report.Failed++
-		default:
-			res.Status = "skipped"
-			report.Skipped++
-		}
-		report.Results = append(report.Results, res)
-	}
+// ApplyWithReport runs Apply without writing plain text to stdout and returns
+// structured per-change outcomes directly from the apply loop alongside any error.
+func ApplyWithReport(ctx context.Context, client *github.Client, plan *Plan, live *github.Live, limits Limits) (*JSONApply, error) {
+	report := SkippedApplyReport(plan, nil)
+	err := Apply(ctx, client, plan, live, limits, &applyRecorder{report: report})
 	if err != nil {
 		report.Error = err.Error()
 	}

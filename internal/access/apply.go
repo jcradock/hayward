@@ -41,26 +41,39 @@ func Apply(ctx context.Context, client *github.Client, plan *Plan, live *github.
 	for slug, team := range live.Teams {
 		a.teams[slug] = team.ID
 	}
+	observer, _ := out.(applyObserver)
 	var failures []error
 	for i, change := range plan.Changes {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return errors.Join(append(failures, fmt.Errorf("stopped with %d of %d changes left: %w", len(plan.Changes)-i, len(plan.Changes), ctxErr))...)
+		}
 		if owners.wouldRemoveLastOwner(change) {
 			err := fmt.Errorf("refused to %s: would leave no active organisation owner", changeLabel(change))
+			if observer != nil {
+				observer.recordRefusal(i, err)
+			}
 			failures = append(failures, err)
 			fmt.Fprintf(out, "  refused: %s\n", changeLabel(change))
 			continue
 		}
 		err := a.apply(ctx, change)
-		var limit *github.RateLimitError
-		if errors.As(err, &limit) || ctx.Err() != nil {
-			return errors.Join(append(failures, fmt.Errorf("stopped with %d of %d changes left: %w", len(plan.Changes)-i, len(plan.Changes), err))...)
-		}
 		if err != nil {
 			owners.applyAttemptFailure(change)
+			if observer != nil {
+				observer.recordApply(i, false, err)
+			}
+			var limit *github.RateLimitError
+			if errors.As(err, &limit) || ctx.Err() != nil {
+				return errors.Join(append(failures, fmt.Errorf("stopped with %d of %d changes left: %w", len(plan.Changes)-i, len(plan.Changes), err))...)
+			}
 			failures = append(failures, fmt.Errorf("%s: %w", change.Text, err))
 			fmt.Fprintf(out, "  failed: %s\n", change.Text)
 			continue
 		}
 		owners.applySuccess(change)
+		if observer != nil {
+			observer.recordApply(i, true, nil)
+		}
 		fmt.Fprintf(out, "  done: %s\n", change.Text)
 	}
 	return errors.Join(failures...)
