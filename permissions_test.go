@@ -113,7 +113,8 @@ func checkReadQuery(query string) error {
 }
 
 func TestLeastPrivilegeWorkflows(t *testing.T) {
-	// Only the dependency updater needs to push a branch and open a PR.
+	// Only the dependency updater needs PR writes; the release workflow
+	// separates release uploads from provenance attestations.
 	paths, err := filepath.Glob(".github/workflows/*")
 	if err != nil || len(paths) == 0 {
 		t.Fatalf("cannot find workflows: %v", err)
@@ -143,6 +144,12 @@ func TestLeastPrivilegeWorkflows(t *testing.T) {
 					continue
 				}
 				if filepath.Base(path) == "update-go-version.yml" && job == "update" && (scope == "contents" || scope == "pull-requests") && level == "write" {
+					continue
+				}
+				if filepath.Base(path) == "release.yml" && job == "release" && scope == "contents" && level == "write" {
+					continue
+				}
+				if filepath.Base(path) == "release.yml" && job == "attest" && (scope == "id-token" || scope == "attestations") && level == "write" {
 					continue
 				}
 				t.Errorf("%s job %s: unexpected token permission %s: %s. Review why this job needs additional access.", path, job, scope, level)
