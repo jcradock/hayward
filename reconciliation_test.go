@@ -1023,8 +1023,9 @@ repositories:
 	}, http.StatusBadGateway, nil, `{"message":"temporary upstream failure"}`)
 
 	sim.resetLog()
-	if _, err := runCLIErr(t, "--apply"); !strings.Contains(err.Error(), "502") || !strings.Contains(err.Error(), "team deploy was not created") {
-		t.Fatalf("expected 502 and missing-team dependency error, got: %v", err)
+	_, err = runCLIErr(t, "--apply")
+	if !strings.Contains(err.Error(), "502") || strings.Count(err.Error(), "team deploy was not created") != 3 {
+		t.Fatalf("expected 502 and 3 refused dependent writes for deploy, got: %v", err)
 	}
 
 	_, run1Attempts, run1Applied, _, _, _ := sim.snapshotLogs()
@@ -1035,9 +1036,7 @@ repositories:
 		"POST /orgs/northwind/teams -> 201",
 		"POST /orgs/northwind/teams -> 502",
 		"PUT /orgs/northwind/teams/infra/memberships/bob -> 200",
-		"PUT /orgs/northwind/teams/deploy/memberships/carol -> 404",
 		"DELETE /orgs/northwind/teams/security/memberships/dave -> 204",
-		"PUT /orgs/northwind/teams/deploy/repos/northwind/api -> 404",
 		"PUT /orgs/northwind/teams/storage/repos/northwind/api -> 204",
 		"DELETE /orgs/northwind/teams/platform/repos/northwind/docs -> 204",
 	}

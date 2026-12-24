@@ -219,6 +219,115 @@ func TestApplyOrdersAndUsesNewTeam(t *testing.T) {
 	}
 }
 
+func TestApplyRefusesDependentWritesAfterFailedTeamCreation(t *testing.T) {
+	cases := []struct {
+		name            string
+		respondCreate   func(w http.ResponseWriter)
+		wantErr         string
+		independentEdit func(head *config.Org)
+		wantIndependent string
+	}{
+		{
+			name:          "http error",
+			respondCreate: func(w http.ResponseWriter) { w.WriteHeader(http.StatusBadGateway) },
+			wantErr:       "502",
+			independentEdit: func(head *config.Org) {
+				core := head.Teams["core"]
+				core.Members = append(core.Members, "boss")
+				head.Teams["core"] = core
+			},
+			wantIndependent: `PUT /orgs/acme/teams/core/memberships/boss {"role":"member"}`,
+		},
+		{
+			name: "slug mismatch",
+			respondCreate: func(w http.ResponseWriter) {
+				json.NewEncoder(w).Encode(map[string]any{"id": 99, "slug": "other"})
+			},
+			wantErr: "slug other",
+			independentEdit: func(head *config.Org) {
+				core := head.Teams["core"]
+				core.OrgRole = "all_repo_read"
+				head.Teams["core"] = core
+			},
+			wantIndependent: `PUT /orgs/acme/organization-roles/teams/core/7 `,
+		},
+		{
+			name: "invalid id",
+			respondCreate: func(w http.ResponseWriter) {
+				json.NewEncoder(w).Encode(map[string]any{"id": 0, "slug": "platform"})
+			},
+			wantErr: "invalid team id 0",
+			independentEdit: func(head *config.Org) {
+				head.Repos["app"].Teams["core"] = "maintain"
+			},
+			wantIndependent: `PUT /orgs/acme/teams/core/repos/acme/app {"permission":"maintain"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			head, live := declared(), matching()
+			head.Members["new"] = config.Member{Login: "new"}
+			head.Teams["platform"] = config.Team{
+				Name:    "Platform",
+				Parent:  "engineering",
+				Depth:   1,
+				Members: []string{"ann", "new"},
+				OrgRole: "all_repo_read",
+			}
+			head.Teams["sub"] = config.Team{
+				Name:   "Sub",
+				Parent: "platform",
+				Depth:  2,
+			}
+			// Reparent pre-existing team core onto the planned new team platform.
+			core := head.Teams["core"]
+			core.Parent = "platform"
+			core.Depth = 2
+			head.Teams["core"] = core
+			head.Repos["app"].Teams["platform"] = "push"
+			tc.independentEdit(head)
+
+			var calls []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/rate_limit" {
+					io.WriteString(w, `{"resources":{"core":{"remaining":100}}}`)
+					return
+				}
+				body, _ := io.ReadAll(r.Body)
+				calls = append(calls, r.Method+" "+r.URL.Path+" "+string(body))
+				if r.Method == http.MethodPost && r.URL.Path == "/orgs/acme/teams" {
+					tc.respondCreate(w)
+				}
+			}))
+			t.Cleanup(server.Close)
+			client := github.NewClient("token", time.Minute, io.Discard)
+			client.BaseURL = server.URL
+
+			err := Apply(context.Background(), client, Build(head, live), live, Limits{Changes: 20}, io.Discard)
+			if err == nil {
+				t.Fatal("expected apply error")
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("error %q missing %q", err, tc.wantErr)
+			}
+			// All 6 dependents (child create, core reparent, invite, member add, role add, repo grant)
+			// must be refused locally without hitting GitHub.
+			if got := strings.Count(err.Error(), "team platform was not created"); got != 6 {
+				t.Errorf("got %d missing-team errors, want 6:\n%v", got, err)
+			}
+
+			want := []string{
+				`POST /orgs/acme/teams {"name":"Platform","description":"","privacy":"closed","notification_setting":"notifications_enabled","parent_team_id":10}`,
+				tc.wantIndependent,
+			}
+			if !slices.Equal(calls, want) {
+				t.Errorf("calls =\n  %s\nwant:\n  %s", strings.Join(calls, "\n  "), strings.Join(want, "\n  "))
+			}
+		})
+	}
+}
+
 func TestApplyRefusesTooManyRemovals(t *testing.T) {
 	live := matching()
 	live.Teams["core"].Members["boss"] = github.TeamMember{Login: "boss"}

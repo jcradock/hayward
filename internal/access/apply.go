@@ -71,6 +71,9 @@ func (a *applier) apply(ctx context.Context, c Change) error {
 		if slug != c.Team {
 			return fmt.Errorf("GitHub gave the team the slug %s", slug)
 		}
+		if id <= 0 {
+			return fmt.Errorf("GitHub returned invalid team id %d", id)
+		}
 		a.teams[slug] = id
 		return nil
 	case UpdateTeam:
@@ -88,28 +91,46 @@ func (a *applier) apply(ctx context.Context, c Change) error {
 	case Invite:
 		ids := []int64{}
 		for _, slug := range c.Teams {
-			id, exists := a.teams[slug]
-			if !exists {
-				return fmt.Errorf("team %s was not created", slug)
+			id, err := a.teamID(slug)
+			if err != nil {
+				return err
 			}
 			ids = append(ids, id)
 		}
 		return a.client.Invite(ctx, a.org, c.UserID, c.Permission, ids)
 	case SetTeamMember:
+		if _, err := a.teamID(c.Team); err != nil {
+			return err
+		}
 		return a.client.SetTeamMember(ctx, a.org, c.Team, c.User, c.Permission)
 	case RemoveTeamMember:
+		if _, err := a.teamID(c.Team); err != nil {
+			return err
+		}
 		return a.client.RemoveTeamMember(ctx, a.org, c.Team, c.User)
 	case AddTeamRole:
+		if _, err := a.teamID(c.Team); err != nil {
+			return err
+		}
 		return a.client.AddTeamRole(ctx, a.org, c.Team, a.live.RoleIDs[c.Permission])
 	case RemoveTeamRole:
+		if _, err := a.teamID(c.Team); err != nil {
+			return err
+		}
 		return a.client.RemoveTeamRole(ctx, a.org, c.Team, a.live.RoleIDs[c.Permission])
 	case AddUserRole:
 		return a.client.AddUserRole(ctx, a.org, c.User, a.live.RoleIDs[c.Permission])
 	case RemoveUserRole:
 		return a.client.RemoveUserRole(ctx, a.org, c.User, a.live.RoleIDs[c.Permission])
 	case SetTeamRepo:
+		if _, err := a.teamID(c.Team); err != nil {
+			return err
+		}
 		return a.client.SetTeamRepo(ctx, a.org, c.Team, c.Repo, c.Permission)
 	case RemoveTeamRepo:
+		if _, err := a.teamID(c.Team); err != nil {
+			return err
+		}
 		return a.client.RemoveTeamRepo(ctx, a.org, c.Team, c.Repo)
 	case SetCollaborator:
 		return a.client.SetCollaborator(ctx, a.org, c.Repo, c.User, c.Permission)
@@ -134,10 +155,18 @@ func (a *applier) settings(c Change) (github.TeamSettings, error) {
 	if c.Settings.Parent == "" {
 		return settings, nil
 	}
-	parent, exists := a.teams[c.Settings.Parent]
-	if !exists {
-		return settings, fmt.Errorf("team %s was not created", c.Settings.Parent)
+	parent, err := a.teamID(c.Settings.Parent)
+	if err != nil {
+		return settings, err
 	}
 	settings.ParentID = &parent
 	return settings, nil
+}
+
+func (a *applier) teamID(slug string) (int64, error) {
+	id, exists := a.teams[slug]
+	if !exists {
+		return 0, fmt.Errorf("team %s was not created", slug)
+	}
+	return id, nil
 }
