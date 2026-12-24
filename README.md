@@ -3,6 +3,8 @@
 Manage GitHub organisation members, teams, and repository access from YAML.
 Hayward compares your configuration against GitHub, previews changes by default, and writes only when you pass `--apply`.
 
+![Hayward demo](docs/demo.gif)
+
 ## Install
 
 **Release binary:** download the archive for Linux, macOS, or Windows from [GitHub Releases](https://github.com/jcradock/hayward/releases), extract `hayward`, and place it on your `PATH`. Checksums are published in `checksums.txt` (and public releases include GitHub build provenance attestations).
