@@ -23,7 +23,11 @@ func (c *Client) CreateTeam(ctx context.Context, org string, settings TeamSettin
 		ID   int64  `json:"id"`
 		Slug string `json:"slug"`
 	}
-	_, err = c.send(ctx, "POST", "/orgs/"+org+"/teams", settings, &team)
+	body := struct {
+		TeamSettings
+		ParentID *int64 `json:"parent_team_id,omitempty"`
+	}{TeamSettings: settings, ParentID: settings.ParentID}
+	_, err = c.send(ctx, "POST", "/orgs/"+org+"/teams", body, &team)
 	return team.ID, team.Slug, err
 }
 
