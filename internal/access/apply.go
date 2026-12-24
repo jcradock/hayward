@@ -37,9 +37,23 @@ func Apply(ctx context.Context, client *github.Client, plan *Plan, live *github.
 		return err
 	}
 	owners := newOwnerState(live)
-	a := &applier{client: client, org: plan.Org, live: live, teams: map[string]int64{}, owners: owners}
-	for slug, team := range live.Teams {
-		a.teams[slug] = team.ID
+	a := &applier{
+		client: client,
+		org:    plan.Org,
+		live:   live,
+		teams:  map[string]int64{},
+		owners: owners,
+	}
+	if live != nil {
+		for slug, team := range live.Teams {
+			a.teams[slug] = team.ID
+		}
+	}
+	failedOps := map[string]string{}
+	recordFailure := func(c Change) {
+		if k := changeKey(c); k != "" {
+			failedOps[k] = changeLabel(c)
+		}
 	}
 	observer, _ := out.(applyObserver)
 	var failures []error
@@ -49,6 +63,17 @@ func Apply(ctx context.Context, client *github.Client, plan *Plan, live *github.
 		}
 		if owners.wouldRemoveLastOwner(change) {
 			err := fmt.Errorf("refused to %s: would leave no active organisation owner", changeLabel(change))
+			recordFailure(change)
+			if observer != nil {
+				observer.recordRefusal(i, err)
+			}
+			failures = append(failures, err)
+			fmt.Fprintf(out, "  refused: %s\n", changeLabel(change))
+			continue
+		}
+		if prereq, blocked := unmetRequirement(change, failedOps); blocked {
+			err := fmt.Errorf("refused to %s: prerequisite failed (%s)", changeLabel(change), prereq)
+			recordFailure(change)
 			if observer != nil {
 				observer.recordRefusal(i, err)
 			}
@@ -59,6 +84,7 @@ func Apply(ctx context.Context, client *github.Client, plan *Plan, live *github.
 		err := a.apply(ctx, change)
 		if err != nil {
 			owners.applyAttemptFailure(change)
+			recordFailure(change)
 			if observer != nil {
 				observer.recordApply(i, false, err)
 			}
@@ -77,6 +103,15 @@ func Apply(ctx context.Context, client *github.Client, plan *Plan, live *github.
 		fmt.Fprintf(out, "  done: %s\n", change.Text)
 	}
 	return errors.Join(failures...)
+}
+
+func unmetRequirement(c Change, failedOps map[string]string) (string, bool) {
+	for _, req := range c.requires {
+		if label, failed := failedOps[req]; failed {
+			return label, true
+		}
+	}
+	return "", false
 }
 
 type ownerState struct {

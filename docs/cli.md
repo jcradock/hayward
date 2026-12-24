@@ -15,7 +15,7 @@ By default it runs a dry-run preview and makes no writes unless `--apply` is pas
 | `--include-roles` | `false` | Include direct organisation role assignments during `--import` |
 | `--all` | `false` | Expand all undeclared access findings in text output |
 | `--strict` | `false` | Exit non-zero in preview mode if there are changes or renames |
-| `--only-invites` | `false` | Limit planned changes to organisation invitations |
+| `--only-invites` | `false` | Plan and apply only organisation invitations (using actual free seats and existing teams) |
 | `--check-invitations` | `false` | Check every active repository for pending invitations |
 | `--max-changes` | `25` | Maximum total planned changes per run |
 | `--max-removals` | `10` | Maximum planned removals per run |
@@ -105,7 +105,7 @@ Top-level fields are stable `snake_case`, deterministic for a given plan and out
 - `undeclared` (array of objects): All undeclared access findings (`kind`, `text`), regardless of `--all`.
 - `apply` (object, omitted in preview mode, present when `--apply` is set):
   - `attempted` (boolean): `true` once at least one write operation is attempted; `false` if apply stopped during preflight (no changes, blockers, exceeded limits, or preflight budget/policy refusals) before any write started.
-  - `applied`, `failed`, `skipped` (integers): Per-change outcome counts. A write that hits a rate-limit stop or fails mid-flight is recorded as `"failed"` with its `error`, while later untouched changes remain `"skipped"`. If owner protection refuses a change after a failed promotion, its status is `"skipped"` and its `error` explains the refusal.
+  - `applied`, `failed`, `skipped` (integers): Per-change outcome counts. A write that hits a rate-limit stop or fails mid-flight is recorded as `"failed"` with its `error`, while later untouched changes remain `"skipped"`. If owner protection or a failed prerequisite refuses a dependent change, its status is `"skipped"` and its `error` explains the refusal.
   - `error` (string, omitted on success): Combined apply error message.
   - `results` (array): Per-change outcomes with `op`, `kind`, `risky`, optional `risk_reason`, `text`, `status` (`"applied"`, `"failed"`, or `"skipped"`), and optional `error`.
 
@@ -186,9 +186,9 @@ Text output never relies on colour alone. Every item has an explicit ASCII prefi
 | `CHANGE` | `+` | Addition (new team, invitation, membership, or grant) |
 | `CHANGE` | `~` | Modification that does not count towards the removal limit |
 | `CHANGE` | `-` | Any change counted towards `--max-removals`, including permission downgrades |
-| `BLOCKED` | `x` | Blocker that stops `--apply` before any writes |
+| `BLOCKED` | `x` | Blocker that stops `--apply` before any writes (including pending invitation permission mismatches) |
 | `RENAMED` | `>` | Detected rename of a user or repository |
-| `WAITING` | `~` | Pending invitation not yet accepted |
+| `WAITING` | `~` | Matching pending invitation not yet accepted |
 | `UNDECLARED` | `!` | Unmanaged access observed on GitHub |
 
 High-impact changes are additionally tagged inline with `[risky: <reason>]` and highlighted in the `SUMMARY` section:

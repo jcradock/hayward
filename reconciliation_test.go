@@ -57,10 +57,18 @@ type simCollaborator struct {
 	permission string // REST permission
 }
 
+type simRepoInvitation struct {
+	id         int64
+	login      string
+	permission string
+	createdAt  time.Time
+}
+
 type simRepo struct {
 	name          string
 	archived      bool
 	collaborators map[string]simCollaborator
+	invitations   []simRepoInvitation
 }
 
 type simFault struct {
@@ -79,6 +87,8 @@ type simGitHub struct {
 	oauthScopes           string
 	denyPermissionSources bool
 	rateLimitRemaining    int
+	seats                 int
+	filledSeats           int
 
 	nextID        int64
 	members       map[string]simMember
@@ -371,6 +381,9 @@ func (s *simGitHub) handleLocked(method, path string, reqBody []byte) (int, stri
 
 	switch {
 	case method == http.MethodGet && path == orgPrefix:
+		if s.seats > 0 {
+			return http.StatusOK, fmt.Sprintf(`{"plan":{"name":"team","seats":%d,"filled_seats":%d}}`, s.seats, s.filledSeats), nil
+		}
 		return http.StatusOK, `{"plan":{"name":"free"}}`, nil
 
 	case method == http.MethodGet && path == "/rate_limit":
@@ -411,10 +424,116 @@ func (s *simGitHub) handleLocked(method, path string, reqBody []byte) (int, stri
 
 	case method == http.MethodGet && strings.HasPrefix(path, reposPrefix) && strings.HasSuffix(path, "/invitations"):
 		repoName := strings.TrimSuffix(strings.TrimPrefix(path, reposPrefix), "/invitations")
-		if _, ok := s.repos[config.Key(repoName)]; !ok {
+		repo, ok := s.repos[config.Key(repoName)]
+		if !ok {
 			return http.StatusNotFound, `{"message":"Not Found"}`, nil
 		}
-		return http.StatusOK, "[]", nil
+		type wireRepoInv struct {
+			ID          int64     `json:"id"`
+			Permissions string    `json:"permissions"`
+			CreatedAt   time.Time `json:"created_at"`
+			Invitee     *struct {
+				Login string `json:"login"`
+			} `json:"invitee"`
+		}
+		out := make([]wireRepoInv, 0, len(repo.invitations))
+		for _, inv := range repo.invitations {
+			entry := wireRepoInv{
+				ID:          inv.id,
+				Permissions: simPublicPermission(inv.permission),
+				CreatedAt:   inv.createdAt,
+			}
+			if inv.login != "" {
+				entry.Invitee = &struct {
+					Login string `json:"login"`
+				}{Login: inv.login}
+			}
+			out = append(out, entry)
+		}
+		data, err := json.Marshal(out)
+		return http.StatusOK, string(data), err
+
+	case method == http.MethodPut && strings.HasPrefix(path, orgPrefix+"/outside_collaborators/"):
+		login := strings.TrimPrefix(path, orgPrefix+"/outside_collaborators/")
+		key := config.Key(login)
+		member, ok := s.members[key]
+		if !ok {
+			return http.StatusNotFound, `{"message":"member not found"}`, nil
+		}
+		for _, team := range s.teams {
+			if _, inTeam := team.members[key]; !inTeam {
+				continue
+			}
+			for repoKey, repo := range s.repos {
+				eff := s.effectiveTeamRepoLocked(team.slug, repoKey)
+				if eff == "" {
+					continue
+				}
+				existing, has := repo.collaborators[key]
+				if !has || config.Rank(eff) > config.Rank(existing.permission) {
+					repo.collaborators[key] = simCollaborator{login: member.login, permission: eff}
+				}
+			}
+			delete(team.members, key)
+		}
+		delete(s.members, key)
+		s.externalUsers[key] = simMember{login: member.login, id: member.id}
+		return http.StatusNoContent, "", nil
+
+	case method == http.MethodDelete && strings.HasPrefix(path, orgPrefix+"/memberships/"):
+		login := strings.TrimPrefix(path, orgPrefix+"/memberships/")
+		key := config.Key(login)
+		if _, ok := s.members[key]; ok {
+			delete(s.members, key)
+			for _, team := range s.teams {
+				delete(team.members, key)
+			}
+			for _, repo := range s.repos {
+				delete(repo.collaborators, key)
+			}
+			if s.filledSeats > 0 {
+				s.filledSeats--
+			}
+			return http.StatusNoContent, "", nil
+		}
+		idx := slices.IndexFunc(s.invitations, func(inv simOrgInvite) bool { return config.Key(inv.login) == key })
+		if idx >= 0 {
+			s.invitations = slices.Delete(s.invitations, idx, idx+1)
+			if s.filledSeats > 0 {
+				s.filledSeats--
+			}
+			return http.StatusNoContent, "", nil
+		}
+		return http.StatusNotFound, `{"message":"Not Found"}`, nil
+
+	case strings.HasPrefix(path, reposPrefix) && strings.Contains(path, "/collaborators/"):
+		rest := strings.TrimPrefix(path, reposPrefix)
+		parts := strings.Split(rest, "/")
+		if len(parts) == 3 && parts[1] == "collaborators" {
+			repo, ok := s.repos[config.Key(parts[0])]
+			if !ok {
+				return http.StatusNotFound, `{"message":"Not Found"}`, nil
+			}
+			if repo.archived {
+				return http.StatusForbidden, `{"message":"Repository was archived so is read-only."}`, nil
+			}
+			login := parts[2]
+			key := config.Key(login)
+			switch method {
+			case http.MethodPut:
+				var req struct {
+					Permission string `json:"permission"`
+				}
+				if err := json.Unmarshal(reqBody, &req); err != nil {
+					return http.StatusBadRequest, `{"message":"invalid json"}`, nil
+				}
+				repo.collaborators[key] = simCollaborator{login: login, permission: req.Permission}
+				return http.StatusNoContent, "", nil
+			case http.MethodDelete:
+				delete(repo.collaborators, key)
+				return http.StatusNoContent, "", nil
+			}
+		}
 
 	case method == http.MethodPost && path == orgPrefix+"/teams":
 		var req struct {
@@ -481,7 +600,13 @@ func (s *simGitHub) handleLocked(method, path string, reqBody []byte) (int, stri
 				return http.StatusUnprocessableEntity, `{"message":"unknown team id"}`, nil
 			}
 		}
+		if s.seats > 0 && s.filledSeats >= s.seats {
+			return http.StatusUnprocessableEntity, `{"message":"no seats available"}`, nil
+		}
 		s.nextID++
+		if s.seats > 0 {
+			s.filledSeats++
+		}
 		s.invitations = append(s.invitations, simOrgInvite{
 			id:        s.nextID,
 			login:     login,
@@ -1423,4 +1548,352 @@ repositories:
 			t.Fatalf("ambiguous direct collaborator did not block writes: %v", writes)
 		}
 	})
+}
+
+func TestCLIConvertMemberConvergesAcrossManagedAndUnmanagedRepos(t *testing.T) {
+	sim := newSimGitHub(t, "acme")
+	sim.oauthScopes = "admin:org, repo"
+	sim.addMember("alice", 1, true)
+	sim.addMember("guest", 2, false)
+	sim.addTeam("core", "Core", "", true, "notifications_enabled")
+	sim.setTeamMember("core", "alice", true)
+	sim.setTeamMember("core", "guest", false)
+	sim.addRepo("app", false)
+	sim.addRepo("secret", false)
+	sim.addRepo("side", false)
+	sim.setTeamGrant("core", "app", "push")
+	sim.setTeamGrant("core", "secret", "admin")
+	sim.setTeamGrant("core", "side", "pull")
+	sim.setCollaborator("app", "guest", "pull")
+	sim.setCollaborator("secret", "guest", "push")
+
+	cfg := `version: 1
+organization: acme
+members:
+  alice: {role: admin, id: 1}
+teams:
+  core:
+    name: Core
+    maintainers: [alice]
+repositories:
+  app:
+    teams:
+      core: write
+    collaborators:
+      guest: read
+  secret:
+    teams:
+      core: admin
+`
+	if err := os.WriteFile("hayward.yaml", []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	sim.resetLog()
+	runCLI(t, "--apply")
+	sim.mu.Lock()
+	_, guestIsMember := sim.members["guest"]
+	appCollab, hasApp := sim.repos["app"].collaborators["guest"]
+	_, hasSecret := sim.repos["secret"].collaborators["guest"]
+	_, hasSide := sim.repos["side"].collaborators["guest"]
+	sim.mu.Unlock()
+	if guestIsMember || !hasApp || appCollab.permission != "pull" || hasSecret || !hasSide {
+		t.Fatalf("unexpected post-conversion state: member=%v app=%v/%q secret=%v side=%v", guestIsMember, hasApp, appCollab.permission, hasSecret, hasSide)
+	}
+
+	sim.resetLog()
+	runCLI(t, "--strict")
+	runCLI(t, "--apply")
+	if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
+		t.Fatalf("converged rerun wrote to GitHub: %v", writes)
+	}
+
+	sim2 := newSimGitHub(t, "acme")
+	sim2.oauthScopes = "admin:org, repo"
+	sim2.addMember("alice", 1, true)
+	sim2.addMember("bob", 2, false)
+	sim2.addTeam("a", "A", "", true, "notifications_enabled")
+	sim2.addTeam("b", "B", "", true, "notifications_enabled")
+	sim2.addTeam("z", "Z", "b", true, "notifications_enabled")
+	sim2.setTeamMember("z", "bob", false)
+	sim2.addRepo("app", false)
+	sim2.setCollaborator("app", "bob", "pull")
+	sim2.addRepo("secret", false)
+	sim2.setTeamGrant("a", "secret", "admin")
+	cfg2 := `version: 1
+organization: acme
+members:
+  alice: {role: admin}
+teams:
+  a: {name: A}
+  b: {name: B, parent: a}
+  z: {name: Z, parent: b}
+repositories:
+  app:
+    collaborators: {bob: read}
+  secret:
+    teams: {a: admin}
+`
+	if err := os.WriteFile("hayward.yaml", []byte(cfg2), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "--apply")
+	sim2.mu.Lock()
+	_, bobOnSecret := sim2.repos["secret"].collaborators["bob"]
+	sim2.mu.Unlock()
+	if bobOnSecret {
+		t.Fatal("converted member retained admin on secret via ancestor reparenting")
+	}
+	sim2.resetLog()
+	runCLI(t, "--strict")
+	if _, writes, _, _, _, _ := sim2.snapshotLogs(); len(writes) != 0 {
+		t.Fatalf("converged rerun wrote to GitHub: %v", writes)
+	}
+}
+
+func TestCLIPendingInvitationMismatchesBlockAndMatchingWaits(t *testing.T) {
+	sim := newSimGitHub(t, "acme")
+	sim.oauthScopes = "admin:org, repo"
+	sim.addMember("alice", 1, true)
+	sim.addExternalUser("newuser", 2)
+	sim.addExternalUser("guest", 3)
+	sim.addRepo("app", false)
+	sim.invitations = []simOrgInvite{{id: 10, login: "newuser", role: "admin", createdAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}}
+	sim.repos["app"].invitations = []simRepoInvitation{{id: 20, login: "guest", permission: "admin", createdAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}}
+
+	cfg := `version: 1
+organization: acme
+members:
+  alice: {role: admin, id: 1}
+  newuser: {role: member}
+repositories:
+  app:
+    collaborators:
+      guest: read
+`
+	if err := os.WriteFile("hayward.yaml", []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	sim.resetLog()
+	out, err := runCLIErr(t, "--strict")
+	if !strings.Contains(err.Error(), "blocked") || !strings.Contains(out, "newuser") || !strings.Contains(out, "guest") {
+		t.Fatalf("expected strict preview to block on mismatched invitations, got err=%v\n%s", err, out)
+	}
+	out, err = runCLIErr(t, "--apply")
+	if !strings.Contains(err.Error(), "blocked") {
+		t.Fatalf("expected apply to refuse mismatched invitations, got err=%v\n%s", err, out)
+	}
+	if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
+		t.Fatalf("blocked invitation mismatch wrote to GitHub: %v", writes)
+	}
+
+	sim.invitations[0].role = "direct_member"
+	sim.repos["app"].invitations[0].permission = "pull"
+	sim.resetLog()
+	out = runCLI(t, "--strict")
+	if !strings.Contains(out, "WAITING (2)") {
+		t.Fatalf("expected matching invitations in WAITING, got:\n%s", out)
+	}
+	if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
+		t.Fatalf("matching invitations wrote to GitHub: %v", writes)
+	}
+}
+
+func TestCLIOnlyInvitesUsesActualSeatsAndExistingTeams(t *testing.T) {
+	t.Run("phantom seat from filtered removal blocks preview and apply identically", func(t *testing.T) {
+		sim := newSimGitHub(t, "acme")
+		sim.seats = 2
+		sim.filledSeats = 2
+		sim.addMember("alice", 1, true)
+		sim.addMember("departing", 2, false)
+		sim.addExternalUser("newuser", 3)
+
+		cfg := `version: 1
+organization: acme
+members:
+  alice: {role: admin, id: 1}
+  newuser: {}
+`
+		if err := os.WriteFile("hayward.yaml", []byte(cfg), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		sim.resetLog()
+		previewOut, previewErr := runCLIErr(t, "--only-invites")
+		if !strings.Contains(previewErr.Error(), "blocked") || !strings.Contains(previewOut, "no seat left to invite newuser") {
+			t.Fatalf("expected --only-invites preview to block for 0 actual seats, got err=%v\n%s", previewErr, previewOut)
+		}
+		if strings.Contains(previewOut, "invite newuser as") {
+			t.Fatalf("preview must not plan invite when 0 actual seats exist:\n%s", previewOut)
+		}
+
+		applyOut, applyErr := runCLIErr(t, "--only-invites", "--apply")
+		if !strings.Contains(applyErr.Error(), "blocked") || !strings.Contains(applyOut, "no seat left to invite newuser") {
+			t.Fatalf("expected --only-invites --apply to block identically, got err=%v\n%s", applyErr, applyOut)
+		}
+		if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
+			t.Fatalf("blocked --only-invites wrote to GitHub: %v", writes)
+		}
+	})
+
+	t.Run("blocks missing team required by new invite and leaves unrelated missing teams out of scope", func(t *testing.T) {
+		sim := newSimGitHub(t, "acme")
+		sim.seats = 5
+		sim.filledSeats = 1
+		sim.addMember("alice", 1, true)
+		sim.addExternalUser("newuser", 3)
+		core := sim.addTeam("core", "Core", "", true, "notifications_enabled")
+		sim.setTeamMember("core", "alice", true)
+
+		blockedCfg := `version: 1
+organization: acme
+members:
+  alice: {role: admin, id: 1}
+  newuser: {}
+teams:
+  core:
+    name: Core
+    maintainers: [alice]
+    members: [newuser]
+  graviton:
+    name: Graviton
+    members: [newuser]
+`
+		if err := os.WriteFile("hayward.yaml", []byte(blockedCfg), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		sim.resetLog()
+		previewOut, previewErr := runCLIErr(t, "--only-invites")
+		if !strings.Contains(previewErr.Error(), "blocked") || !strings.Contains(previewOut, "graviton") {
+			t.Fatalf("expected --only-invites preview to block for missing team graviton, got err=%v\n%s", previewErr, previewOut)
+		}
+		applyOut, applyErr := runCLIErr(t, "--only-invites", "--json", "--apply")
+		if !strings.Contains(applyErr.Error(), "blocked") || !strings.Contains(applyOut, "graviton") {
+			t.Fatalf("expected --only-invites --json --apply to block identically, got err=%v\n%s", applyErr, applyOut)
+		}
+		if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
+			t.Fatalf("blocked --only-invites wrote to GitHub: %v", writes)
+		}
+
+		allowedCfg := `version: 1
+organization: acme
+members:
+  alice: {role: admin, id: 1}
+  newuser: {}
+teams:
+  core:
+    name: Core
+    maintainers: [alice]
+    members: [newuser]
+  unrelated:
+    name: Unrelated
+    maintainers: [alice]
+`
+		if err := os.WriteFile("hayward.yaml", []byte(allowedCfg), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		sim.resetLog()
+		previewOut = runCLI(t, "--only-invites")
+		if !strings.Contains(previewOut, "+ invite newuser as a member, joining core") || strings.Contains(previewOut, "unrelated") {
+			t.Fatalf("preview must list only existing team core, got:\n%s", previewOut)
+		}
+		previewJSON := runCLI(t, "--only-invites", "--json")
+		if !strings.Contains(previewJSON, `"teams": [`) || !strings.Contains(previewJSON, `"core"`) || strings.Contains(previewJSON, "unrelated") {
+			t.Fatalf("JSON preview must list only existing team core, got:\n%s", previewJSON)
+		}
+		if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
+			t.Fatalf("preview wrote to GitHub: %v", writes)
+		}
+
+		applyOut = runCLI(t, "--only-invites", "--apply")
+		if !strings.Contains(applyOut, "done: invite newuser as a member, joining core") {
+			t.Fatalf("apply output did not match preview:\n%s", applyOut)
+		}
+		sim.mu.Lock()
+		invs := slices.Clone(sim.invitations)
+		_, unrelatedCreated := sim.teams["unrelated"]
+		sim.mu.Unlock()
+		if unrelatedCreated || len(invs) != 1 || invs[0].login != "newuser" || !slices.Equal(invs[0].teamIDs, []int64{core.id}) {
+			t.Fatalf("unexpected post-apply invite state: unrelatedCreated=%v invs=%+v", unrelatedCreated, invs)
+		}
+	})
+}
+
+func TestCLIInheritedTeamGrantsConvergeInOneRun(t *testing.T) {
+	sim := newSimGitHub(t, "acme")
+	sim.addMember("alice", 1, true)
+	sim.addTeam("engineering", "Engineering", "", true, "notifications_enabled")
+	sim.addTeam("platform", "Platform", "engineering", true, "notifications_enabled")
+	sim.addTeam("storage", "Storage", "platform", true, "notifications_enabled")
+	sim.setTeamMember("engineering", "alice", true)
+	sim.addRepo("app", false)
+	sim.addRepo("docs", false)
+	sim.addRepo("infra", false)
+	sim.setTeamGrant("engineering", "app", "push")
+	sim.setTeamGrant("engineering", "docs", "admin")
+	sim.setTeamGrant("engineering", "infra", "push")
+
+	cfg := `version: 1
+organization: acme
+members:
+  alice: {role: admin, id: 1}
+teams:
+  engineering:
+    name: Engineering
+    maintainers: [alice]
+  platform:
+    name: Platform
+  storage:
+    name: Storage
+    parent: platform
+repositories:
+  app:
+    teams:
+      platform: write
+  docs:
+    teams:
+      engineering: read
+      storage: write
+  infra:
+    teams:
+      engineering: write
+      storage: write
+`
+	if err := os.WriteFile("hayward.yaml", []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	sim.resetLog()
+	runCLI(t, "--apply")
+	if got := sim.effectiveTeamRepo("engineering", "app"); got != "" {
+		t.Fatalf("engineering app = %q, want empty", got)
+	}
+	if got := sim.effectiveTeamRepo("platform", "app"); got != "push" {
+		t.Fatalf("platform app = %q, want push", got)
+	}
+	if got := sim.effectiveTeamRepo("storage", "app"); got != "push" {
+		t.Fatalf("storage app = %q, want push (inherited from platform)", got)
+	}
+	if got := sim.effectiveTeamRepo("engineering", "docs"); got != "pull" {
+		t.Fatalf("engineering docs = %q, want pull", got)
+	}
+	if got := sim.effectiveTeamRepo("storage", "docs"); got != "push" {
+		t.Fatalf("storage docs = %q, want push", got)
+	}
+	if got := sim.effectiveTeamRepo("engineering", "infra"); got != "push" {
+		t.Fatalf("engineering infra = %q, want push", got)
+	}
+	if got := sim.effectiveTeamRepo("storage", "infra"); got != "push" {
+		t.Fatalf("storage infra = %q, want push", got)
+	}
+
+	sim.resetLog()
+	runCLI(t, "--strict")
+	runCLI(t, "--apply")
+	if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
+		t.Fatalf("second run repeated writes after convergence: %v", writes)
+	}
 }

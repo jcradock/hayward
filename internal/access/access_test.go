@@ -355,11 +355,11 @@ func TestOnlyInvitesKeepsInvitations(t *testing.T) {
 	head, live := declared(), matching()
 	head.Members["new"] = config.Member{Login: "new"}
 	live.Teams["core"].Members["boss"] = github.TeamMember{Login: "boss"}
-	plan := Build(head, live)
-	if len(plan.Changes) < 2 {
-		t.Fatalf("want an invitation and a removal, got %q", lines(plan))
+	full := Build(head, live)
+	if len(full.Changes) < 2 {
+		t.Fatalf("want an invitation and a removal, got %q", lines(full))
 	}
-	plan.OnlyInvites()
+	plan := BuildWithOptions(head, live, BuildOptions{OnlyInvites: true})
 	want := []string{"+ invite new as a member"}
 	if got := lines(plan); !slices.Equal(got, want) {
 		t.Errorf("got %q, want %q", got, want)
@@ -439,8 +439,11 @@ func TestTotalLimit(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "--max-changes=2") {
 		t.Fatal(err)
 	}
-	plan.OnlyInvites()
-	if err := (Limits{Changes: 1}).Check(plan); err != nil {
+	head, live := declared(), matching()
+	head.Members["new"] = config.Member{Login: "new"}
+	live.Teams["core"].Members["boss"] = github.TeamMember{Login: "boss"}
+	invitePlan := BuildWithOptions(head, live, BuildOptions{OnlyInvites: true})
+	if err := (Limits{Changes: 1}).Check(invitePlan); err != nil {
 		t.Fatal(err)
 	}
 }

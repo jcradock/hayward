@@ -63,8 +63,10 @@ func TestOwnerProtectionPlannerBlocksUnsafeSequences(t *testing.T) {
 				head.Members["newadmin"] = config.Member{Login: "newadmin", Admin: true}
 				live.Invitations = []github.Invitation{{ID: 1, Login: "newadmin", Role: "direct_member", CreatedAt: inviteTime}}
 			},
-			wantBlockedSubs: []string{"cannot demote boss to a member: no active organisation owner would remain"},
-			wantWaitingSubs: []string{"invited as direct_member but declared admin"},
+			wantBlockedSubs: []string{
+				"cannot demote boss to a member: no active organisation owner would remain",
+				"pending invitation for newadmin has role direct_member, but declared admin",
+			},
 		},
 		{
 			name: "email-only admin invitation does not count as active owner",

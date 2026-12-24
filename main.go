@@ -218,10 +218,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if err := client.Resolve(ctx, live, head, *invitations); err != nil {
 		return err
 	}
-	plan := access.Build(head, live)
-	if *onlyInvites {
-		plan.OnlyInvites()
-	}
+	plan := access.BuildWithOptions(head, live, access.BuildOptions{OnlyInvites: *onlyInvites})
 
 	if *jsonOut {
 		jsonOpts := access.JSONOptions{
