@@ -92,20 +92,24 @@ Notes on the preview:
 ### 3. Apply safely with change limits
 
 To send only the pending organisation invitation without applying other
-changes:
+changes (the `--only-invites` filter runs before change-limit checks):
 
 ```sh
 hayward --config examples/worked/hayward.yaml --only-invites --apply
 ```
 
-To apply additions and updates while refusing any removal:
+Change limits are an all-or-nothing guardrail, not a filter. Passing
+`--max-removals 0` refuses **the entire apply** whenever any removal is
+planned — it does **not** apply only additions and updates. On the sample plan
+above (which includes one removal on `audit-logs`), this command exits
+unsuccessfully without making any writes:
 
 ```sh
 hayward --config examples/worked/hayward.yaml --apply --max-changes 5 --max-removals 0
 ```
 
-Once you have reviewed removals (such as taking `maintain` on `audit-logs`
-from `platform`), apply with an explicit removal cap:
+Once you have reviewed the planned removal (taking `maintain` on `audit-logs`
+from `platform`), apply the full plan with an explicit removal cap:
 
 ```sh
 hayward --config examples/worked/hayward.yaml --apply --max-changes 5 --max-removals 1
@@ -119,10 +123,19 @@ WAITING (1)
   ~ priya has not accepted the invitation sent 20 Dec
 ```
 
-### 4. Enforce drift checks in CI
+### 4. Validate pull requests and check drift in CI
 
-Run `--strict` in scheduled or pull-request checks so unexpected manual changes
-in GitHub fail the job:
+Keep privileged organisation tokens out of untrusted pull request workflows
+(such as forked pull requests or `pull_request_target`). On pull requests, run
+offline validation with no secrets or `GITHUB_TOKEN`:
+
+```sh
+hayward --validate --config examples/worked/hayward.yaml
+```
+
+Reserve `--strict` — which reads live GitHub access and requires an
+organisation-authorised token — for trusted scheduled or default-branch
+workflows so unexpected manual changes in GitHub fail the job:
 
 ```sh
 hayward --config examples/worked/hayward.yaml --strict

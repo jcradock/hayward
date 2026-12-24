@@ -253,11 +253,20 @@ to list undeclared access and `--check-invitations` to check every active
 repository for pending invitations. Use `--only-invites` to preview missing
 organisation invitations and add `--apply` to send them.
 
-In a GitHub Actions workflow, grant minimal workflow permissions, check out
-the configuration and run the action with a token for the organisation. Replace
-the placeholder with a reviewed commit SHA.
+In a GitHub Actions workflow, use a trusted trigger (such as a schedule or
+default-branch push), grant minimal workflow permissions, check out the
+configuration and run the action with a token for the organisation. Replace
+the placeholder with a reviewed commit SHA. For untrusted pull requests, run
+`hayward --validate` offline without passing `HAYWARD_TOKEN`.
 
 ```yaml
+name: Access drift check
+
+on:
+  schedule:
+    - cron: '0 8 * * 1-5'
+  workflow_dispatch:
+
 permissions: {}
 
 concurrency:
