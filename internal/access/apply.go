@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/jcradock/hayward/internal/config"
 	"github.com/jcradock/hayward/internal/github"
 )
 
@@ -26,28 +27,188 @@ func Apply(ctx context.Context, client *github.Client, plan *Plan, live *github.
 	if err := limits.Check(plan); err != nil {
 		return fmt.Errorf("refusing to apply: %w", err)
 	}
+	if len(plan.Blocked) > 0 {
+		return fmt.Errorf("refusing to apply: %d blocked (%s)", len(plan.Blocked), plan.Blocked[0])
+	}
+	if err := checkOwnerSafety(plan, live); err != nil {
+		return fmt.Errorf("refusing to apply: %w", err)
+	}
 	if err := client.CheckBudget(ctx, len(plan.Changes)); err != nil {
 		return err
 	}
-	a := &applier{client: client, org: plan.Org, live: live, teams: map[string]int64{}}
+	owners := newOwnerState(live)
+	a := &applier{client: client, org: plan.Org, live: live, teams: map[string]int64{}, owners: owners}
 	for slug, team := range live.Teams {
 		a.teams[slug] = team.ID
 	}
 	var failures []error
 	for i, change := range plan.Changes {
+		if owners.wouldRemoveLastOwner(change) {
+			err := fmt.Errorf("refused to %s: would leave no active organisation owner", changeLabel(change))
+			failures = append(failures, err)
+			fmt.Fprintf(out, "  refused: %s\n", changeLabel(change))
+			continue
+		}
 		err := a.apply(ctx, change)
 		var limit *github.RateLimitError
 		if errors.As(err, &limit) || ctx.Err() != nil {
 			return errors.Join(append(failures, fmt.Errorf("stopped with %d of %d changes left: %w", len(plan.Changes)-i, len(plan.Changes), err))...)
 		}
 		if err != nil {
+			owners.applyAttemptFailure(change)
 			failures = append(failures, fmt.Errorf("%s: %w", change.Text, err))
 			fmt.Fprintf(out, "  failed: %s\n", change.Text)
 			continue
 		}
+		owners.applySuccess(change)
 		fmt.Fprintf(out, "  done: %s\n", change.Text)
 	}
 	return errors.Join(failures...)
+}
+
+type ownerState struct {
+	members   map[string]bool
+	memberIDs map[string]int64
+	owners    map[string]bool
+}
+
+func newOwnerState(live *github.Live) *ownerState {
+	s := &ownerState{
+		members:   map[string]bool{},
+		memberIDs: map[string]int64{},
+		owners:    map[string]bool{},
+	}
+	if live == nil {
+		return s
+	}
+	for key, member := range live.Members {
+		k := config.Key(key)
+		if member.Login != "" {
+			k = config.Key(member.Login)
+		}
+		s.members[k] = true
+		if member.ID > 0 {
+			s.memberIDs[k] = member.ID
+		}
+		if member.Admin {
+			s.owners[k] = true
+		}
+	}
+	return s
+}
+
+func (s *ownerState) expectedPromotionID(c Change) (int64, error) {
+	key := config.Key(c.User)
+	if !s.members[key] {
+		return 0, fmt.Errorf("user %s is not an active organisation member", c.User)
+	}
+	liveID := s.memberIDs[key]
+	if c.UserID != 0 && liveID != 0 && c.UserID != liveID {
+		return 0, fmt.Errorf("conflicting account ids for %s: planned %d, live %d", c.User, c.UserID, liveID)
+	}
+	expectedID := c.UserID
+	if expectedID == 0 {
+		expectedID = liveID
+	}
+	if expectedID <= 0 {
+		return 0, fmt.Errorf("no known account id to verify promotion of %s", c.User)
+	}
+	return expectedID, nil
+}
+
+func (s *ownerState) verifyPromotion(c Change, m github.Membership) error {
+	expectedID, err := s.expectedPromotionID(c)
+	if err != nil {
+		return err
+	}
+	if m.State != "active" {
+		return fmt.Errorf("expected active membership for %s, got state %q", c.User, m.State)
+	}
+	if m.Role != "admin" {
+		return fmt.Errorf("expected admin role for %s, got role %q", c.User, m.Role)
+	}
+	if m.Login == "" || config.Key(m.Login) != config.Key(c.User) {
+		return fmt.Errorf("expected membership for %s, got login %q", c.User, m.Login)
+	}
+	if m.UserID <= 0 {
+		return fmt.Errorf("missing user id in membership response for %s", c.User)
+	}
+	if m.UserID != expectedID {
+		return fmt.Errorf("expected account id %d for %s, got %d", expectedID, c.User, m.UserID)
+	}
+	return nil
+}
+
+func removesOrDemotesOwner(c Change) bool {
+	switch c.Op {
+	case RemoveMember, ConvertMember:
+		return true
+	case SetMemberRole:
+		return c.Permission != "admin"
+	default:
+		return false
+	}
+}
+
+func (s *ownerState) wouldRemoveLastOwner(c Change) bool {
+	if !removesOrDemotesOwner(c) {
+		return false
+	}
+	key := config.Key(c.User)
+	return s.owners[key] && len(s.owners) <= 1
+}
+
+func (s *ownerState) applySuccess(c Change) {
+	key := config.Key(c.User)
+	switch c.Op {
+	case RemoveMember, ConvertMember:
+		delete(s.owners, key)
+		delete(s.members, key)
+		delete(s.memberIDs, key)
+	case SetMemberRole:
+		if c.Permission == "admin" {
+			if _, err := s.expectedPromotionID(c); err == nil {
+				s.owners[key] = true
+			}
+		} else {
+			delete(s.owners, key)
+		}
+	}
+}
+
+func (s *ownerState) applyAttemptFailure(c Change) {
+	key := config.Key(c.User)
+	switch c.Op {
+	case RemoveMember, ConvertMember:
+		delete(s.owners, key)
+		delete(s.members, key)
+		delete(s.memberIDs, key)
+	case SetMemberRole:
+		if c.Permission != "admin" {
+			delete(s.owners, key)
+		}
+	}
+}
+
+func checkOwnerSafety(plan *Plan, live *github.Live) error {
+	if plan == nil || live == nil {
+		return nil
+	}
+	state := newOwnerState(live)
+	for _, change := range plan.Changes {
+		if state.wouldRemoveLastOwner(change) {
+			return fmt.Errorf("cannot %s: would leave no active organisation owner", changeLabel(change))
+		}
+		state.applySuccess(change)
+	}
+	return nil
+}
+
+func changeLabel(c Change) string {
+	if c.Text != "" {
+		return c.Text
+	}
+	return fmt.Sprintf("change %s", c.User)
 }
 
 type applier struct {
@@ -55,6 +216,7 @@ type applier struct {
 	org    string
 	live   *github.Live
 	teams  map[string]int64
+	owners *ownerState
 }
 
 func (a *applier) apply(ctx context.Context, c Change) error {
@@ -87,7 +249,14 @@ func (a *applier) apply(ctx context.Context, c Change) error {
 	case ConvertMember:
 		return a.client.ConvertMember(ctx, a.org, c.User)
 	case SetMemberRole:
-		return a.client.SetMemberRole(ctx, a.org, c.User, c.Permission)
+		membership, err := a.client.SetMemberRole(ctx, a.org, c.User, c.Permission)
+		if err != nil {
+			return err
+		}
+		if c.Permission == "admin" {
+			return a.owners.verifyPromotion(c, membership)
+		}
+		return nil
 	case Invite:
 		ids := []int64{}
 		for _, slug := range c.Teams {

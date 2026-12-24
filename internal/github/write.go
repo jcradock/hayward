@@ -71,8 +71,31 @@ func (c *Client) Invite(ctx context.Context, org string, user int64, role string
 	return c.write(ctx, "POST", "/orgs/"+org+"/invitations", map[string]any{"invitee_id": user, "role": role, "team_ids": teams})
 }
 
-func (c *Client) SetMemberRole(ctx context.Context, org, login, role string) error {
-	return c.write(ctx, "PUT", "/orgs/"+org+"/memberships/"+login, map[string]string{"role": role})
+type Membership struct {
+	State  string
+	Role   string
+	Login  string
+	UserID int64
+}
+
+func (c *Client) SetMemberRole(ctx context.Context, org, login, role string) (Membership, error) {
+	var body struct {
+		State string `json:"state"`
+		Role  string `json:"role"`
+		User  *struct {
+			Login string `json:"login"`
+			ID    int64  `json:"id"`
+		} `json:"user"`
+	}
+	if _, err := c.send(ctx, "PUT", "/orgs/"+org+"/memberships/"+login, map[string]string{"role": role}, &body); err != nil {
+		return Membership{}, err
+	}
+	m := Membership{State: body.State, Role: body.Role}
+	if body.User != nil {
+		m.Login = body.User.Login
+		m.UserID = body.User.ID
+	}
+	return m, nil
 }
 
 func (c *Client) RemoveMember(ctx context.Context, org, login string) error {

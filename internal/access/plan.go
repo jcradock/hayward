@@ -114,7 +114,7 @@ func Build(head *config.Org, live *github.Live) *Plan {
 	}
 
 	slices.SortStableFunc(b.plan.Changes, func(x, y Change) int {
-		return cmp.Or(cmp.Compare(x.Op, y.Op), cmp.Compare(x.Settings.Depth, y.Settings.Depth), strings.Compare(x.Text, y.Text))
+		return cmp.Or(cmp.Compare(changeOrder(x), changeOrder(y)), cmp.Compare(x.Settings.Depth, y.Settings.Depth), strings.Compare(x.Text, y.Text))
 	})
 	slices.Sort(b.plan.Waiting)
 	slices.Sort(b.plan.Renamed)
@@ -160,16 +160,31 @@ func (b *builder) user(login string) string {
 func (b *builder) members() {
 	byID := map[int64]string{}
 	for key, member := range b.live.Members {
-		byID[member.ID] = key
+		if member.ID != 0 {
+			byID[member.ID] = key
+		}
 	}
 	declared := map[string]config.Member{}
-	for key, member := range b.head.Members {
+	conflicted := map[string]bool{}
+	for _, key := range slices.Sorted(maps.Keys(b.head.Members)) {
+		member := b.head.Members[key]
 		if current, exists := byID[member.ID]; member.ID != 0 && exists && current != key {
+			if _, both := b.head.Members[current]; both {
+				b.blocked("user %s was renamed to %s, which is also declared", member.Login, b.live.Members[current].Login)
+				conflicted[current] = true
+				delete(declared, current)
+				b.known[current] = true
+				continue
+			}
 			b.users[key] = current
 			b.plan.Renamed = append(b.plan.Renamed, fmt.Sprintf("user %s is now %s", member.Login, b.live.Members[current].Login))
 		}
-		declared[b.user(member.Login)] = member
-		b.known[b.user(member.Login)] = true
+		target := b.user(member.Login)
+		if conflicted[target] {
+			continue
+		}
+		declared[target] = member
+		b.known[target] = true
 	}
 	guests := map[string]bool{}
 	for _, repo := range b.head.Repos {
@@ -195,16 +210,60 @@ func (b *builder) members() {
 			b.change(Change{Op: RemoveMember, User: invitation.Login, Removal: true}, "cancel the invitation for %s", invitation.Login)
 		}
 	}
+	// Only active organisation members who remain admin or are eligible to be
+	// promoted count toward surviving owners. Pending invitations, new invites,
+	// missing accounts and identity mismatches are never active owners.
+	liveOwners := 0
+	projectedOwners := 0
 	for key, member := range b.live.Members {
+		if member.Admin {
+			liveOwners++
+		}
+		if conflicted[key] {
+			if member.Admin {
+				projectedOwners++
+			}
+			continue
+		}
+		if want, wanted := declared[key]; wanted {
+			if want.ID != 0 && want.ID != member.ID {
+				if member.Admin {
+					projectedOwners++
+				}
+				continue
+			}
+			if want.Admin && (member.Admin || member.ID > 0) {
+				projectedOwners++
+			}
+			continue
+		}
+		if !guests[key] && len(b.missing) > 0 && !b.known[key] && member.Admin {
+			projectedOwners++
+		}
+	}
+	protectOwners := liveOwners > 0 && projectedOwners == 0
+	for _, key := range slices.Sorted(maps.Keys(b.live.Members)) {
+		member := b.live.Members[key]
+		if conflicted[key] {
+			continue
+		}
 		if _, wanted := declared[key]; wanted {
 			continue
 		}
 		if guests[key] {
+			if protectOwners && member.Admin {
+				b.blocked("cannot convert %s to an outside collaborator: no active organisation owner would remain", member.Login)
+				continue
+			}
 			b.leaving[key] = true
 			b.change(Change{Op: ConvertMember, User: member.Login, Removal: true}, "make %s an outside collaborator instead of a member", member.Login)
 			continue
 		}
 		if !b.hold(member.Login) {
+			if protectOwners && member.Admin {
+				b.blocked("cannot remove %s from the organisation: no active organisation owner would remain", member.Login)
+				continue
+			}
 			b.leaving[key] = true
 			b.seats++
 			b.change(Change{Op: RemoveMember, User: member.Login, Removal: true}, "remove %s from the organisation", member.Login)
@@ -218,7 +277,17 @@ func (b *builder) members() {
 				continue
 			}
 			if current.Admin != member.Admin {
-				b.change(Change{Op: SetMemberRole, User: current.Login, Permission: orgRole(member.Admin)}, "make %s %s (was %s)", current.Login, role(member.Admin), role(current.Admin))
+				if protectOwners && current.Admin && !member.Admin {
+					b.blocked("cannot demote %s to a member: no active organisation owner would remain", current.Login)
+					continue
+				}
+				b.change(Change{
+					Op:         SetMemberRole,
+					User:       current.Login,
+					UserID:     current.ID,
+					Permission: orgRole(member.Admin),
+					Removal:    current.Admin && !member.Admin,
+				}, "make %s %s (was %s)", current.Login, role(member.Admin), role(current.Admin))
 			}
 			continue
 		}
@@ -236,6 +305,10 @@ func (b *builder) members() {
 		}
 		if member.ID != 0 && member.ID != b.live.UserIDs[key] {
 			b.blocked("login %s now belongs to a different account than id %d", member.Login, member.ID)
+			continue
+		}
+		if b.live.UserIDs[key] == 0 {
+			b.blocked("user %s could not be resolved to a GitHub account id", member.Login)
 			continue
 		}
 		if !b.takeSeat() {
@@ -277,7 +350,12 @@ func (b *builder) teams() {
 			b.change(Change{Op: CreateTeam, Team: slug, Settings: team}, "create team %s", slug)
 			current = &github.Team{}
 		} else if fields := teamDifferences(team, current); len(fields) > 0 {
-			b.change(Change{Op: UpdateTeam, Team: slug, Settings: team}, "update team %s: %s", slug, strings.Join(fields, ", "))
+			b.change(Change{
+				Op:       UpdateTeam,
+				Team:     slug,
+				Settings: team,
+				Removal:  b.losesTeamParent(current.Parent, team.Parent),
+			}, "update team %s: %s", slug, strings.Join(fields, ", "))
 		}
 		b.teamMembers(slug, team, current)
 	}
@@ -333,7 +411,13 @@ func (b *builder) teamMembers(slug string, team config.Team, current *github.Tea
 		if !exists {
 			b.change(Change{Op: SetTeamMember, Team: slug, User: member.Login, Permission: role}, "add %s to team %s", member.Login, slug)
 		} else if have.Maintainer != (role == "maintainer") {
-			b.change(Change{Op: SetTeamMember, Team: slug, User: member.Login, Permission: role}, "make %s a %s of team %s", member.Login, role, slug)
+			b.change(Change{
+				Op:         SetTeamMember,
+				Team:       slug,
+				User:       member.Login,
+				Permission: role,
+				Removal:    have.Maintainer && role != "maintainer",
+			}, "make %s a %s of team %s", member.Login, role, slug)
 		}
 	}
 	for key, member := range current.Members {
@@ -454,7 +538,13 @@ func (b *builder) repoTeams(key string, live *github.Repo, head config.Repo) {
 		if have == want || (have != "" && have == inherited && config.Rank(want) < config.Rank(have)) {
 			continue
 		}
-		b.change(Change{Op: SetTeamRepo, Team: team, Repo: live.Name, Permission: want}, "give team %s %s on %s%s", team, want, live.Name, was(have))
+		b.change(Change{
+			Op:         SetTeamRepo,
+			Team:       team,
+			Repo:       live.Name,
+			Permission: want,
+			Removal:    isPermissionDowngrade(have, want),
+		}, "give team %s %s on %s%s", team, want, live.Name, was(have))
 	}
 	for slug := range b.live.Teams {
 		have, inherited := b.teamAccess(slug, key)
@@ -511,7 +601,13 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 				continue
 			}
 		}
-		b.change(Change{Op: SetCollaborator, User: want.Login, Repo: live.Name, Permission: want.Permission}, "give collaborator %s %s on %s%s", want.Login, want.Permission, live.Name, was(have.Permission))
+		b.change(Change{
+			Op:         SetCollaborator,
+			User:       want.Login,
+			Repo:       live.Name,
+			Permission: want.Permission,
+			Removal:    active && isPermissionDowngrade(have.Permission, want.Permission),
+		}, "give collaborator %s %s on %s%s", want.Login, want.Permission, live.Name, was(have.Permission))
 	}
 	for login, have := range live.Direct {
 		if managed && have.Overall {
@@ -545,6 +641,85 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 			b.change(Change{Op: CancelRepoInvitation, User: invitation.Login, Repo: live.Name, InvitationID: invitation.ID, Removal: true}, "cancel the invitation for %s to %s", invitation.Login, live.Name)
 		}
 	}
+}
+
+func changeOrder(c Change) int {
+	switch c.Op {
+	case CreateTeam:
+		return 0
+	case UpdateTeam:
+		return 1
+	case SetMemberRole:
+		if c.Permission == "admin" {
+			return 2
+		}
+		return 5
+	case RemoveMember:
+		return 3
+	case ConvertMember:
+		return 4
+	case Invite:
+		return 6
+	case SetTeamMember:
+		return 7
+	case RemoveTeamMember:
+		return 8
+	case AddTeamRole:
+		return 9
+	case RemoveTeamRole:
+		return 10
+	case AddUserRole:
+		return 11
+	case RemoveUserRole:
+		return 12
+	case SetTeamRepo:
+		return 13
+	case RemoveTeamRepo:
+		return 14
+	case SetCollaborator:
+		return 15
+	case RemoveCollaborator:
+		return 16
+	case CancelRepoInvitation:
+		return 17
+	case DeleteTeam:
+		return 18
+	default:
+		return 19
+	}
+}
+
+func isPermissionDowngrade(have, want string) bool {
+	if have == "" || have == want {
+		return false
+	}
+	haveRank, wantRank := config.Rank(have), config.Rank(want)
+	if haveRank < 0 || wantRank < 0 {
+		return true
+	}
+	return wantRank < haveRank
+}
+
+func (b *builder) losesTeamParent(haveParent, wantParent string) bool {
+	if haveParent == "" || haveParent == wantParent {
+		return false
+	}
+	if wantParent == "" {
+		return true
+	}
+	seen := map[string]bool{}
+	for cur := wantParent; cur != "" && !seen[cur]; {
+		if cur == haveParent {
+			return false
+		}
+		seen[cur] = true
+		parent, ok := b.head.Teams[cur]
+		if !ok {
+			break
+		}
+		cur = parent.Parent
+	}
+	return true
 }
 
 func role(admin bool) string {
