@@ -4,123 +4,1352 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
+	"regexp"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/jcradock/hayward/internal/config"
 )
 
-// The REST grant and GraphQL team query share one piece of mutable state.
-// All requests end at this transport, including unexpected ones.
-func TestCLIReconcilesTeamGrant(t *testing.T) {
+// Offline stateful GitHub simulation for end-to-end CLI tests.
+// All types, fixtures, and scenarios live in this file so the simulation is
+// easy to amend or remove without touching production code.
+
+type simMember struct {
+	login string
+	id    int64
+	admin bool
+}
+
+type simOrgInvite struct {
+	id        int64
+	login     string
+	role      string
+	teamIDs   []int64
+	createdAt time.Time
+}
+
+type simTeamMember struct {
+	login      string
+	maintainer bool
+}
+
+type simTeam struct {
+	id            int64
+	slug          string
+	name          string
+	description   string
+	closed        bool
+	notifications string
+	parent        string
+	members       map[string]simTeamMember
+	repos         map[string]string // repo key -> REST permission (pull, triage, push, maintain, admin)
+}
+
+type simCollaborator struct {
+	login      string
+	permission string // REST permission
+}
+
+type simRepo struct {
+	name          string
+	archived      bool
+	collaborators map[string]simCollaborator
+}
+
+type simFault struct {
+	match   func(method, path string, body []byte) bool
+	status  int
+	headers http.Header
+	body    string
+}
+
+type simGitHub struct {
+	t   *testing.T
+	mu  sync.Mutex
+	org string
+
+	token                 string
+	oauthScopes           string
+	denyPermissionSources bool
+	rateLimitRemaining    int
+
+	nextID        int64
+	members       map[string]simMember
+	externalUsers map[string]simMember
+	invitations   []simOrgInvite
+	teams         map[string]*simTeam
+	repos         map[string]*simRepo
+	faults        []simFault
+
+	requests                []string
+	writeAttempts           []string
+	appliedWrites           []string
+	roleReads               int
+	rateLimitReads          int
+	permissionSourceQueries int
+}
+
+var simSlugSep = regexp.MustCompile(`[^a-z0-9_]+`)
+
+func simSlugify(name string) string {
+	return strings.Trim(simSlugSep.ReplaceAllString(strings.ToLower(name), "-"), "-")
+}
+
+func simGraphQLPermission(perm string) string {
+	switch perm {
+	case "pull":
+		return "READ"
+	case "push":
+		return "WRITE"
+	default:
+		return strings.ToUpper(perm)
+	}
+}
+
+func simPublicPermission(perm string) string {
+	switch perm {
+	case "pull":
+		return "read"
+	case "push":
+		return "write"
+	default:
+		return perm
+	}
+}
+
+func newSimGitHub(t *testing.T, org string) *simGitHub {
+	t.Helper()
 	t.Chdir(t.TempDir())
-	t.Setenv("GITHUB_TOKEN", "fake-token")
+	const fakeToken = "fake-token"
+	t.Setenv("GITHUB_TOKEN", fakeToken)
+
+	sim := &simGitHub{
+		t:                  t,
+		org:                org,
+		token:              fakeToken,
+		oauthScopes:        "read:org, repo",
+		rateLimitRemaining: 500,
+		nextID:             100,
+		members:            map[string]simMember{},
+		externalUsers:      map[string]simMember{},
+		teams:              map[string]*simTeam{},
+		repos:              map[string]*simRepo{},
+	}
+
 	previous := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = previous })
+	http.DefaultTransport = fakeTransport(sim.roundTrip)
+	return sim
+}
 
-	grant := "WRITE"
-	writes := 0
-	http.DefaultTransport = fakeTransport(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Host != "api.github.com" || r.Header.Get("Authorization") != "Bearer fake-token" {
-			t.Fatal("unexpected GitHub destination or credentials")
-		}
-		body := "{}"
-		status := http.StatusOK
-		switch r.Method + " " + r.URL.Path {
-		case "GET /orgs/acme":
-			body = `{"plan":{"name":"free"}}`
-		case "GET /orgs/acme/invitations", "GET /repos/acme/service/invitations":
-			body = "[]"
-		case "GET /rate_limit":
-			body = `{"resources":{"core":{"remaining":100}}}`
-		case "POST /graphql":
-			var payload struct {
-				Query     string
-				Variables struct{ Org string }
-			}
-			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-				t.Fatal(err)
-			}
-			if err := checkReadQuery(payload.Query); err != nil {
-				t.Fatal(err)
-			}
-			if payload.Variables.Org != "acme" {
-				t.Fatalf("unexpected organisation %q", payload.Variables.Org)
-			}
-			switch {
-			case strings.Contains(payload.Query, "membersWithRole("):
-				body = `{"data":{"organization":{"membersWithRole":{"edges":[{"role":"ADMIN","node":{"login":"alice","databaseId":1}}]}}}}`
-			case strings.Contains(payload.Query, "teams("):
-				body = fmt.Sprintf(`{"data":{"organization":{"teams":{"nodes":[{
- "databaseId":2,"slug":"core","name":"Core","privacy":"VISIBLE",
- "notificationSetting":"NOTIFICATIONS_ENABLED","members":{"edges":[]},
- "repositories":{"edges":[{"permission":%q,"node":{"name":"service"}}]}
- }]}}}}`, grant)
-			case strings.Contains(payload.Query, "collaborators(affiliation:DIRECT"):
-				body = `{"data":{"organization":{"repositories":{"nodes":[{"name":"service","collaborators":{"edges":[]}}]}}}}`
-			default:
-				t.Fatalf("unexpected query %s", payload.Query)
-			}
-		case "PUT /orgs/acme/teams/core/repos/acme/service":
-			writes++
-			var update struct{ Permission string }
-			if err := json.NewDecoder(r.Body).Decode(&update); err != nil {
-				t.Fatal(err)
-			}
-			if update.Permission != "push" {
-				t.Fatalf("expected REST push, got %q", update.Permission)
-			}
-			grant = "WRITE"
-			status, body = http.StatusNoContent, ""
-		default:
-			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
-		}
-		headers := make(http.Header)
-		headers.Set("X-OAuth-Scopes", "read:org, repo")
-		return &http.Response{StatusCode: status, Header: headers, Body: io.NopCloser(strings.NewReader(body))}, nil
-	})
+func (s *simGitHub) addMember(login string, id int64, admin bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.members[config.Key(login)] = simMember{login: login, id: id, admin: admin}
+}
 
-	cli := func(wantFailure bool, args ...string) string {
-		t.Helper()
-		var out strings.Builder
-		err := run(t.Context(), args, &out)
-		if (err != nil) != wantFailure {
-			t.Fatalf("hayward %v: %v\n%s", args, err, out.String())
-		}
-		return out.String()
+func (s *simGitHub) addExternalUser(login string, id int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.externalUsers[config.Key(login)] = simMember{login: login, id: id}
+}
+
+func (s *simGitHub) addTeam(slug, name, parent string, closed bool, notifications string) *simTeam {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if notifications == "" {
+		notifications = "notifications_enabled"
 	}
-	exported := cli(false, "--import", "--org", "acme")
-	if !strings.Contains(exported, "core: write") {
-		t.Fatalf("missing team grant:\n%s", exported)
+	s.nextID++
+	team := &simTeam{
+		id:            s.nextID,
+		slug:          slug,
+		name:          name,
+		closed:        closed,
+		notifications: notifications,
+		parent:        parent,
+		members:       map[string]simTeamMember{},
+		repos:         map[string]string{},
+	}
+	s.teams[slug] = team
+	return team
+}
+
+func (s *simGitHub) setTeamMember(slug, login string, maintainer bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.teams[slug].members[config.Key(login)] = simTeamMember{login: login, maintainer: maintainer}
+}
+
+func (s *simGitHub) addRepo(name string, archived bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.repos[config.Key(name)] = &simRepo{
+		name:          name,
+		archived:      archived,
+		collaborators: map[string]simCollaborator{},
+	}
+}
+
+func (s *simGitHub) setTeamGrant(slug, repo, permission string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.teams[slug].repos[config.Key(repo)] = permission
+}
+
+func (s *simGitHub) setCollaborator(repo, login, permission string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.repos[config.Key(repo)].collaborators[config.Key(login)] = simCollaborator{
+		login:      login,
+		permission: permission,
+	}
+}
+
+func (s *simGitHub) failOnce(match func(method, path string, body []byte) bool, status int, headers http.Header, body string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.faults = append(s.faults, simFault{match: match, status: status, headers: headers, body: body})
+}
+
+func (s *simGitHub) acceptOrgInvite(login string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := config.Key(login)
+	idx := slices.IndexFunc(s.invitations, func(inv simOrgInvite) bool { return config.Key(inv.login) == key })
+	if idx < 0 {
+		s.t.Fatalf("no pending invitation for %s", login)
+	}
+	inv := s.invitations[idx]
+	s.invitations = slices.Delete(s.invitations, idx, idx+1)
+	id := s.externalUsers[key].id
+	if id == 0 {
+		s.nextID++
+		id = s.nextID
+	}
+	s.members[key] = simMember{login: inv.login, id: id, admin: inv.role == "admin"}
+	byID := map[int64]*simTeam{}
+	for _, team := range s.teams {
+		byID[team.id] = team
+	}
+	for _, teamID := range inv.teamIDs {
+		if team, ok := byID[teamID]; ok {
+			team.members[key] = simTeamMember{login: inv.login}
+		}
+	}
+}
+
+func (s *simGitHub) resetLog() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.requests = nil
+	s.writeAttempts = nil
+	s.appliedWrites = nil
+	s.roleReads = 0
+	s.rateLimitReads = 0
+	s.permissionSourceQueries = 0
+}
+
+func (s *simGitHub) snapshotLogs() (requests, writeAttempts, appliedWrites []string, roleReads, rateLimitReads, permissionSourceQueries int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.requests), slices.Clone(s.writeAttempts), slices.Clone(s.appliedWrites), s.roleReads, s.rateLimitReads, s.permissionSourceQueries
+}
+
+// effectiveTeamRepoLocked computes a team's effective permission on a repository,
+// matching GitHub's parent-to-child permission inheritance.
+func (s *simGitHub) effectiveTeamRepoLocked(slug, repoKey string) string {
+	best := ""
+	seen := map[string]bool{}
+	for cur := slug; cur != "" && !seen[cur]; {
+		seen[cur] = true
+		team, ok := s.teams[cur]
+		if !ok {
+			break
+		}
+		if perm := team.repos[repoKey]; perm != "" && (best == "" || config.Rank(perm) > config.Rank(best)) {
+			best = perm
+		}
+		cur = team.parent
+	}
+	return best
+}
+
+func (s *simGitHub) effectiveTeamRepo(slug, repo string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.effectiveTeamRepoLocked(slug, config.Key(repo))
+}
+
+func (s *simGitHub) hasAdminOrgScopeLocked() bool {
+	return slices.Contains(strings.Fields(strings.ReplaceAll(s.oauthScopes, ",", " ")), "admin:org")
+}
+
+func (s *simGitHub) roundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Scheme != "https" || r.URL.Host != "api.github.com" {
+		s.t.Errorf("unexpected GitHub destination: %s", r.URL.String())
+		return nil, fmt.Errorf("unexpected destination %s", r.URL.String())
+	}
+	if r.Header.Get("Authorization") != "Bearer "+s.token {
+		s.t.Errorf("unexpected Authorization header on %s %s", r.Method, r.URL.Path)
+		return nil, fmt.Errorf("unexpected credentials")
+	}
+
+	var reqBody []byte
+	if r.Body != nil {
+		var err error
+		reqBody, err = io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	key := r.Method + " " + r.URL.Path
+	s.requests = append(s.requests, key)
+	isWrite := r.Method != http.MethodGet && r.URL.Path != "/graphql"
+	if isWrite {
+		s.writeAttempts = append(s.writeAttempts, key)
+	}
+
+	// Check injected one-shot faults before handling the request.
+	for i, fault := range s.faults {
+		if fault.match(r.Method, r.URL.Path, reqBody) {
+			s.faults = slices.Delete(s.faults, i, i+1)
+			headers := make(http.Header)
+			if s.oauthScopes != "" {
+				headers.Set("X-OAuth-Scopes", s.oauthScopes)
+			}
+			for k, vals := range fault.headers {
+				headers[k] = slices.Clone(vals)
+			}
+			return &http.Response{
+				StatusCode: fault.status,
+				Header:     headers,
+				Body:       io.NopCloser(strings.NewReader(fault.body)),
+			}, nil
+		}
+	}
+
+	status, body, err := s.handleLocked(r.Method, r.URL.Path, reqBody)
+	if err != nil {
+		return nil, err
+	}
+	if isWrite && status >= 200 && status < 300 {
+		s.appliedWrites = append(s.appliedWrites, key)
+	}
+
+	headers := make(http.Header)
+	if s.oauthScopes != "" {
+		headers.Set("X-OAuth-Scopes", s.oauthScopes)
+	}
+	return &http.Response{
+		StatusCode: status,
+		Header:     headers,
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}, nil
+}
+
+func (s *simGitHub) handleLocked(method, path string, reqBody []byte) (int, string, error) {
+	orgPrefix := "/orgs/" + s.org
+	reposPrefix := "/repos/" + s.org + "/"
+
+	switch {
+	case method == http.MethodGet && path == orgPrefix:
+		return http.StatusOK, `{"plan":{"name":"free"}}`, nil
+
+	case method == http.MethodGet && path == "/rate_limit":
+		s.rateLimitReads++
+		return http.StatusOK, fmt.Sprintf(`{"resources":{"core":{"remaining":%d,"reset":%d}}}`, s.rateLimitRemaining, time.Now().Add(time.Hour).Unix()), nil
+
+	case method == http.MethodGet && path == orgPrefix+"/organization-roles":
+		s.roleReads++
+		return http.StatusForbidden, `{"message":"Resource not accessible by token"}`, nil
+
+	case method == http.MethodGet && path == orgPrefix+"/invitations":
+		type wireInv struct {
+			ID        int64     `json:"id"`
+			Login     string    `json:"login"`
+			Role      string    `json:"role"`
+			CreatedAt time.Time `json:"created_at"`
+		}
+		out := make([]wireInv, 0, len(s.invitations))
+		for _, inv := range s.invitations {
+			out = append(out, wireInv{ID: inv.id, Login: inv.login, Role: inv.role, CreatedAt: inv.createdAt})
+		}
+		data, err := json.Marshal(out)
+		return http.StatusOK, string(data), err
+
+	case method == http.MethodPost && path == "/graphql":
+		return s.handleGraphQLLocked(reqBody)
+
+	case method == http.MethodGet && strings.HasPrefix(path, "/users/"):
+		login := strings.TrimPrefix(path, "/users/")
+		key := config.Key(login)
+		if m, ok := s.members[key]; ok {
+			return http.StatusOK, fmt.Sprintf(`{"id":%d}`, m.id), nil
+		}
+		if u, ok := s.externalUsers[key]; ok {
+			return http.StatusOK, fmt.Sprintf(`{"id":%d}`, u.id), nil
+		}
+		return http.StatusNotFound, `{"message":"Not Found"}`, nil
+
+	case method == http.MethodGet && strings.HasPrefix(path, reposPrefix) && strings.HasSuffix(path, "/invitations"):
+		repoName := strings.TrimSuffix(strings.TrimPrefix(path, reposPrefix), "/invitations")
+		if _, ok := s.repos[config.Key(repoName)]; !ok {
+			return http.StatusNotFound, `{"message":"Not Found"}`, nil
+		}
+		return http.StatusOK, "[]", nil
+
+	case method == http.MethodPost && path == orgPrefix+"/teams":
+		var req struct {
+			Name          string `json:"name"`
+			Description   string `json:"description"`
+			Privacy       string `json:"privacy"`
+			Notifications string `json:"notification_setting"`
+			ParentID      *int64 `json:"parent_team_id"`
+		}
+		if err := json.Unmarshal(reqBody, &req); err != nil {
+			return http.StatusBadRequest, `{"message":"invalid json"}`, nil
+		}
+		slug := simSlugify(req.Name)
+		if _, exists := s.teams[slug]; exists {
+			return http.StatusUnprocessableEntity, `{"message":"team already exists"}`, nil
+		}
+		parentSlug := ""
+		if req.ParentID != nil {
+			found := s.teamByIDLocked(*req.ParentID)
+			if found == nil {
+				return http.StatusUnprocessableEntity, `{"message":"parent team not found"}`, nil
+			}
+			parentSlug = found.slug
+		}
+		s.nextID++
+		notifications := req.Notifications
+		if notifications == "" {
+			notifications = "notifications_enabled"
+		}
+		s.teams[slug] = &simTeam{
+			id:            s.nextID,
+			slug:          slug,
+			name:          req.Name,
+			description:   req.Description,
+			closed:        req.Privacy != "secret",
+			notifications: notifications,
+			parent:        parentSlug,
+			members:       map[string]simTeamMember{},
+			repos:         map[string]string{},
+		}
+		return http.StatusCreated, fmt.Sprintf(`{"id":%d,"slug":%q}`, s.nextID, slug), nil
+
+	case method == http.MethodPost && path == orgPrefix+"/invitations":
+		var req struct {
+			InviteeID int64   `json:"invitee_id"`
+			Role      string  `json:"role"`
+			TeamIDs   []int64 `json:"team_ids"`
+		}
+		if err := json.Unmarshal(reqBody, &req); err != nil {
+			return http.StatusBadRequest, `{"message":"invalid json"}`, nil
+		}
+		login := ""
+		for _, u := range s.externalUsers {
+			if u.id == req.InviteeID {
+				login = u.login
+				break
+			}
+		}
+		if login == "" {
+			return http.StatusUnprocessableEntity, `{"message":"unknown invitee"}`, nil
+		}
+		for _, tid := range req.TeamIDs {
+			if s.teamByIDLocked(tid) == nil {
+				return http.StatusUnprocessableEntity, `{"message":"unknown team id"}`, nil
+			}
+		}
+		s.nextID++
+		s.invitations = append(s.invitations, simOrgInvite{
+			id:        s.nextID,
+			login:     login,
+			role:      req.Role,
+			teamIDs:   slices.Clone(req.TeamIDs),
+			createdAt: time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC),
+		})
+		return http.StatusCreated, `{}`, nil
+
+	case strings.HasPrefix(path, orgPrefix+"/teams/"):
+		return s.handleTeamWriteLocked(method, strings.TrimPrefix(path, orgPrefix+"/teams/"), reqBody)
+	}
+
+	s.t.Errorf("unexpected request %s %s", method, path)
+	return http.StatusNotFound, `{"message":"unexpected request"}`, fmt.Errorf("unexpected request %s %s", method, path)
+}
+
+func (s *simGitHub) handleTeamWriteLocked(method, rest string, reqBody []byte) (int, string, error) {
+	parts := strings.Split(rest, "/")
+	slug := parts[0]
+	team, ok := s.teams[slug]
+	if !ok {
+		return http.StatusNotFound, `{"message":"Not Found"}`, nil
+	}
+
+	switch {
+	case len(parts) == 1 && method == http.MethodPatch:
+		var req struct {
+			Name          string `json:"name"`
+			Description   string `json:"description"`
+			Privacy       string `json:"privacy"`
+			Notifications string `json:"notification_setting"`
+			ParentID      *int64 `json:"parent_team_id"`
+		}
+		if err := json.Unmarshal(reqBody, &req); err != nil {
+			return http.StatusBadRequest, `{"message":"invalid json"}`, nil
+		}
+		if req.ParentID == nil {
+			team.parent = ""
+		} else {
+			parent := s.teamByIDLocked(*req.ParentID)
+			if parent == nil {
+				return http.StatusUnprocessableEntity, `{"message":"parent team not found"}`, nil
+			}
+			team.parent = parent.slug
+		}
+		team.name = req.Name
+		team.description = req.Description
+		team.closed = req.Privacy != "secret"
+		if req.Notifications != "" {
+			team.notifications = req.Notifications
+		}
+		return http.StatusOK, `{}`, nil
+
+	case len(parts) == 3 && parts[1] == "memberships":
+		login := parts[2]
+		key := config.Key(login)
+		switch method {
+		case http.MethodPut:
+			member, exists := s.members[key]
+			if !exists {
+				return http.StatusNotFound, `{"message":"member not found"}`, nil
+			}
+			var req struct {
+				Role string `json:"role"`
+			}
+			if err := json.Unmarshal(reqBody, &req); err != nil {
+				return http.StatusBadRequest, `{"message":"invalid json"}`, nil
+			}
+			team.members[key] = simTeamMember{login: member.login, maintainer: req.Role == "maintainer"}
+			return http.StatusOK, `{}`, nil
+		case http.MethodDelete:
+			delete(team.members, key)
+			return http.StatusNoContent, "", nil
+		}
+
+	case len(parts) == 4 && parts[1] == "repos" && parts[2] == s.org:
+		repoKey := config.Key(parts[3])
+		repo, exists := s.repos[repoKey]
+		if !exists {
+			return http.StatusNotFound, `{"message":"Not Found"}`, nil
+		}
+		if repo.archived {
+			return http.StatusForbidden, `{"message":"Repository was archived so is read-only."}`, nil
+		}
+		switch method {
+		case http.MethodPut:
+			var req struct {
+				Permission string `json:"permission"`
+			}
+			if err := json.Unmarshal(reqBody, &req); err != nil {
+				return http.StatusBadRequest, `{"message":"invalid json"}`, nil
+			}
+			team.repos[repoKey] = req.Permission
+			return http.StatusNoContent, "", nil
+		case http.MethodDelete:
+			delete(team.repos, repoKey)
+			return http.StatusNoContent, "", nil
+		}
+	}
+
+	s.t.Errorf("unexpected team request %s /orgs/%s/teams/%s", method, s.org, rest)
+	return http.StatusNotFound, `{"message":"unexpected request"}`, fmt.Errorf("unexpected team request")
+}
+
+func (s *simGitHub) handleGraphQLLocked(reqBody []byte) (int, string, error) {
+	var payload struct {
+		Query     string
+		Variables struct {
+			Org string
+		}
+	}
+	if err := json.Unmarshal(reqBody, &payload); err != nil {
+		return http.StatusBadRequest, `{"message":"invalid graphql payload"}`, nil
+	}
+	if payload.Variables.Org != s.org {
+		s.t.Errorf("unexpected GraphQL organisation %q, want %q", payload.Variables.Org, s.org)
+		return http.StatusNotFound, `{"errors":[{"message":"org not found"}]}`, nil
+	}
+
+	wantsSources := strings.Contains(payload.Query, "permissionSources")
+	if wantsSources {
+		s.permissionSourceQueries++
+	}
+	// Classic tokens without admin:org must keep every GraphQL query within the
+	// reviewed least-privilege field list.
+	if s.oauthScopes != "" && !s.hasAdminOrgScopeLocked() {
+		if err := checkReadQuery(payload.Query); err != nil {
+			s.t.Errorf("least-privilege GraphQL regression: %v", err)
+			return http.StatusForbidden, `{"errors":[{"message":"forbidden field"}]}`, nil
+		}
+	}
+
+	switch {
+	case strings.Contains(payload.Query, "membersWithRole("):
+		type edge struct {
+			Role string `json:"role"`
+			Node struct {
+				Login      string `json:"login"`
+				DatabaseID int64  `json:"databaseId"`
+			} `json:"node"`
+		}
+		edges := make([]edge, 0, len(s.members))
+		for _, k := range slices.Sorted(maps.Keys(s.members)) {
+			m := s.members[k]
+			role := "MEMBER"
+			if m.admin {
+				role = "ADMIN"
+			}
+			e := edge{Role: role}
+			e.Node.Login = m.login
+			e.Node.DatabaseID = m.id
+			edges = append(edges, e)
+		}
+		data, err := json.Marshal(map[string]any{
+			"data": map[string]any{
+				"organization": map[string]any{
+					"membersWithRole": map[string]any{
+						"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+						"edges":    edges,
+					},
+				},
+			},
+		})
+		return http.StatusOK, string(data), err
+
+	case strings.Contains(payload.Query, "teams("):
+		nodes := make([]map[string]any, 0, len(s.teams))
+		for _, slug := range slices.Sorted(maps.Keys(s.teams)) {
+			team := s.teams[slug]
+			privacy := "SECRET"
+			if team.closed {
+				privacy = "VISIBLE"
+			}
+			var parent any
+			if team.parent != "" {
+				parent = map[string]any{"slug": team.parent}
+			}
+
+			memberEdges := make([]map[string]any, 0, len(team.members))
+			for _, mk := range slices.Sorted(maps.Keys(team.members)) {
+				tm := team.members[mk]
+				role := "MEMBER"
+				if tm.maintainer {
+					role = "MAINTAINER"
+				}
+				id := s.members[mk].id
+				memberEdges = append(memberEdges, map[string]any{
+					"role": role,
+					"node": map[string]any{"login": tm.login, "databaseId": id},
+				})
+			}
+
+			repoEdges := make([]map[string]any, 0, len(s.repos))
+			for _, rk := range slices.Sorted(maps.Keys(s.repos)) {
+				if eff := s.effectiveTeamRepoLocked(slug, rk); eff != "" {
+					repoEdges = append(repoEdges, map[string]any{
+						"permission": simGraphQLPermission(eff),
+						"node":       map[string]any{"name": s.repos[rk].name},
+					})
+				}
+			}
+
+			nodes = append(nodes, map[string]any{
+				"databaseId":          team.id,
+				"slug":                team.slug,
+				"name":                team.name,
+				"description":         team.description,
+				"privacy":             privacy,
+				"notificationSetting": strings.ToUpper(team.notifications),
+				"parentTeam":          parent,
+				"members": map[string]any{
+					"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+					"edges":    memberEdges,
+				},
+				"repositories": map[string]any{
+					"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+					"edges":    repoEdges,
+				},
+			})
+		}
+		data, err := json.Marshal(map[string]any{
+			"data": map[string]any{
+				"organization": map[string]any{
+					"teams": map[string]any{
+						"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+						"nodes":    nodes,
+					},
+				},
+			},
+		})
+		return http.StatusOK, string(data), err
+
+	case strings.Contains(payload.Query, "collaborators(affiliation:DIRECT"):
+		if wantsSources && s.denyPermissionSources {
+			return http.StatusOK, `{"errors":[{"message":"permissionSources requires admin:org"}]}`, nil
+		}
+		if !wantsSources {
+			if err := checkReadQuery(payload.Query); err != nil {
+				s.t.Errorf("unreviewed fallback GraphQL query: %v", err)
+				return http.StatusForbidden, `{"errors":[{"message":"forbidden field"}]}`, nil
+			}
+		}
+		nodes := make([]map[string]any, 0, len(s.repos))
+		for _, rk := range slices.Sorted(maps.Keys(s.repos)) {
+			repo := s.repos[rk]
+			edges := make([]map[string]any, 0, len(repo.collaborators))
+			for _, ck := range slices.Sorted(maps.Keys(repo.collaborators)) {
+				collab := repo.collaborators[ck]
+				edge := map[string]any{
+					"permission": simGraphQLPermission(collab.permission),
+					"node":       map[string]any{"login": collab.login, "databaseId": s.userIDLocked(ck)},
+				}
+				if wantsSources {
+					edge["permissionSources"] = []map[string]any{
+						{
+							"roleName": simPublicPermission(collab.permission),
+							"source":   map[string]any{"__typename": "Repository"},
+						},
+					}
+				}
+				edges = append(edges, edge)
+			}
+			nodes = append(nodes, map[string]any{
+				"name":       repo.name,
+				"isArchived": repo.archived,
+				"collaborators": map[string]any{
+					"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+					"edges":    edges,
+				},
+			})
+		}
+		data, err := json.Marshal(map[string]any{
+			"data": map[string]any{
+				"organization": map[string]any{
+					"repositories": map[string]any{
+						"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+						"nodes":    nodes,
+					},
+				},
+			},
+		})
+		return http.StatusOK, string(data), err
+	}
+
+	s.t.Errorf("unexpected GraphQL query: %s", payload.Query)
+	return http.StatusBadRequest, `{"errors":[{"message":"unexpected query"}]}`, fmt.Errorf("unexpected graphql query")
+}
+
+func (s *simGitHub) teamByIDLocked(id int64) *simTeam {
+	for _, team := range s.teams {
+		if team.id == id {
+			return team
+		}
+	}
+	return nil
+}
+
+func (s *simGitHub) userIDLocked(key string) int64 {
+	if m, ok := s.members[key]; ok {
+		return m.id
+	}
+	return s.externalUsers[key].id
+}
+
+func runCLI(t *testing.T, wantFailure bool, args ...string) string {
+	t.Helper()
+	var out strings.Builder
+	err := run(t.Context(), args, &out)
+	if (err != nil) != wantFailure {
+		t.Fatalf("hayward %v: err=%v (wantFailure=%v)\n%s", args, err, wantFailure, out.String())
+	}
+	return out.String()
+}
+
+func TestCLIReconcilesTeamGrant(t *testing.T) {
+	sim := newSimGitHub(t, "acme")
+	sim.addMember("alice", 1, true)
+	sim.addTeam("core", "Core", "", true, "notifications_enabled")
+	sim.addRepo("service", false)
+	sim.setTeamGrant("core", "service", "push")
+
+	exported := runCLI(t, false, "--import", "--org", "acme")
+	parsed, err := config.ParseStandalone([]byte(exported))
+	if err != nil {
+		t.Fatalf("imported YAML invalid: %v\n%s", err, exported)
+	}
+	if got := parsed.Repos["service"].Teams["core"]; got != "push" {
+		t.Fatalf("imported core grant on service = %q, want push", got)
 	}
 	if err := os.WriteFile("hayward.yaml", []byte(exported), 0600); err != nil {
 		t.Fatal(err)
 	}
-	cli(false, "--strict")
-	if writes != 0 {
-		t.Fatal("import or preview wrote to GitHub")
+	runCLI(t, false, "--strict")
+	if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
+		t.Fatalf("import or preview wrote to GitHub: %v", writes)
 	}
 
 	// Simulate a manual elevation outside Hayward.
-	grant = "ADMIN"
-	if got := cli(false); !strings.Contains(got, "give team core push on service (was admin)") {
-		t.Fatal(got)
-	}
-	cli(true, "--strict")
-	if got := cli(true, "--apply", "--max-changes", "0"); !strings.Contains(got, "--max-changes=0") {
-		t.Fatal(got)
-	}
-	if writes != 0 || grant != "ADMIN" {
-		t.Fatal("preview or blocked apply modified access")
+	sim.setTeamGrant("core", "service", "admin")
+	runCLI(t, false)
+	runCLI(t, true, "--strict")
+	runCLI(t, true, "--apply", "--max-changes", "0")
+	if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 || sim.effectiveTeamRepo("core", "service") != "admin" {
+		t.Fatalf("preview or blocked apply modified access: writes=%v grant=%s", writes, sim.effectiveTeamRepo("core", "service"))
 	}
 
-	cli(false, "--apply")
-	if writes != 1 || grant != "WRITE" {
-		t.Fatalf("writes=%d grant=%s", writes, grant)
+	runCLI(t, false, "--apply")
+	_, attempts, applied, _, _, _ := sim.snapshotLogs()
+	if len(attempts) != 1 || len(applied) != 1 || sim.effectiveTeamRepo("core", "service") != "push" {
+		t.Fatalf("attempts=%v applied=%v grant=%s", attempts, applied, sim.effectiveTeamRepo("core", "service"))
 	}
-	cli(false, "--strict")
-	cli(false, "--apply")
-	if writes != 1 {
-		t.Fatal("a second apply repeated the write")
+
+	sim.resetLog()
+	runCLI(t, false, "--strict")
+	runCLI(t, false, "--apply")
+	if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
+		t.Fatalf("rerun repeated writes: %v", writes)
 	}
+}
+
+func TestCLIComplexOrgNestedTeamsAndPartialFailureRecovery(t *testing.T) {
+	sim := newSimGitHub(t, "northwind")
+	sim.addMember("alice", 1, true)
+	sim.addMember("bob", 2, false)
+	sim.addMember("carol", 3, false)
+	sim.addMember("dave", 4, false)
+	sim.addExternalUser("eve", 5)
+
+	// 3-level nested team hierarchy plus a secret unnested team.
+	sim.addTeam("engineering", "Engineering", "", true, "notifications_enabled")
+	sim.setTeamMember("engineering", "alice", true)
+	sim.setTeamMember("engineering", "bob", false)
+
+	sim.addTeam("platform", "Platform", "engineering", true, "notifications_enabled")
+	sim.setTeamMember("platform", "bob", true)
+	sim.setTeamMember("platform", "carol", false)
+
+	sim.addTeam("storage", "Storage", "platform", true, "notifications_enabled")
+	sim.setTeamMember("storage", "dave", false)
+
+	sim.addTeam("security", "Security", "", false, "notifications_disabled")
+	sim.setTeamMember("security", "alice", true)
+
+	sim.addRepo("api", false)
+	sim.addRepo("docs", false)
+	sim.addRepo("legacy", true)
+
+	// Parent/child/grandchild grants: docs is inherited through the hierarchy;
+	// api has explicit overrides at each level.
+	sim.setTeamGrant("engineering", "api", "pull")
+	sim.setTeamGrant("platform", "api", "push")
+	sim.setTeamGrant("storage", "api", "maintain")
+	sim.setTeamGrant("engineering", "docs", "pull")
+	sim.setTeamGrant("engineering", "legacy", "pull")
+
+	// Phase 1: Import, verify structural hierarchy & inheritance elision, validate offline, strict preview.
+	exported := runCLI(t, false, "--import", "--org", "northwind")
+	imported, err := config.ParseStandalone([]byte(exported))
+	if err != nil {
+		t.Fatalf("imported YAML invalid: %v\n%s", err, exported)
+	}
+	if imported.Teams["platform"].Parent != "engineering" || imported.Teams["storage"].Parent != "platform" {
+		t.Fatalf("nested team parents not preserved: %+v", imported.Teams)
+	}
+	if imported.Teams["security"].Privacy != "secret" || imported.Teams["security"].Notifications != "notifications_disabled" {
+		t.Fatalf("secret team settings not preserved: %+v", imported.Teams["security"])
+	}
+	if got := imported.Repos["docs"].Teams; len(got) != 1 || got["engineering"] != "pull" {
+		t.Fatalf("expected only root engineering grant on docs (inherited grants elided), got %v", got)
+	}
+	if got := imported.Repos["api"].Teams; got["engineering"] != "pull" || got["platform"] != "push" || got["storage"] != "maintain" {
+		t.Fatalf("unexpected api grants: %v", got)
+	}
+	if got := imported.Repos["legacy"].Teams; got["engineering"] != "pull" {
+		t.Fatalf("archived repo grant not imported: %v", got)
+	}
+
+	if err := os.WriteFile("hayward.yaml", []byte(exported), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reqs, writes, _, roleReads, rateLimitReads, sourceQueries := sim.snapshotLogs()
+	if len(writes) != 0 || roleReads != 0 || rateLimitReads != 0 || sourceQueries != 0 {
+		t.Fatalf("import violated least-privilege reads: writes=%v roles=%d rateLimit=%d permissionSources=%d", writes, roleReads, rateLimitReads, sourceQueries)
+	}
+	if slices.Contains(reqs, "GET /repos/northwind/legacy/invitations") {
+		t.Fatal("import requested invitations for an archived repository")
+	}
+
+	sim.resetLog()
+	t.Setenv("GITHUB_TOKEN", "")
+	runCLI(t, false, "--validate")
+	if reqs, _, _, _, _, _ := sim.snapshotLogs(); len(reqs) != 0 {
+		t.Fatalf("--validate contacted GitHub: %v", reqs)
+	}
+	t.Setenv("GITHUB_TOKEN", sim.token)
+	runCLI(t, false, "--strict")
+	if _, writes, _, roleReads, _, _ := sim.snapshotLogs(); len(writes) != 0 || roleReads != 0 {
+		t.Fatalf("strict preview wrote or read roles: writes=%v roleReads=%d", writes, roleReads)
+	}
+
+	// Phase 2: Declare a new nested branch (engineering -> infra -> deploy),
+	// invite eve into deploy, and inject live drift on existing teams/repos.
+	desiredYAML := `version: 1
+organization: northwind
+members:
+  alice: {role: admin, id: 1}
+  bob: {id: 2}
+  carol: {id: 3}
+  dave: {id: 4}
+  eve: {}
+teams:
+  engineering:
+    name: Engineering
+    maintainers: [alice]
+    members: [bob]
+  platform:
+    name: Platform
+    parent: engineering
+    maintainers: [bob]
+    members: [carol]
+  storage:
+    name: Storage
+    parent: platform
+    members: [dave]
+  infra:
+    name: Infra
+    parent: engineering
+    maintainers: [bob]
+  deploy:
+    name: Deploy
+    parent: infra
+    members: [carol, eve]
+  security:
+    name: Security
+    privacy: secret
+    notification_setting: notifications_disabled
+    maintainers: [alice]
+repositories:
+  api:
+    teams:
+      engineering: read
+      platform: write
+      storage: maintain
+      deploy: write
+  docs:
+    teams:
+      engineering: read
+  legacy:
+    teams:
+      engineering: read
+`
+	if err := os.WriteFile("hayward.yaml", []byte(desiredYAML), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Live drift outside Hayward: storage elevated on api, platform given a direct
+	// override on docs (which should revert to inherited read from engineering),
+	// and dave added to secret security team.
+	sim.setTeamGrant("storage", "api", "admin")
+	sim.setTeamGrant("platform", "docs", "push")
+	sim.setTeamMember("security", "dave", false)
+
+	sim.resetLog()
+	runCLI(t, false)
+	runCLI(t, true, "--strict")
+	runCLI(t, true, "--apply", "--max-removals", "0")
+	if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
+		t.Fatalf("preview or removal-capped apply wrote to GitHub: %v", writes)
+	}
+
+	// Phase 3: Partial failure during apply.
+	// Inject a transient 502 on POST creating team "Deploy" (POST is not retried).
+	// Parent "Infra" creation and independent drift fixes should succeed while
+	// Deploy and its dependent changes (inviting eve, adding carol, api grant) fail.
+	sim.failOnce(func(method, path string, body []byte) bool {
+		return method == http.MethodPost && path == "/orgs/northwind/teams" && strings.Contains(string(body), `"Deploy"`)
+	}, http.StatusBadGateway, nil, `{"message":"temporary upstream failure"}`)
+
+	sim.resetLog()
+	runCLI(t, true, "--apply")
+
+	_, run1Attempts, run1Applied, _, _, _ := sim.snapshotLogs()
+	if slices.Contains(run1Attempts, "POST /orgs/northwind/invitations") {
+		t.Fatal("invite was sent even though its target team deploy was not created")
+	}
+	wantRun1Applied := []string{
+		"POST /orgs/northwind/teams",
+		"PUT /orgs/northwind/teams/infra/memberships/bob",
+		"DELETE /orgs/northwind/teams/security/memberships/dave",
+		"PUT /orgs/northwind/teams/storage/repos/northwind/api",
+		"DELETE /orgs/northwind/teams/platform/repos/northwind/docs",
+	}
+	if !slices.Equal(run1Applied, wantRun1Applied) {
+		t.Fatalf("run 1 applied writes = %v, want %v", run1Applied, wantRun1Applied)
+	}
+	// Verify partial state persisted accurately, including platform falling back to
+	// its inherited read grant on docs from engineering.
+	sim.mu.Lock()
+	infraTeam, hasInfra := sim.teams["infra"]
+	_, hasDeploy := sim.teams["deploy"]
+	_, daveInSecurity := sim.teams["security"].members["dave"]
+	inviteCount := len(sim.invitations)
+	sim.mu.Unlock()
+	if !hasInfra || infraTeam.parent != "engineering" || !infraTeam.members["bob"].maintainer {
+		t.Fatalf("infra team not partially reconciled: %+v", infraTeam)
+	}
+	if hasDeploy || daveInSecurity || inviteCount != 0 || sim.effectiveTeamRepo("storage", "api") != "maintain" || sim.effectiveTeamRepo("platform", "docs") != "pull" {
+		t.Fatalf("unexpected partial state: hasDeploy=%v daveInSecurity=%v invites=%d storageOnAPI=%s platformOnDocs=%s", hasDeploy, daveInSecurity, inviteCount, sim.effectiveTeamRepo("storage", "api"), sim.effectiveTeamRepo("platform", "docs"))
+	}
+
+	// Preview must still report drift until recovery finishes.
+	sim.resetLog()
+	runCLI(t, true, "--strict")
+	if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
+		t.Fatalf("strict check after partial failure wrote: %v", writes)
+	}
+
+	// Phase 4: Recovery apply must complete only the remaining changes without repeating writes.
+	sim.resetLog()
+	runCLI(t, false, "--apply")
+	_, run2Attempts, run2Applied, _, _, _ := sim.snapshotLogs()
+	wantRun2 := []string{
+		"POST /orgs/northwind/teams",
+		"POST /orgs/northwind/invitations",
+		"PUT /orgs/northwind/teams/deploy/memberships/carol",
+		"PUT /orgs/northwind/teams/deploy/repos/northwind/api",
+	}
+	if !slices.Equal(run2Attempts, wantRun2) || !slices.Equal(run2Applied, wantRun2) {
+		t.Fatalf("recovery writes repeated or unexpected:\n  attempts=%v\n  applied=%v\n  want=%v", run2Attempts, run2Applied, wantRun2)
+	}
+
+	sim.mu.Lock()
+	deployTeam := sim.teams["deploy"]
+	var eveInvite *simOrgInvite
+	if len(sim.invitations) == 1 {
+		inv := sim.invitations[0]
+		eveInvite = &inv
+	}
+	sim.mu.Unlock()
+	if deployTeam == nil || deployTeam.parent != "infra" || deployTeam.members["carol"].login != "carol" {
+		t.Fatalf("deploy team not properly created/populated: %+v", deployTeam)
+	}
+	if eveInvite == nil || eveInvite.login != "eve" || !slices.Equal(eveInvite.teamIDs, []int64{deployTeam.id}) {
+		t.Fatalf("unexpected eve invitation: %+v (deploy id=%d)", eveInvite, deployTeam.id)
+	}
+	if sim.effectiveTeamRepo("deploy", "api") != "push" || sim.effectiveTeamRepo("deploy", "docs") != "pull" {
+		t.Fatalf("unexpected deploy repo permissions: api=%s docs=%s", sim.effectiveTeamRepo("deploy", "api"), sim.effectiveTeamRepo("deploy", "docs"))
+	}
+
+	// Phase 5: Convergence without repeat writes, both before and after invite acceptance.
+	sim.resetLog()
+	runCLI(t, false, "--strict")
+	runCLI(t, false, "--apply")
+	if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
+		t.Fatalf("converged rerun wrote to GitHub: %v", writes)
+	}
+
+	sim.acceptOrgInvite("eve")
+	sim.resetLog()
+	runCLI(t, false, "--strict")
+	runCLI(t, false, "--apply")
+	if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
+		t.Fatalf("post-acceptance rerun wrote to GitHub: %v", writes)
+	}
+	sim.mu.Lock()
+	_, eveActive := sim.members["eve"]
+	_, eveInDeploy := sim.teams["deploy"].members["eve"]
+	sim.mu.Unlock()
+	if !eveActive || !eveInDeploy {
+		t.Fatalf("eve missing after acceptance: active=%v inDeploy=%v", eveActive, eveInDeploy)
+	}
+}
+
+func TestCLIRateLimitPartialApplyAndRecovery(t *testing.T) {
+	sim := newSimGitHub(t, "acme")
+	sim.addMember("alice", 1, true)
+	sim.addMember("bob", 2, false)
+	sim.addMember("carol", 3, false)
+	sim.addMember("dave", 4, false)
+
+	sim.addTeam("engineering", "Engineering", "", true, "notifications_enabled")
+	sim.setTeamMember("engineering", "alice", true)
+
+	sim.addTeam("platform", "Platform", "engineering", true, "notifications_enabled")
+	sim.setTeamMember("platform", "bob", true)
+	sim.setTeamMember("platform", "carol", false)
+
+	sim.addTeam("storage", "Storage", "platform", true, "notifications_enabled")
+	sim.setTeamMember("storage", "dave", false)
+
+	sim.addRepo("service", false)
+	sim.addRepo("docs", false)
+	sim.setTeamGrant("engineering", "docs", "pull")
+	sim.setTeamGrant("platform", "service", "push")
+
+	// Start from a clean imported baseline.
+	exported := runCLI(t, false, "--import", "--org", "acme")
+	if err := os.WriteFile("hayward.yaml", []byte(exported), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, false, "--strict")
+
+	// Reparent storage directly under engineering and promote carol on platform,
+	// while live GitHub also drifts (dave added to platform, platform elevated on service).
+	updatedYAML := `version: 1
+organization: acme
+members:
+  alice: {role: admin, id: 1}
+  bob: {id: 2}
+  carol: {id: 3}
+  dave: {id: 4}
+teams:
+  engineering:
+    name: Engineering
+    maintainers: [alice]
+  platform:
+    name: Platform
+    parent: engineering
+    maintainers: [bob, carol]
+  storage:
+    name: Storage
+    parent: engineering
+    members: [dave]
+repositories:
+  docs:
+    teams:
+      engineering: read
+  service:
+    teams:
+      platform: write
+`
+	if err := os.WriteFile("hayward.yaml", []byte(updatedYAML), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sim.setTeamMember("platform", "dave", false)
+	sim.setTeamGrant("platform", "service", "admin")
+
+	// Safety limits block writes before any mutation starts.
+	sim.resetLog()
+	runCLI(t, true, "--apply", "--max-changes", "2")
+	runCLI(t, true, "--apply", "--max-removals", "0")
+	if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
+		t.Fatalf("limit-blocked apply wrote to GitHub: %v", writes)
+	}
+
+	// Inject a rate limit exceeding --max-wait on the 2nd planned write so Apply
+	// stops mid-plan without attempting the 3rd and 4th writes.
+	rateLimitHeaders := http.Header{"Retry-After": []string{"120"}}
+	sim.failOnce(func(method, path string, _ []byte) bool {
+		return method == http.MethodPut && path == "/orgs/acme/teams/platform/memberships/carol"
+	}, http.StatusTooManyRequests, rateLimitHeaders, `{"message":"API rate limit exceeded"}`)
+
+	sim.resetLog()
+	runCLI(t, true, "--apply", "--max-wait", "1s")
+
+	_, run1Attempts, run1Applied, _, _, _ := sim.snapshotLogs()
+	wantRun1Attempts := []string{
+		"PATCH /orgs/acme/teams/storage",
+		"PUT /orgs/acme/teams/platform/memberships/carol",
+	}
+	wantRun1Applied := []string{"PATCH /orgs/acme/teams/storage"}
+	if !slices.Equal(run1Attempts, wantRun1Attempts) || !slices.Equal(run1Applied, wantRun1Applied) {
+		t.Fatalf("rate-limited apply did not stop cleanly:\n  attempts=%v (want %v)\n  applied=%v (want %v)", run1Attempts, wantRun1Attempts, run1Applied, wantRun1Applied)
+	}
+
+	// Storage has already been reparented under engineering, so it still inherits
+	// docs from engineering but no longer inherits service from platform.
+	sim.mu.Lock()
+	storageParent := sim.teams["storage"].parent
+	carolMaintainer := sim.teams["platform"].members["carol"].maintainer
+	_, daveStillInPlatform := sim.teams["platform"].members["dave"]
+	sim.mu.Unlock()
+	if storageParent != "engineering" || carolMaintainer || !daveStillInPlatform || sim.effectiveTeamRepo("platform", "service") != "admin" {
+		t.Fatalf("unexpected mid-recovery state: storageParent=%s carolMaint=%v daveInPlatform=%v platformService=%s", storageParent, carolMaintainer, daveStillInPlatform, sim.effectiveTeamRepo("platform", "service"))
+	}
+	if sim.effectiveTeamRepo("storage", "docs") != "pull" || sim.effectiveTeamRepo("storage", "service") != "" {
+		t.Fatalf("reparented inheritance mismatch: docs=%q service=%q", sim.effectiveTeamRepo("storage", "docs"), sim.effectiveTeamRepo("storage", "service"))
+	}
+
+	sim.resetLog()
+	runCLI(t, true, "--strict")
+	if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
+		t.Fatalf("strict check after rate-limit stop wrote: %v", writes)
+	}
+
+	// Recovery run completes only the 3 unfinished writes without repeating PATCH storage.
+	sim.resetLog()
+	runCLI(t, false, "--apply", "--max-wait", "1s")
+	_, run2Attempts, run2Applied, _, _, _ := sim.snapshotLogs()
+	wantRun2 := []string{
+		"PUT /orgs/acme/teams/platform/memberships/carol",
+		"DELETE /orgs/acme/teams/platform/memberships/dave",
+		"PUT /orgs/acme/teams/platform/repos/acme/service",
+	}
+	if !slices.Equal(run2Attempts, wantRun2) || !slices.Equal(run2Applied, wantRun2) {
+		t.Fatalf("recovery writes unexpected:\n  attempts=%v\n  applied=%v\n  want=%v", run2Attempts, run2Applied, wantRun2)
+	}
+
+	// Final convergence check: no writes on strict preview or repeated apply.
+	sim.resetLog()
+	runCLI(t, false, "--strict")
+	runCLI(t, false, "--apply")
+	if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
+		t.Fatalf("converged rerun wrote to GitHub: %v", writes)
+	}
+	sim.mu.Lock()
+	carolMaintainer = sim.teams["platform"].members["carol"].maintainer
+	_, daveStillInPlatform = sim.teams["platform"].members["dave"]
+	sim.mu.Unlock()
+	if !carolMaintainer || daveStillInPlatform || sim.effectiveTeamRepo("platform", "service") != "push" {
+		t.Fatalf("final state mismatch: carolMaint=%v daveInPlatform=%v platformService=%s", carolMaintainer, daveStillInPlatform, sim.effectiveTeamRepo("platform", "service"))
+	}
+}
+
+func TestCLILeastPrivilegeReadsAndSafetyGuards(t *testing.T) {
+	t.Run("classic read:org and repo token", func(t *testing.T) {
+		sim := newSimGitHub(t, "acme")
+		sim.oauthScopes = "read:org, repo"
+		sim.addMember("alice", 1, true)
+		sim.addTeam("engineering", "Engineering", "", true, "notifications_enabled")
+		sim.addTeam("platform", "Platform", "engineering", true, "notifications_enabled")
+		sim.setTeamMember("engineering", "alice", true)
+		sim.addRepo("service", false)
+		sim.addRepo("archive", true)
+		sim.setTeamGrant("engineering", "service", "pull")
+		sim.setTeamGrant("engineering", "archive", "pull")
+
+		// Ordinary import never touches org roles, rate limit, permissionSources, or archived repo invitations.
+		exported := runCLI(t, false, "--import", "--org", "acme")
+		reqs, writes, _, roleReads, rateLimitReads, sourceQueries := sim.snapshotLogs()
+		if len(writes) != 0 || roleReads != 0 || rateLimitReads != 0 || sourceQueries != 0 {
+			t.Fatalf("import exceeded least-privilege reads: writes=%v roles=%d rateLimit=%d permissionSources=%d", writes, roleReads, rateLimitReads, sourceQueries)
+		}
+		if slices.Contains(reqs, "GET /repos/acme/archive/invitations") {
+			t.Fatal("import queried invitations for archived repository")
+		}
+		if err := os.WriteFile("hayward.yaml", []byte(exported), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Offline validation needs no token and makes zero HTTP calls.
+		sim.resetLog()
+		t.Setenv("GITHUB_TOKEN", "")
+		runCLI(t, false, "--validate")
+		if reqs, _, _, _, _, _ := sim.snapshotLogs(); len(reqs) != 0 {
+			t.Fatalf("--validate made HTTP requests: %v", reqs)
+		}
+		t.Setenv("GITHUB_TOKEN", sim.token)
+
+		// Strict preview with --check-invitations stays read-only and skips archived repos and org roles.
+		sim.resetLog()
+		runCLI(t, false, "--strict", "--check-invitations")
+		reqs, writes, _, roleReads, rateLimitReads, sourceQueries = sim.snapshotLogs()
+		if len(writes) != 0 || roleReads != 0 || rateLimitReads != 0 || sourceQueries != 0 {
+			t.Fatalf("strict preview exceeded least-privilege reads: writes=%v roles=%d rateLimit=%d permissionSources=%d", writes, roleReads, rateLimitReads, sourceQueries)
+		}
+		if slices.Contains(reqs, "GET /repos/acme/archive/invitations") {
+			t.Fatal("preview queried invitations for archived repository")
+		}
+
+		// Explicit --include-roles fails cleanly under a least-privilege token without emitting YAML.
+		sim.resetLog()
+		if out := runCLI(t, true, "--import", "--org", "acme", "--include-roles"); out != "" {
+			t.Fatalf("failed --include-roles emitted stdout:\n%s", out)
+		}
+		if _, writes, _, roleReads, _, _ := sim.snapshotLogs(); len(writes) != 0 || roleReads == 0 {
+			t.Fatalf("expected role read attempt and no writes: writes=%v roleReads=%d", writes, roleReads)
+		}
+
+		// Attempting to modify an archived repo blocks apply before any writes occur.
+		blockedYAML := `version: 1
+organization: acme
+members:
+  alice: {role: admin, id: 1}
+teams:
+  engineering:
+    name: Engineering
+    maintainers: [alice]
+  platform:
+    name: Platform
+    parent: engineering
+repositories:
+  service:
+    teams:
+      engineering: read
+  archive:
+    teams:
+      engineering: write
+`
+		if err := os.WriteFile("hayward.yaml", []byte(blockedYAML), 0600); err != nil {
+			t.Fatal(err)
+		}
+		sim.resetLog()
+		runCLI(t, true, "--apply")
+		if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
+			t.Fatalf("archived-repo blocked apply wrote to GitHub: %v", writes)
+		}
+	})
+
+	t.Run("scopeless token permissionSources fallback and ambiguous collaborator guard", func(t *testing.T) {
+		sim := newSimGitHub(t, "acme")
+		sim.oauthScopes = ""
+		sim.denyPermissionSources = true
+		sim.addMember("alice", 1, true)
+		sim.addTeam("core", "Core", "", true, "notifications_enabled")
+		sim.setTeamMember("core", "alice", true)
+		sim.addRepo("service", false)
+		sim.setTeamGrant("core", "service", "push")
+
+		// Without direct collaborators, fallback without permissionSources succeeds for import and preview.
+		exported := runCLI(t, false, "--import", "--org", "acme")
+		_, writes, _, roleReads, _, sourceQueries := sim.snapshotLogs()
+		if len(writes) != 0 || roleReads != 0 || sourceQueries != 1 {
+			t.Fatalf("unexpected fallback behavior: writes=%v roles=%d sourceQueries=%d", writes, roleReads, sourceQueries)
+		}
+		if err := os.WriteFile("hayward.yaml", []byte(exported), 0600); err != nil {
+			t.Fatal(err)
+		}
+		sim.resetLog()
+		runCLI(t, false, "--strict")
+		if _, writes, _, _, _, sourceQueries := sim.snapshotLogs(); len(writes) != 0 || sourceQueries != 1 {
+			t.Fatalf("strict preview fallback mismatch: writes=%v sourceQueries=%d", writes, sourceQueries)
+		}
+
+		// When a direct collaborator exists and permissionSources is unavailable,
+		// import refuses to emit ambiguous YAML and apply blocks with zero writes.
+		sim.setCollaborator("service", "guest", "pull")
+		sim.resetLog()
+		if out := runCLI(t, true, "--import", "--org", "acme"); out != "" {
+			t.Fatalf("ambiguous import emitted stdout:\n%s", out)
+		}
+		runCLI(t, true, "--apply")
+		if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
+			t.Fatalf("ambiguous direct collaborator did not block writes: %v", writes)
+		}
+	})
 }
