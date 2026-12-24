@@ -248,7 +248,7 @@ func (c *Client) fetchMembers(ctx context.Context, org string, live *Live) error
 	for cursor := (*string)(nil); ; {
 		result, err := query[struct {
 			Organization *struct {
-				MembersWithRole gqlField[memberPage]
+				MembersWithRole *memberPage
 			}
 		}](ctx, c, `query($org:String!,$after:String){organization(login:$org){membersWithRole(first:100,after:$after){`+teamMembersFields+`}}}`,
 			map[string]any{"org": org, "after": cursor})
@@ -258,18 +258,18 @@ func (c *Client) fetchMembers(ctx context.Context, org string, live *Live) error
 		if result.Organization == nil {
 			return &VisibilityError{
 				Org:    org,
-				Reason: "GraphQL returned null organization when reading members",
+				Reason: "GraphQL returned missing or null organization when reading members",
 				Hint:   orgReadHint,
 			}
 		}
-		if result.Organization.MembersWithRole.Null {
+		if result.Organization.MembersWithRole == nil || result.Organization.MembersWithRole.Edges == nil {
 			return &VisibilityError{
 				Org:    org,
-				Reason: "GraphQL returned null membersWithRole",
+				Reason: "GraphQL returned missing or null membersWithRole",
 				Hint:   orgReadHint,
 			}
 		}
-		page := result.Organization.MembersWithRole.Value
+		page := result.Organization.MembersWithRole
 		for _, edge := range page.Edges {
 			if edge == nil || edge.Node == nil || edge.Node.Login == "" {
 				return &VisibilityError{
@@ -336,15 +336,15 @@ func (c *Client) fetchTeams(ctx context.Context, org string, live *Live) error {
 			Privacy             string
 			NotificationSetting string
 			ParentTeam          *struct{ Slug string }
-			Members             gqlField[memberPage]
-			Repositories        gqlField[repoPage]
+			Members             *memberPage
+			Repositories        *repoPage
 		}
 	}
 	seen := map[string]bool{}
 	for cursor := (*string)(nil); ; {
 		result, err := query[struct {
 			Organization *struct {
-				Teams gqlField[teamPage]
+				Teams *teamPage
 			}
 		}](ctx, c, `query($org:String!,$after:String){organization(login:$org){teams(first:25,after:$after){pageInfo{hasNextPage endCursor} nodes{databaseId slug name description privacy notificationSetting parentTeam{slug} members(first:100,membership:IMMEDIATE){`+teamMembersFields+`} repositories(first:100){`+teamReposFields+`}}}}}`,
 			map[string]any{"org": org, "after": cursor})
@@ -354,18 +354,18 @@ func (c *Client) fetchTeams(ctx context.Context, org string, live *Live) error {
 		if result.Organization == nil {
 			return &VisibilityError{
 				Org:    org,
-				Reason: "GraphQL returned null organization when reading teams",
+				Reason: "GraphQL returned missing or null organization when reading teams",
 				Hint:   orgReadHint,
 			}
 		}
-		if result.Organization.Teams.Null {
+		if result.Organization.Teams == nil || result.Organization.Teams.Nodes == nil {
 			return &VisibilityError{
 				Org:    org,
-				Reason: "GraphQL returned null teams",
+				Reason: "GraphQL returned missing or null teams",
 				Hint:   orgReadHint,
 			}
 		}
-		teams := result.Organization.Teams.Value
+		teams := result.Organization.Teams
 		for _, node := range teams.Nodes {
 			if node == nil || node.Slug == "" {
 				return &VisibilityError{
@@ -374,18 +374,18 @@ func (c *Client) fetchTeams(ctx context.Context, org string, live *Live) error {
 					Hint:   orgReadHint,
 				}
 			}
-			if node.Members.Null {
+			if node.Members == nil || node.Members.Edges == nil {
 				return &VisibilityError{
 					Org:    org,
-					Reason: fmt.Sprintf("team %s: GraphQL returned null members", node.Slug),
+					Reason: fmt.Sprintf("team %s: GraphQL returned missing or null members", node.Slug),
 					Hint:   orgReadHint,
 				}
 			}
-			if node.Repositories.Null {
+			if node.Repositories == nil || node.Repositories.Edges == nil {
 				return &VisibilityError{
 					Org:    org,
-					Reason: fmt.Sprintf("team %s: GraphQL returned null repositories", node.Slug),
-					Hint:   orgReadHint,
+					Reason: fmt.Sprintf("team %s: GraphQL returned missing or null repositories", node.Slug),
+					Hint:   repoVisibilityHint,
 				}
 			}
 			team := &Team{
@@ -399,7 +399,7 @@ func (c *Client) fetchTeams(ctx context.Context, org string, live *Live) error {
 				team.Parent = node.ParentTeam.Slug
 			}
 			live.Teams[team.Slug] = team
-			if err := c.fillTeam(ctx, org, team, node.Members.Value, node.Repositories.Value); err != nil {
+			if err := c.fillTeam(ctx, org, team, node.Members, node.Repositories); err != nil {
 				return fmt.Errorf("team %s: %w", team.Slug, err)
 			}
 		}
@@ -414,17 +414,24 @@ func (c *Client) fetchTeams(ctx context.Context, org string, live *Live) error {
 	}
 }
 
-func (c *Client) fillTeam(ctx context.Context, org string, team *Team, members memberPage, repos repoPage) error {
+func (c *Client) fillTeam(ctx context.Context, org string, team *Team, members *memberPage, repos *repoPage) error {
 	type teamResult struct {
 		Organization *struct {
 			Team *struct {
-				Members      gqlField[memberPage]
-				Repositories gqlField[repoPage]
+				Members      *memberPage
+				Repositories *repoPage
 			}
 		}
 	}
 	seenMembers := map[string]bool{}
 	for {
+		if members == nil || members.Edges == nil {
+			return &VisibilityError{
+				Org:    org,
+				Reason: fmt.Sprintf("team %s: GraphQL returned missing or null members", team.Slug),
+				Hint:   orgReadHint,
+			}
+		}
 		for _, edge := range members.Edges {
 			if edge == nil || edge.Node == nil || edge.Node.Login == "" {
 				return &VisibilityError{
@@ -454,17 +461,24 @@ func (c *Client) fillTeam(ctx context.Context, org string, team *Team, members m
 		if err != nil {
 			return err
 		}
-		if result.Organization == nil || result.Organization.Team == nil || result.Organization.Team.Members.Null {
+		if result.Organization == nil || result.Organization.Team == nil || result.Organization.Team.Members == nil || result.Organization.Team.Members.Edges == nil {
 			return &VisibilityError{
 				Org:    org,
-				Reason: fmt.Sprintf("team %s: GraphQL returned null while paginating members", team.Slug),
+				Reason: fmt.Sprintf("team %s: GraphQL returned missing or null members while paginating", team.Slug),
 				Hint:   orgReadHint,
 			}
 		}
-		members = result.Organization.Team.Members.Value
+		members = result.Organization.Team.Members
 	}
 	seenRepos := map[string]bool{}
 	for {
+		if repos == nil || repos.Edges == nil {
+			return &VisibilityError{
+				Org:    org,
+				Reason: fmt.Sprintf("team %s: GraphQL returned missing or null repositories", team.Slug),
+				Hint:   repoVisibilityHint,
+			}
+		}
 		for _, edge := range repos.Edges {
 			if edge == nil || edge.Node == nil || edge.Node.Name == "" {
 				return &VisibilityError{
@@ -495,14 +509,14 @@ func (c *Client) fillTeam(ctx context.Context, org string, team *Team, members m
 		if err != nil {
 			return err
 		}
-		if result.Organization == nil || result.Organization.Team == nil || result.Organization.Team.Repositories.Null {
+		if result.Organization == nil || result.Organization.Team == nil || result.Organization.Team.Repositories == nil || result.Organization.Team.Repositories.Edges == nil {
 			return &VisibilityError{
 				Org:    org,
-				Reason: fmt.Sprintf("team %s: GraphQL returned null while paginating repositories", team.Slug),
+				Reason: fmt.Sprintf("team %s: GraphQL returned missing or null repositories while paginating", team.Slug),
 				Hint:   repoVisibilityHint,
 			}
 		}
-		repos = result.Organization.Team.Repositories.Value
+		repos = result.Organization.Team.Repositories
 	}
 }
 
@@ -516,6 +530,13 @@ func (c *Client) fetchRoles(ctx context.Context, org string, live *Live) error {
 	base := "/orgs/" + org + "/organization-roles"
 	if _, err := c.send(ctx, "GET", base, nil, &result); err != nil {
 		return err
+	}
+	if result.Roles == nil {
+		return &VisibilityError{
+			Org:    org,
+			Reason: "GET " + base + " returned missing or null roles list",
+			Hint:   roleReadHint,
+		}
 	}
 	for _, role := range result.Roles {
 		live.RoleIDs[role.Name] = role.ID
@@ -592,7 +613,7 @@ func (c *Client) fetchRepos(ctx context.Context, org string, live *Live) error {
 	for cursor := (*string)(nil); ; {
 		result, err := query[struct {
 			Organization *struct {
-				Repositories gqlField[orgRepoPage]
+				Repositories *orgRepoPage
 			}
 		}](ctx, c, repoQuery,
 			map[string]any{"org": org, "after": cursor})
@@ -608,18 +629,18 @@ func (c *Client) fetchRepos(ctx context.Context, org string, live *Live) error {
 		if result.Organization == nil {
 			return &VisibilityError{
 				Org:    org,
-				Reason: "GraphQL returned null organization when reading repositories",
+				Reason: "GraphQL returned missing or null organization when reading repositories",
 				Hint:   repoVisibilityHint,
 			}
 		}
-		if result.Organization.Repositories.Null {
+		if result.Organization.Repositories == nil || result.Organization.Repositories.Nodes == nil {
 			return &VisibilityError{
 				Org:    org,
-				Reason: "GraphQL returned null repositories",
+				Reason: "GraphQL returned missing or null repositories",
 				Hint:   repoVisibilityHint,
 			}
 		}
-		repos := result.Organization.Repositories.Value
+		repos := result.Organization.Repositories
 		for _, node := range repos.Nodes {
 			if node == nil || node.Name == "" {
 				return &VisibilityError{
@@ -628,7 +649,7 @@ func (c *Client) fetchRepos(ctx context.Context, org string, live *Live) error {
 					Hint:   repoVisibilityHint,
 				}
 			}
-			if node.Collaborators == nil {
+			if node.Collaborators == nil || node.Collaborators.Edges == nil {
 				return &VisibilityError{
 					Org:    org,
 					Reason: fmt.Sprintf("repository %s: the token cannot read collaborators", node.Name),

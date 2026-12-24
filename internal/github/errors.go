@@ -1,8 +1,6 @@
 package github
 
 import (
-	"bytes"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -95,23 +93,6 @@ func (e gqlError) pathStrings() []string {
 	return out
 }
 
-// gqlField distinguishes an omitted JSON key (used by minimal test fixtures)
-// from an explicit JSON null returned by GitHub when a field is unreadable.
-type gqlField[T any] struct {
-	Present bool
-	Null    bool
-	Value   T
-}
-
-func (f *gqlField[T]) UnmarshalJSON(data []byte) error {
-	f.Present = true
-	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
-		f.Null = true
-		return nil
-	}
-	return json.Unmarshal(data, &f.Value)
-}
-
 func parseScopes(header string) []string {
 	return strings.Fields(strings.ReplaceAll(header, ",", " "))
 }
@@ -150,27 +131,23 @@ func satisfiesAnyScope(have, accepted []string) bool {
 	return false
 }
 
-func parseSSO(header string) (kind, authURL string) {
-	parts := strings.Split(header, ";")
-	if len(parts) > 0 {
-		kind = strings.ToLower(strings.TrimSpace(parts[0]))
+func ssoKind(header string) string {
+	raw := strings.TrimSpace(header)
+	if raw == "" {
+		return ""
 	}
-	for _, part := range parts[1:] {
-		part = strings.TrimSpace(part)
-		if val, ok := strings.CutPrefix(part, "url="); ok {
-			val = strings.TrimSpace(val)
-			if strings.HasPrefix(val, "https://") && !strings.ContainsAny(val, " \t\r\n") {
-				authURL = val
-			}
-		}
+	kind, _, _ := strings.Cut(raw, ";")
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "required":
+		return "required"
+	case "partial-results":
+		return "partial-results"
+	default:
+		return "enforced"
 	}
-	return kind, authURL
 }
 
-func ssoHint(kind, authURL string) string {
-	if authURL != "" {
-		return fmt.Sprintf("authorise this token for organisation SAML SSO at %s", authURL)
-	}
+func ssoHint(kind string) string {
 	if kind == "partial-results" {
 		return "GitHub withheld SAML-protected organisation data; authorise this token for organisation SAML SSO in GitHub settings"
 	}
@@ -190,7 +167,7 @@ func statusError(method, path string, status int, header http.Header, data []byt
 	msg := message(data)
 	scopes := parseScopes(header.Get("X-OAuth-Scopes"))
 	accepted := parseScopes(header.Get("X-Accepted-OAuth-Scopes"))
-	sso := strings.TrimSpace(header.Get("X-GitHub-SSO"))
+	sso := ssoKind(header.Get("X-GitHub-SSO"))
 
 	err := &StatusError{
 		Method:         method,
@@ -210,8 +187,7 @@ func statusHint(method, path string, status int, msg string, scopes, accepted []
 		return "authentication failed: check that GITHUB_TOKEN is valid and not expired or revoked"
 	}
 	if sso != "" || mentionsSAML(msg) {
-		kind, authURL := parseSSO(sso)
-		return ssoHint(kind, authURL)
+		return ssoHint(sso)
 	}
 	if mentionsIPAllowList(msg) {
 		return "request blocked by the organisation IP allow list; run from an allowed IP address or runner"
@@ -310,7 +286,7 @@ func repoEndpointHint(method string, parts []string, status int) string {
 func graphqlError(header http.Header, errs []gqlError) *GraphQLError {
 	first := errs[0]
 	scopes := parseScopes(header.Get("X-OAuth-Scopes"))
-	sso := strings.TrimSpace(header.Get("X-GitHub-SSO"))
+	sso := ssoKind(header.Get("X-GitHub-SSO"))
 	path := first.pathStrings()
 
 	err := &GraphQLError{
@@ -326,8 +302,7 @@ func graphqlError(header http.Header, errs []gqlError) *GraphQLError {
 
 func graphqlHint(errType, msg string, path, scopes []string, sso string) string {
 	if sso != "" || mentionsSAML(msg) {
-		kind, authURL := parseSSO(sso)
-		return ssoHint(kind, authURL)
+		return ssoHint(sso)
 	}
 	if mentionsIPAllowList(msg) {
 		return "request blocked by the organisation IP allow list; run from an allowed IP address or runner"

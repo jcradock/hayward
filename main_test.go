@@ -33,7 +33,7 @@ func TestCLI(t *testing.T) {
 		case "GET /orgs/acme/invitations":
 			body = "[]"
 		case "POST /graphql":
-			body = `{"data":{"organization":{"membersWithRole":{"edges":[{"role":"ADMIN","node":{"login":"alice","databaseId":1}}]}}}}`
+			body = `{"data":{"organization":{"membersWithRole":{"edges":[{"role":"ADMIN","node":{"login":"alice","databaseId":1}}]},"teams":{"nodes":[]},"repositories":{"nodes":[]}}}}`
 		case "GET /rate_limit":
 			body = `{"resources":{"core":{"remaining":10}}}`
 		case "POST /orgs/acme/teams":

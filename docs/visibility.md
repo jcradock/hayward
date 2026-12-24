@@ -25,8 +25,9 @@ following concrete signals:
 
 - **SAML SSO restrictions (`X-GitHub-SSO`)**: Any REST or GraphQL response
   carrying `X-GitHub-SSO` (including HTTP 200 `partial-results` responses)
-  fails immediately and surfaces the SSO authorisation URL when GitHub
-  provides one.
+  fails immediately, redacts raw `X-GitHub-SSO` details (such as organisation
+  IDs and `authorization_request` URLs) from error output, and directs you to
+  authorise the token in GitHub settings.
 - **Insufficient classic OAuth scopes**: When `X-OAuth-Scopes` is present on
   `GET /orgs/{org}` and lacks `read:org` (satisfied by `read:org`,
   `write:org`, or `admin:org`) or `repo` (note that `public_repo` does not
@@ -45,11 +46,14 @@ following concrete signals:
   - During resolution, a declared repository fetched via `GET /repos/{org}/{name}`
     belongs to the target organisation but was absent from the GraphQL
     repository listing.
-- **Null or redacted GraphQL data**: `organization: null`, explicit `null`
-  connections (`membersWithRole`, `teams`, `repositories`, `team`,
-  `team.members`, `team.repositories`, `collaborators`), `null` nodes or edges,
-  missing member/team roles (such as `role: null` on `membersWithRole`), or
-  missing repository/collaborator permissions.
+- **Missing, null, or redacted GraphQL data**: Missing or `null`
+  `organization`, requested connections (`membersWithRole`, `teams`,
+  `repositories`, `team`, `team.members`, `team.repositories`, `collaborators`),
+  or `nodes`/`edges` arrays (including nested and paginated responses; explicit
+  empty arrays `[]` are allowed), `null` nodes or edges, missing member/team
+  roles (such as `role: null` on `membersWithRole`), or missing
+  repository/collaborator permissions. REST list responses returning `null` or
+  omitting `roles` are rejected the same way.
 - **Missing members or owners**: Every GitHub organisation has at least one
   owner (`ADMIN`). Returning zero visible members or zero visible owners from
   `membersWithRole` fails safely.
@@ -102,7 +106,7 @@ fine-grained PATs:
 | Failure | Likely cause | Fix |
 | --- | --- | --- |
 | `401 Unauthorized` | Invalid, expired, or revoked `GITHUB_TOKEN` | Refresh or replace `GITHUB_TOKEN` |
-| `X-GitHub-SSO` (`required` or `partial-results`) | Organisation enforces SAML SSO and the token is not authorised | Authorise the token for the organisation's SAML SSO (follow the reported URL if shown) |
+| `X-GitHub-SSO` (`required` or `partial-results`) | Organisation enforces SAML SSO and the token is not authorised | Authorise the token for the organisation's SAML SSO in GitHub settings |
 | `403` / GraphQL `FORBIDDEN` mentioning IP allow list | Runner or workstation IP is not on the organisation's allow list | Run Hayward from an allowed IP address or runner |
 | Classic scope error on `GET /orgs/{org}` | Classic token missing `read:org` or `repo` (e.g. only `public_repo`) | Grant `read:org` and `repo` (do not add `admin:org` unless needed for roles, direct grant verification, or writes) |
 | `403` / `404` on `GET /orgs/{org}/invitations` | Caller is not an org owner or lacks org membership read | Classic: org owner with `read:org`. App / fine-grained: Organisation **Members: Read** |

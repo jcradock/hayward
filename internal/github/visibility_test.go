@@ -175,22 +175,29 @@ func TestClassicScopeVisibilityFailures(t *testing.T) {
 }
 
 func TestSAMLSSODetection(t *testing.T) {
-	t.Run("REST 200 partial-results fails safely", func(t *testing.T) {
+	t.Run("REST 200 partial-results fails safely and redacts org IDs", func(t *testing.T) {
 		fake := defaultFakeOrg()
-		fake.orgHeaders.Set("X-GitHub-SSO", "partial-results; organizations=12345")
+		fake.orgHeaders.Set("X-GitHub-SSO", "partial-results; organizations=12345,67890")
 		client, _ := testClient(t, fake.handler(t))
 		_, err := client.Fetch(context.Background(), "acme", false)
 		var vis *VisibilityError
 		if !errors.As(err, &vis) || vis.Org != "acme" {
 			t.Fatalf("got %T (%v), want *VisibilityError for acme", err, err)
 		}
-		if !strings.Contains(err.Error(), "SAML SSO") || !strings.Contains(err.Error(), "partial-results") {
-			t.Fatalf("unexpected error: %v", err)
+		for _, want := range []string{"SAML SSO", "partial-results", "GitHub settings"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q missing %q", err.Error(), want)
+			}
+		}
+		for _, leaked := range []string{"organizations=", "12345", "67890"} {
+			if strings.Contains(err.Error(), leaked) {
+				t.Errorf("error %q leaked %q", err.Error(), leaked)
+			}
 		}
 	})
 
-	t.Run("GraphQL 200 X-GitHub-SSO required fails with URL", func(t *testing.T) {
-		ssoURL := "https://github.com/orgs/acme/sso?authorization_request=abc"
+	t.Run("GraphQL 200 X-GitHub-SSO required fails and redacts authorization_request URL", func(t *testing.T) {
+		ssoURL := "https://github.com/orgs/acme/sso?authorization_request=secret-req-abc"
 		client, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/graphql" {
 				w.Header().Set("X-GitHub-SSO", "required; url="+ssoURL)
@@ -202,14 +209,21 @@ func TestSAMLSSODetection(t *testing.T) {
 		if !errors.As(err, &vis) {
 			t.Fatalf("got %T (%v), want *VisibilityError", err, err)
 		}
-		if !strings.Contains(err.Error(), ssoURL) {
-			t.Fatalf("error %q did not include SSO URL %q", err.Error(), ssoURL)
+		for _, want := range []string{"SAML SSO", "required", "GitHub settings"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q missing %q", err.Error(), want)
+			}
+		}
+		for _, leaked := range []string{"url=", "https://", "authorization_request", "secret-req-abc"} {
+			if strings.Contains(err.Error(), leaked) {
+				t.Errorf("error %q leaked %q", err.Error(), leaked)
+			}
 		}
 	})
 
-	t.Run("REST 403 SAML SSO is not retried and includes URL", func(t *testing.T) {
+	t.Run("REST 403 SAML SSO is not retried and redacts raw header and URL", func(t *testing.T) {
 		calls := 0
-		ssoURL := "https://github.com/orgs/acme/sso?authorization_request=xyz"
+		ssoURL := "https://github.com/orgs/acme/sso?authorization_request=secret-req-xyz"
 		client, _ := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
 			calls++
 			w.Header().Set("X-GitHub-SSO", "required; url="+ssoURL)
@@ -221,8 +235,52 @@ func TestSAMLSSODetection(t *testing.T) {
 		if !errors.As(err, &status) || calls != 1 {
 			t.Fatalf("got %v after %d calls", err, calls)
 		}
-		if status.SSO == "" || !strings.Contains(err.Error(), ssoURL) {
-			t.Fatalf("expected SSO hint with %s, got %v", ssoURL, err)
+		if status.SSO != "required" {
+			t.Fatalf("status.SSO = %q, want %q", status.SSO, "required")
+		}
+		if !strings.Contains(err.Error(), "GitHub settings") {
+			t.Fatalf("error %q should point to GitHub settings", err.Error())
+		}
+		for _, leaked := range []string{"url=", "https://", "authorization_request", "secret-req-xyz"} {
+			if strings.Contains(err.Error(), leaked) || strings.Contains(status.SSO, leaked) {
+				t.Errorf("error/SSO leaked %q: err=%q sso=%q", leaked, err.Error(), status.SSO)
+			}
+		}
+	})
+
+	t.Run("GraphQL 403 SAML SSO redacts org IDs and URL", func(t *testing.T) {
+		ssoHeader := "partial-results; organizations=55555; url=https://github.com/orgs/acme/sso?authorization_request=gql-secret"
+		client, _ := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("X-GitHub-SSO", ssoHeader)
+			w.WriteHeader(http.StatusForbidden)
+			io.WriteString(w, `{"message":"Resource protected by organization SAML enforcement."}`)
+		})
+		_, err := query[struct{}](context.Background(), client, "query{}", nil)
+		var status *StatusError
+		if !errors.As(err, &status) {
+			t.Fatalf("got %T (%v), want *StatusError", err, err)
+		}
+		if status.SSO != "partial-results" || !strings.Contains(err.Error(), "GitHub settings") {
+			t.Fatalf("unexpected status=%+v err=%q", status, err.Error())
+		}
+		for _, leaked := range []string{"organizations=", "55555", "url=", "https://", "authorization_request", "gql-secret"} {
+			if strings.Contains(err.Error(), leaked) || strings.Contains(status.SSO, leaked) {
+				t.Errorf("error/SSO leaked %q: err=%q sso=%q", leaked, err.Error(), status.SSO)
+			}
+		}
+	})
+
+	t.Run("GraphQL error helper redacts X-GitHub-SSO header", func(t *testing.T) {
+		headers := make(http.Header)
+		headers.Set("X-GitHub-SSO", "required; organizations=99999; url=https://github.com/orgs/acme/sso?authorization_request=tok-999")
+		gqlErr := graphqlError(headers, []gqlError{{Type: "FORBIDDEN", Message: "Resource protected by organization SAML enforcement."}})
+		if gqlErr.SSO != "required" || !strings.Contains(gqlErr.Error(), "GitHub settings") {
+			t.Fatalf("unexpected gqlErr=%+v err=%q", gqlErr, gqlErr.Error())
+		}
+		for _, leaked := range []string{"organizations=", "99999", "url=", "https://", "authorization_request", "tok-999"} {
+			if strings.Contains(gqlErr.Error(), leaked) || strings.Contains(gqlErr.SSO, leaked) {
+				t.Errorf("gqlErr leaked %q: err=%q sso=%q", leaked, gqlErr.Error(), gqlErr.SSO)
+			}
 		}
 	})
 }
@@ -343,12 +401,33 @@ func TestGraphQLNullAndRedactedDataFails(t *testing.T) {
 			body: `{"data":{"organization":null}}`,
 			want: "null organization",
 		},
+		"members missing connection": {
+			run: func(c *Client) error {
+				return c.fetchMembers(context.Background(), "acme", &Live{Members: map[string]Member{}})
+			},
+			body: `{"data":{"organization":{}}}`,
+			want: "missing or null membersWithRole",
+		},
 		"members explicit null connection": {
 			run: func(c *Client) error {
 				return c.fetchMembers(context.Background(), "acme", &Live{Members: map[string]Member{}})
 			},
 			body: `{"data":{"organization":{"membersWithRole":null}}}`,
-			want: "null membersWithRole",
+			want: "missing or null membersWithRole",
+		},
+		"members missing edges": {
+			run: func(c *Client) error {
+				return c.fetchMembers(context.Background(), "acme", &Live{Members: map[string]Member{}})
+			},
+			body: `{"data":{"organization":{"membersWithRole":{}}}}`,
+			want: "missing or null membersWithRole",
+		},
+		"members null edges": {
+			run: func(c *Client) error {
+				return c.fetchMembers(context.Background(), "acme", &Live{Members: map[string]Member{}})
+			},
+			body: `{"data":{"organization":{"membersWithRole":{"edges":null}}}}`,
+			want: "missing or null membersWithRole",
 		},
 		"members null node": {
 			run: func(c *Client) error {
@@ -385,12 +464,33 @@ func TestGraphQLNullAndRedactedDataFails(t *testing.T) {
 			body: `{"data":{"organization":{"membersWithRole":{"pageInfo":{"hasNextPage":true,"endCursor":""},"edges":[{"role":"ADMIN","node":{"login":"alice","databaseId":1}}]}}}}`,
 			want: "another page without a cursor",
 		},
+		"teams missing connection": {
+			run: func(c *Client) error {
+				return c.fetchTeams(context.Background(), "acme", &Live{Teams: map[string]*Team{}})
+			},
+			body: `{"data":{"organization":{}}}`,
+			want: "missing or null teams",
+		},
 		"teams explicit null": {
 			run: func(c *Client) error {
 				return c.fetchTeams(context.Background(), "acme", &Live{Teams: map[string]*Team{}})
 			},
 			body: `{"data":{"organization":{"teams":null}}}`,
-			want: "null teams",
+			want: "missing or null teams",
+		},
+		"teams missing nodes": {
+			run: func(c *Client) error {
+				return c.fetchTeams(context.Background(), "acme", &Live{Teams: map[string]*Team{}})
+			},
+			body: `{"data":{"organization":{"teams":{}}}}`,
+			want: "missing or null teams",
+		},
+		"teams null nodes": {
+			run: func(c *Client) error {
+				return c.fetchTeams(context.Background(), "acme", &Live{Teams: map[string]*Team{}})
+			},
+			body: `{"data":{"organization":{"teams":{"nodes":null}}}}`,
+			want: "missing or null teams",
 		},
 		"teams null node": {
 			run: func(c *Client) error {
@@ -399,12 +499,47 @@ func TestGraphQLNullAndRedactedDataFails(t *testing.T) {
 			body: `{"data":{"organization":{"teams":{"nodes":[null]}}}}`,
 			want: "null or redacted team",
 		},
+		"team missing nested connections": {
+			run: func(c *Client) error {
+				return c.fetchTeams(context.Background(), "acme", &Live{Teams: map[string]*Team{}})
+			},
+			body: `{"data":{"organization":{"teams":{"nodes":[{"slug":"dev"}]}}}}`,
+			want: "team dev: GraphQL returned missing or null members",
+		},
 		"team null members": {
 			run: func(c *Client) error {
 				return c.fetchTeams(context.Background(), "acme", &Live{Teams: map[string]*Team{}})
 			},
 			body: `{"data":{"organization":{"teams":{"nodes":[{"slug":"core","members":null,"repositories":{"edges":[]}}]}}}}`,
-			want: "team core: GraphQL returned null members",
+			want: "team core: GraphQL returned missing or null members",
+		},
+		"team missing members edges": {
+			run: func(c *Client) error {
+				return c.fetchTeams(context.Background(), "acme", &Live{Teams: map[string]*Team{}})
+			},
+			body: `{"data":{"organization":{"teams":{"nodes":[{"slug":"core","members":{},"repositories":{"edges":[]}}]}}}}`,
+			want: "team core: GraphQL returned missing or null members",
+		},
+		"team null members edges": {
+			run: func(c *Client) error {
+				return c.fetchTeams(context.Background(), "acme", &Live{Teams: map[string]*Team{}})
+			},
+			body: `{"data":{"organization":{"teams":{"nodes":[{"slug":"core","members":{"edges":null},"repositories":{"edges":[]}}]}}}}`,
+			want: "team core: GraphQL returned missing or null members",
+		},
+		"team missing repositories": {
+			run: func(c *Client) error {
+				return c.fetchTeams(context.Background(), "acme", &Live{Teams: map[string]*Team{}})
+			},
+			body: `{"data":{"organization":{"teams":{"nodes":[{"slug":"core","members":{"edges":[]}}]}}}}`,
+			want: "team core: GraphQL returned missing or null repositories",
+		},
+		"team null repositories edges": {
+			run: func(c *Client) error {
+				return c.fetchTeams(context.Background(), "acme", &Live{Teams: map[string]*Team{}})
+			},
+			body: `{"data":{"organization":{"teams":{"nodes":[{"slug":"core","members":{"edges":[]},"repositories":{"edges":null}}]}}}}`,
+			want: "team core: GraphQL returned missing or null repositories",
 		},
 		"team missing member role": {
 			run: func(c *Client) error {
@@ -420,12 +555,33 @@ func TestGraphQLNullAndRedactedDataFails(t *testing.T) {
 			body: `{"data":{"organization":{"teams":{"nodes":[{"slug":"core","members":{"edges":[]},"repositories":{"edges":[{"permission":"","node":{"name":"app"}}]}}]}}}}`,
 			want: "cannot read repository permission for app",
 		},
+		"repos missing connection": {
+			run: func(c *Client) error {
+				return c.fetchRepos(context.Background(), "acme", &Live{Repos: map[string]*Repo{}})
+			},
+			body: `{"data":{"organization":{}}}`,
+			want: "missing or null repositories",
+		},
 		"repos explicit null": {
 			run: func(c *Client) error {
 				return c.fetchRepos(context.Background(), "acme", &Live{Repos: map[string]*Repo{}})
 			},
 			body: `{"data":{"organization":{"repositories":null}}}`,
-			want: "null repositories",
+			want: "missing or null repositories",
+		},
+		"repos missing nodes": {
+			run: func(c *Client) error {
+				return c.fetchRepos(context.Background(), "acme", &Live{Repos: map[string]*Repo{}})
+			},
+			body: `{"data":{"organization":{"repositories":{}}}}`,
+			want: "missing or null repositories",
+		},
+		"repos null nodes": {
+			run: func(c *Client) error {
+				return c.fetchRepos(context.Background(), "acme", &Live{Repos: map[string]*Repo{}})
+			},
+			body: `{"data":{"organization":{"repositories":{"nodes":null}}}}`,
+			want: "missing or null repositories",
 		},
 		"repos null node": {
 			run: func(c *Client) error {
@@ -434,11 +590,32 @@ func TestGraphQLNullAndRedactedDataFails(t *testing.T) {
 			body: `{"data":{"organization":{"repositories":{"nodes":[null]}}}}`,
 			want: "null or redacted repository",
 		},
+		"repo missing collaborators": {
+			run: func(c *Client) error {
+				return c.fetchRepos(context.Background(), "acme", &Live{Repos: map[string]*Repo{}})
+			},
+			body: `{"data":{"organization":{"repositories":{"nodes":[{"name":"app"}]}}}}`,
+			want: "repository app: the token cannot read collaborators",
+		},
 		"repo null collaborators": {
 			run: func(c *Client) error {
 				return c.fetchRepos(context.Background(), "acme", &Live{Repos: map[string]*Repo{}})
 			},
 			body: `{"data":{"organization":{"repositories":{"nodes":[{"name":"app","collaborators":null}]}}}}`,
+			want: "repository app: the token cannot read collaborators",
+		},
+		"repo missing collaborators edges": {
+			run: func(c *Client) error {
+				return c.fetchRepos(context.Background(), "acme", &Live{Repos: map[string]*Repo{}})
+			},
+			body: `{"data":{"organization":{"repositories":{"nodes":[{"name":"app","collaborators":{}}]}}}}`,
+			want: "repository app: the token cannot read collaborators",
+		},
+		"repo null collaborators edges": {
+			run: func(c *Client) error {
+				return c.fetchRepos(context.Background(), "acme", &Live{Repos: map[string]*Repo{}})
+			},
+			body: `{"data":{"organization":{"repositories":{"nodes":[{"name":"app","collaborators":{"edges":null}}]}}}}`,
 			want: "repository app: the token cannot read collaborators",
 		},
 		"repo more than 100 collaborators": {
@@ -490,13 +667,115 @@ func TestPaginationSafety(t *testing.T) {
 		})
 		team := &Team{Slug: "core", Members: map[string]TeamMember{}, Repos: map[string]string{}}
 		err := client.fillTeam(context.Background(), "acme", team,
-			memberPage{PageInfo: pageInfo{HasNextPage: true, EndCursor: "p2"}},
-			repoPage{},
+			&memberPage{PageInfo: pageInfo{HasNextPage: true, EndCursor: "p2"}, Edges: []*memberEdge{}},
+			&repoPage{Edges: []*repoEdge{}},
 		)
 		var vis *VisibilityError
-		if !errors.As(err, &vis) || !strings.Contains(err.Error(), "null while paginating members") {
+		if !errors.As(err, &vis) || !strings.Contains(err.Error(), "missing or null members while paginating") {
 			t.Fatalf("got %T (%v), want VisibilityError", err, err)
 		}
+	})
+
+	t.Run("fillTeam missing or null edges on paginated pages fails", func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			members *memberPage
+			repos   *repoPage
+			body    string
+			want    string
+		}{
+			"members page 2 missing members": {
+				members: &memberPage{PageInfo: pageInfo{HasNextPage: true, EndCursor: "m2"}, Edges: []*memberEdge{}},
+				repos:   &repoPage{Edges: []*repoEdge{}},
+				body:    `{"data":{"organization":{"team":{}}}}`,
+				want:    "missing or null members while paginating",
+			},
+			"members page 2 null edges": {
+				members: &memberPage{PageInfo: pageInfo{HasNextPage: true, EndCursor: "m2"}, Edges: []*memberEdge{}},
+				repos:   &repoPage{Edges: []*repoEdge{}},
+				body:    `{"data":{"organization":{"team":{"members":{"edges":null}}}}}`,
+				want:    "missing or null members while paginating",
+			},
+			"repos page 2 missing repositories": {
+				members: &memberPage{Edges: []*memberEdge{}},
+				repos:   &repoPage{PageInfo: pageInfo{HasNextPage: true, EndCursor: "r2"}, Edges: []*repoEdge{}},
+				body:    `{"data":{"organization":{"team":{}}}}`,
+				want:    "missing or null repositories while paginating",
+			},
+			"repos page 2 null edges": {
+				members: &memberPage{Edges: []*memberEdge{}},
+				repos:   &repoPage{PageInfo: pageInfo{HasNextPage: true, EndCursor: "r2"}, Edges: []*repoEdge{}},
+				body:    `{"data":{"organization":{"team":{"repositories":{"edges":null}}}}}`,
+				want:    "missing or null repositories while paginating",
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				client, _ := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
+					io.WriteString(w, tc.body)
+				})
+				team := &Team{Slug: "core", Members: map[string]TeamMember{}, Repos: map[string]string{}}
+				err := client.fillTeam(context.Background(), "acme", team, tc.members, tc.repos)
+				var vis *VisibilityError
+				if !errors.As(err, &vis) || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("got %T (%v), want VisibilityError containing %q", err, err, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("Fetch rejects reproduced fail-open team responses and allows explicit empty arrays", func(t *testing.T) {
+		for name, body := range map[string]string{
+			"empty organization object":       `{"data":{"organization":{}}}`,
+			"null teams nodes":                `{"data":{"organization":{"teams":{"nodes":null}}}}`,
+			"team missing nested connections": `{"data":{"organization":{"teams":{"nodes":[{"slug":"dev"}]}}}}`,
+		} {
+			t.Run(name, func(t *testing.T) {
+				fake := defaultFakeOrg()
+				fake.teamsGQL = body
+				client, _ := testClient(t, fake.handler(t))
+				_, err := client.Fetch(context.Background(), "acme", false)
+				var vis *VisibilityError
+				if !errors.As(err, &vis) {
+					t.Fatalf("Fetch with teamsGQL=%s: got %T (%v), want *VisibilityError", body, err, err)
+				}
+			})
+		}
+
+		t.Run("explicit empty arrays succeed", func(t *testing.T) {
+			fake := defaultFakeOrg()
+			fake.orgBody = `{"type":"Organization","public_repos":0,"total_private_repos":0,"plan":{"name":"free"}}`
+			fake.teamsGQL = `{"data":{"organization":{"teams":{"nodes":[{"slug":"dev","name":"Dev","members":{"edges":[]},"repositories":{"edges":[]}}]}}}}`
+			fake.reposGQL = `{"data":{"organization":{"repositories":{"nodes":[]}}}}`
+			fake.rolesBody = `{"roles":[]}`
+			fake.orgHeaders.Set("X-OAuth-Scopes", "admin:org, repo")
+			client, _ := testClient(t, fake.handler(t))
+			live, err := client.Fetch(context.Background(), "acme", true)
+			if err != nil {
+				t.Fatalf("expected explicit empty arrays to succeed, got %v", err)
+			}
+			if _, ok := live.Teams["dev"]; !ok {
+				t.Fatalf("expected team dev in live.Teams, got %+v", live.Teams)
+			}
+		})
+
+		t.Run("REST null list and missing roles fail safely", func(t *testing.T) {
+			fake := defaultFakeOrg()
+			fake.invitations = `null`
+			client, _ := testClient(t, fake.handler(t))
+			_, err := client.Fetch(context.Background(), "acme", false)
+			var vis *VisibilityError
+			if !errors.As(err, &vis) {
+				t.Fatalf("null invitations: got %T (%v), want *VisibilityError", err, err)
+			}
+
+			fake2 := defaultFakeOrg()
+			fake2.orgHeaders.Set("X-OAuth-Scopes", "admin:org, repo")
+			fake2.rolesBody = `{}`
+			client2, _ := testClient(t, fake2.handler(t))
+			_, err = client2.Fetch(context.Background(), "acme", true)
+			if !errors.As(err, &vis) {
+				t.Fatalf("missing roles array: got %T (%v), want *VisibilityError", err, err)
+			}
+		})
 	})
 
 	t.Run("REST pagination loop fails", func(t *testing.T) {

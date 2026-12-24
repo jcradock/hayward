@@ -121,11 +121,10 @@ func (c *Client) send(ctx context.Context, method, path string, body, into any) 
 		if status >= 300 {
 			return nil, statusError(method, path, status, header, data)
 		}
-		if sso := strings.TrimSpace(header.Get("X-GitHub-SSO")); sso != "" {
-			kind, authURL := parseSSO(sso)
+		if sso := ssoKind(header.Get("X-GitHub-SSO")); sso != "" {
 			return header, &VisibilityError{
 				Reason: fmt.Sprintf("%s %s returned SAML SSO restriction (%s)", method, path, sso),
-				Hint:   ssoHint(kind, authURL),
+				Hint:   ssoHint(sso),
 			}
 		}
 		if into != nil && len(data) > 0 {
@@ -254,6 +253,12 @@ func list[T any](ctx context.Context, c *Client, path string) ([]T, error) {
 		header, err := c.send(ctx, http.MethodGet, path, nil, &page)
 		if err != nil {
 			return nil, err
+		}
+		if page == nil {
+			return nil, &VisibilityError{
+				Reason: fmt.Sprintf("GET %s returned null or empty list response", path),
+				Hint:   orgReadHint,
+			}
 		}
 		all = append(all, page...)
 		path = ""
