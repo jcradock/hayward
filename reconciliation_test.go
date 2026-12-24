@@ -317,14 +317,14 @@ func (s *simGitHub) roundTrip(r *http.Request) (*http.Response, error) {
 	key := r.Method + " " + r.URL.Path
 	s.requests = append(s.requests, key)
 	isWrite := r.Method != http.MethodGet && r.URL.Path != "/graphql"
-	if isWrite {
-		s.writeAttempts = append(s.writeAttempts, key)
-	}
 
 	// Check injected one-shot faults before handling the request.
 	for i, fault := range s.faults {
 		if fault.match(r.Method, r.URL.Path, reqBody) {
 			s.faults = slices.Delete(s.faults, i, i+1)
+			if isWrite {
+				s.writeAttempts = append(s.writeAttempts, fmt.Sprintf("%s -> %d", key, fault.status))
+			}
 			headers := make(http.Header)
 			if s.oauthScopes != "" {
 				headers.Set("X-OAuth-Scopes", s.oauthScopes)
@@ -342,10 +342,16 @@ func (s *simGitHub) roundTrip(r *http.Request) (*http.Response, error) {
 
 	status, body, err := s.handleLocked(r.Method, r.URL.Path, reqBody)
 	if err != nil {
+		if isWrite {
+			s.writeAttempts = append(s.writeAttempts, key+" -> err")
+		}
 		return nil, err
 	}
-	if isWrite && status >= 200 && status < 300 {
-		s.appliedWrites = append(s.appliedWrites, key)
+	if isWrite {
+		s.writeAttempts = append(s.writeAttempts, fmt.Sprintf("%s -> %d", key, status))
+		if status >= 200 && status < 300 {
+			s.appliedWrites = append(s.appliedWrites, key)
+		}
 	}
 
 	headers := make(http.Header)
@@ -781,14 +787,23 @@ func (s *simGitHub) userIDLocked(key string) int64 {
 	return s.externalUsers[key].id
 }
 
-func runCLI(t *testing.T, wantFailure bool, args ...string) string {
+func runCLI(t *testing.T, args ...string) string {
+	t.Helper()
+	var out strings.Builder
+	if err := run(t.Context(), args, &out); err != nil {
+		t.Fatalf("hayward %v: unexpected error: %v\n%s", args, err, out.String())
+	}
+	return out.String()
+}
+
+func runCLIErr(t *testing.T, args ...string) (string, error) {
 	t.Helper()
 	var out strings.Builder
 	err := run(t.Context(), args, &out)
-	if (err != nil) != wantFailure {
-		t.Fatalf("hayward %v: err=%v (wantFailure=%v)\n%s", args, err, wantFailure, out.String())
+	if err == nil {
+		t.Fatalf("hayward %v: expected error, succeeded\n%s", args, out.String())
 	}
-	return out.String()
+	return out.String(), err
 }
 
 func TestCLIReconcilesTeamGrant(t *testing.T) {
@@ -798,7 +813,7 @@ func TestCLIReconcilesTeamGrant(t *testing.T) {
 	sim.addRepo("service", false)
 	sim.setTeamGrant("core", "service", "push")
 
-	exported := runCLI(t, false, "--import", "--org", "acme")
+	exported := runCLI(t, "--import", "--org", "acme")
 	parsed, err := config.ParseStandalone([]byte(exported))
 	if err != nil {
 		t.Fatalf("imported YAML invalid: %v\n%s", err, exported)
@@ -809,29 +824,33 @@ func TestCLIReconcilesTeamGrant(t *testing.T) {
 	if err := os.WriteFile("hayward.yaml", []byte(exported), 0600); err != nil {
 		t.Fatal(err)
 	}
-	runCLI(t, false, "--strict")
+	runCLI(t, "--strict")
 	if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
 		t.Fatalf("import or preview wrote to GitHub: %v", writes)
 	}
 
 	// Simulate a manual elevation outside Hayward.
 	sim.setTeamGrant("core", "service", "admin")
-	runCLI(t, false)
-	runCLI(t, true, "--strict")
-	runCLI(t, true, "--apply", "--max-changes", "0")
+	runCLI(t)
+	if _, err := runCLIErr(t, "--strict"); !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("unexpected strict error: %v", err)
+	}
+	if _, err := runCLIErr(t, "--apply", "--max-changes", "0"); !strings.Contains(err.Error(), "--max-changes=0") {
+		t.Fatalf("expected --max-changes=0 failure, got: %v", err)
+	}
 	if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 || sim.effectiveTeamRepo("core", "service") != "admin" {
 		t.Fatalf("preview or blocked apply modified access: writes=%v grant=%s", writes, sim.effectiveTeamRepo("core", "service"))
 	}
 
-	runCLI(t, false, "--apply")
+	runCLI(t, "--apply")
 	_, attempts, applied, _, _, _ := sim.snapshotLogs()
 	if len(attempts) != 1 || len(applied) != 1 || sim.effectiveTeamRepo("core", "service") != "push" {
 		t.Fatalf("attempts=%v applied=%v grant=%s", attempts, applied, sim.effectiveTeamRepo("core", "service"))
 	}
 
 	sim.resetLog()
-	runCLI(t, false, "--strict")
-	runCLI(t, false, "--apply")
+	runCLI(t, "--strict")
+	runCLI(t, "--apply")
 	if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
 		t.Fatalf("rerun repeated writes: %v", writes)
 	}
@@ -873,7 +892,7 @@ func TestCLIComplexOrgNestedTeamsAndPartialFailureRecovery(t *testing.T) {
 	sim.setTeamGrant("engineering", "legacy", "pull")
 
 	// Phase 1: Import, verify structural hierarchy & inheritance elision, validate offline, strict preview.
-	exported := runCLI(t, false, "--import", "--org", "northwind")
+	exported := runCLI(t, "--import", "--org", "northwind")
 	imported, err := config.ParseStandalone([]byte(exported))
 	if err != nil {
 		t.Fatalf("imported YAML invalid: %v\n%s", err, exported)
@@ -907,12 +926,12 @@ func TestCLIComplexOrgNestedTeamsAndPartialFailureRecovery(t *testing.T) {
 
 	sim.resetLog()
 	t.Setenv("GITHUB_TOKEN", "")
-	runCLI(t, false, "--validate")
+	runCLI(t, "--validate")
 	if reqs, _, _, _, _, _ := sim.snapshotLogs(); len(reqs) != 0 {
 		t.Fatalf("--validate contacted GitHub: %v", reqs)
 	}
 	t.Setenv("GITHUB_TOKEN", sim.token)
-	runCLI(t, false, "--strict")
+	runCLI(t, "--strict")
 	if _, writes, _, roleReads, _, _ := sim.snapshotLogs(); len(writes) != 0 || roleReads != 0 {
 		t.Fatalf("strict preview wrote or read roles: writes=%v roleReads=%d", writes, roleReads)
 	}
@@ -979,9 +998,13 @@ repositories:
 	sim.setTeamMember("security", "dave", false)
 
 	sim.resetLog()
-	runCLI(t, false)
-	runCLI(t, true, "--strict")
-	runCLI(t, true, "--apply", "--max-removals", "0")
+	runCLI(t)
+	if _, err := runCLIErr(t, "--strict"); !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("unexpected strict error: %v", err)
+	}
+	if _, err := runCLIErr(t, "--apply", "--max-removals", "0"); !strings.Contains(err.Error(), "--max-removals=0") {
+		t.Fatalf("expected --max-removals=0 failure, got: %v", err)
+	}
 	if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
 		t.Fatalf("preview or removal-capped apply wrote to GitHub: %v", writes)
 	}
@@ -990,16 +1013,36 @@ repositories:
 	// Inject a transient 502 on POST creating team "Deploy" (POST is not retried).
 	// Parent "Infra" creation and independent drift fixes should succeed while
 	// Deploy and its dependent changes (inviting eve, adding carol, api grant) fail.
+	deployFaultHits := 0
 	sim.failOnce(func(method, path string, body []byte) bool {
-		return method == http.MethodPost && path == "/orgs/northwind/teams" && strings.Contains(string(body), `"Deploy"`)
+		if method == http.MethodPost && path == "/orgs/northwind/teams" && strings.Contains(string(body), `"Deploy"`) {
+			deployFaultHits++
+			return true
+		}
+		return false
 	}, http.StatusBadGateway, nil, `{"message":"temporary upstream failure"}`)
 
 	sim.resetLog()
-	runCLI(t, true, "--apply")
+	if _, err := runCLIErr(t, "--apply"); !strings.Contains(err.Error(), "502") || !strings.Contains(err.Error(), "team deploy was not created") {
+		t.Fatalf("expected 502 and missing-team dependency error, got: %v", err)
+	}
 
 	_, run1Attempts, run1Applied, _, _, _ := sim.snapshotLogs()
-	if slices.Contains(run1Attempts, "POST /orgs/northwind/invitations") {
-		t.Fatal("invite was sent even though its target team deploy was not created")
+	if deployFaultHits != 1 {
+		t.Fatalf("expected deploy creation 502 fault exactly once, got %d", deployFaultHits)
+	}
+	wantRun1Attempts := []string{
+		"POST /orgs/northwind/teams -> 201",
+		"POST /orgs/northwind/teams -> 502",
+		"PUT /orgs/northwind/teams/infra/memberships/bob -> 200",
+		"PUT /orgs/northwind/teams/deploy/memberships/carol -> 404",
+		"DELETE /orgs/northwind/teams/security/memberships/dave -> 204",
+		"PUT /orgs/northwind/teams/deploy/repos/northwind/api -> 404",
+		"PUT /orgs/northwind/teams/storage/repos/northwind/api -> 204",
+		"DELETE /orgs/northwind/teams/platform/repos/northwind/docs -> 204",
+	}
+	if !slices.Equal(run1Attempts, wantRun1Attempts) {
+		t.Fatalf("run 1 attempted writes =\n  %v\nwant:\n  %v", run1Attempts, wantRun1Attempts)
 	}
 	wantRun1Applied := []string{
 		"POST /orgs/northwind/teams",
@@ -1028,23 +1071,31 @@ repositories:
 
 	// Preview must still report drift until recovery finishes.
 	sim.resetLog()
-	runCLI(t, true, "--strict")
+	if _, err := runCLIErr(t, "--strict"); !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("unexpected strict error after partial failure: %v", err)
+	}
 	if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
 		t.Fatalf("strict check after partial failure wrote: %v", writes)
 	}
 
 	// Phase 4: Recovery apply must complete only the remaining changes without repeating writes.
 	sim.resetLog()
-	runCLI(t, false, "--apply")
+	runCLI(t, "--apply")
 	_, run2Attempts, run2Applied, _, _, _ := sim.snapshotLogs()
-	wantRun2 := []string{
+	wantRun2Attempts := []string{
+		"POST /orgs/northwind/teams -> 201",
+		"POST /orgs/northwind/invitations -> 201",
+		"PUT /orgs/northwind/teams/deploy/memberships/carol -> 200",
+		"PUT /orgs/northwind/teams/deploy/repos/northwind/api -> 204",
+	}
+	wantRun2Applied := []string{
 		"POST /orgs/northwind/teams",
 		"POST /orgs/northwind/invitations",
 		"PUT /orgs/northwind/teams/deploy/memberships/carol",
 		"PUT /orgs/northwind/teams/deploy/repos/northwind/api",
 	}
-	if !slices.Equal(run2Attempts, wantRun2) || !slices.Equal(run2Applied, wantRun2) {
-		t.Fatalf("recovery writes repeated or unexpected:\n  attempts=%v\n  applied=%v\n  want=%v", run2Attempts, run2Applied, wantRun2)
+	if !slices.Equal(run2Attempts, wantRun2Attempts) || !slices.Equal(run2Applied, wantRun2Applied) {
+		t.Fatalf("recovery writes repeated or unexpected:\n  attempts=%v (want %v)\n  applied=%v (want %v)", run2Attempts, wantRun2Attempts, run2Applied, wantRun2Applied)
 	}
 
 	sim.mu.Lock()
@@ -1067,16 +1118,16 @@ repositories:
 
 	// Phase 5: Convergence without repeat writes, both before and after invite acceptance.
 	sim.resetLog()
-	runCLI(t, false, "--strict")
-	runCLI(t, false, "--apply")
+	runCLI(t, "--strict")
+	runCLI(t, "--apply")
 	if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
 		t.Fatalf("converged rerun wrote to GitHub: %v", writes)
 	}
 
 	sim.acceptOrgInvite("eve")
 	sim.resetLog()
-	runCLI(t, false, "--strict")
-	runCLI(t, false, "--apply")
+	runCLI(t, "--strict")
+	runCLI(t, "--apply")
 	if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
 		t.Fatalf("post-acceptance rerun wrote to GitHub: %v", writes)
 	}
@@ -1112,11 +1163,11 @@ func TestCLIRateLimitPartialApplyAndRecovery(t *testing.T) {
 	sim.setTeamGrant("platform", "service", "push")
 
 	// Start from a clean imported baseline.
-	exported := runCLI(t, false, "--import", "--org", "acme")
+	exported := runCLI(t, "--import", "--org", "acme")
 	if err := os.WriteFile("hayward.yaml", []byte(exported), 0600); err != nil {
 		t.Fatal(err)
 	}
-	runCLI(t, false, "--strict")
+	runCLI(t, "--strict")
 
 	// Reparent storage directly under engineering and promote carol on platform,
 	// while live GitHub also drifts (dave added to platform, platform elevated on service).
@@ -1155,8 +1206,12 @@ repositories:
 
 	// Safety limits block writes before any mutation starts.
 	sim.resetLog()
-	runCLI(t, true, "--apply", "--max-changes", "2")
-	runCLI(t, true, "--apply", "--max-removals", "0")
+	if _, err := runCLIErr(t, "--apply", "--max-changes", "2"); !strings.Contains(err.Error(), "--max-changes=2") {
+		t.Fatalf("expected --max-changes=2 failure, got: %v", err)
+	}
+	if _, err := runCLIErr(t, "--apply", "--max-removals", "0"); !strings.Contains(err.Error(), "--max-removals=0") {
+		t.Fatalf("expected --max-removals=0 failure, got: %v", err)
+	}
 	if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
 		t.Fatalf("limit-blocked apply wrote to GitHub: %v", writes)
 	}
@@ -1169,12 +1224,14 @@ repositories:
 	}, http.StatusTooManyRequests, rateLimitHeaders, `{"message":"API rate limit exceeded"}`)
 
 	sim.resetLog()
-	runCLI(t, true, "--apply", "--max-wait", "1s")
+	if _, err := runCLIErr(t, "--apply", "--max-wait", "1s"); !strings.Contains(err.Error(), "--max-wait") {
+		t.Fatalf("expected rate-limit --max-wait stop error, got: %v", err)
+	}
 
 	_, run1Attempts, run1Applied, _, _, _ := sim.snapshotLogs()
 	wantRun1Attempts := []string{
-		"PATCH /orgs/acme/teams/storage",
-		"PUT /orgs/acme/teams/platform/memberships/carol",
+		"PATCH /orgs/acme/teams/storage -> 200",
+		"PUT /orgs/acme/teams/platform/memberships/carol -> 429",
 	}
 	wantRun1Applied := []string{"PATCH /orgs/acme/teams/storage"}
 	if !slices.Equal(run1Attempts, wantRun1Attempts) || !slices.Equal(run1Applied, wantRun1Applied) {
@@ -1196,28 +1253,35 @@ repositories:
 	}
 
 	sim.resetLog()
-	runCLI(t, true, "--strict")
+	if _, err := runCLIErr(t, "--strict"); !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("unexpected strict error after rate-limit stop: %v", err)
+	}
 	if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
 		t.Fatalf("strict check after rate-limit stop wrote: %v", writes)
 	}
 
 	// Recovery run completes only the 3 unfinished writes without repeating PATCH storage.
 	sim.resetLog()
-	runCLI(t, false, "--apply", "--max-wait", "1s")
+	runCLI(t, "--apply", "--max-wait", "1s")
 	_, run2Attempts, run2Applied, _, _, _ := sim.snapshotLogs()
-	wantRun2 := []string{
+	wantRun2Attempts := []string{
+		"PUT /orgs/acme/teams/platform/memberships/carol -> 200",
+		"DELETE /orgs/acme/teams/platform/memberships/dave -> 204",
+		"PUT /orgs/acme/teams/platform/repos/acme/service -> 204",
+	}
+	wantRun2Applied := []string{
 		"PUT /orgs/acme/teams/platform/memberships/carol",
 		"DELETE /orgs/acme/teams/platform/memberships/dave",
 		"PUT /orgs/acme/teams/platform/repos/acme/service",
 	}
-	if !slices.Equal(run2Attempts, wantRun2) || !slices.Equal(run2Applied, wantRun2) {
-		t.Fatalf("recovery writes unexpected:\n  attempts=%v\n  applied=%v\n  want=%v", run2Attempts, run2Applied, wantRun2)
+	if !slices.Equal(run2Attempts, wantRun2Attempts) || !slices.Equal(run2Applied, wantRun2Applied) {
+		t.Fatalf("recovery writes unexpected:\n  attempts=%v (want %v)\n  applied=%v (want %v)", run2Attempts, wantRun2Attempts, run2Applied, wantRun2Applied)
 	}
 
 	// Final convergence check: no writes on strict preview or repeated apply.
 	sim.resetLog()
-	runCLI(t, false, "--strict")
-	runCLI(t, false, "--apply")
+	runCLI(t, "--strict")
+	runCLI(t, "--apply")
 	if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
 		t.Fatalf("converged rerun wrote to GitHub: %v", writes)
 	}
@@ -1244,7 +1308,7 @@ func TestCLILeastPrivilegeReadsAndSafetyGuards(t *testing.T) {
 		sim.setTeamGrant("engineering", "archive", "pull")
 
 		// Ordinary import never touches org roles, rate limit, permissionSources, or archived repo invitations.
-		exported := runCLI(t, false, "--import", "--org", "acme")
+		exported := runCLI(t, "--import", "--org", "acme")
 		reqs, writes, _, roleReads, rateLimitReads, sourceQueries := sim.snapshotLogs()
 		if len(writes) != 0 || roleReads != 0 || rateLimitReads != 0 || sourceQueries != 0 {
 			t.Fatalf("import exceeded least-privilege reads: writes=%v roles=%d rateLimit=%d permissionSources=%d", writes, roleReads, rateLimitReads, sourceQueries)
@@ -1259,7 +1323,7 @@ func TestCLILeastPrivilegeReadsAndSafetyGuards(t *testing.T) {
 		// Offline validation needs no token and makes zero HTTP calls.
 		sim.resetLog()
 		t.Setenv("GITHUB_TOKEN", "")
-		runCLI(t, false, "--validate")
+		runCLI(t, "--validate")
 		if reqs, _, _, _, _, _ := sim.snapshotLogs(); len(reqs) != 0 {
 			t.Fatalf("--validate made HTTP requests: %v", reqs)
 		}
@@ -1267,7 +1331,7 @@ func TestCLILeastPrivilegeReadsAndSafetyGuards(t *testing.T) {
 
 		// Strict preview with --check-invitations stays read-only and skips archived repos and org roles.
 		sim.resetLog()
-		runCLI(t, false, "--strict", "--check-invitations")
+		runCLI(t, "--strict", "--check-invitations")
 		reqs, writes, _, roleReads, rateLimitReads, sourceQueries = sim.snapshotLogs()
 		if len(writes) != 0 || roleReads != 0 || rateLimitReads != 0 || sourceQueries != 0 {
 			t.Fatalf("strict preview exceeded least-privilege reads: writes=%v roles=%d rateLimit=%d permissionSources=%d", writes, roleReads, rateLimitReads, sourceQueries)
@@ -1278,8 +1342,9 @@ func TestCLILeastPrivilegeReadsAndSafetyGuards(t *testing.T) {
 
 		// Explicit --include-roles fails cleanly under a least-privilege token without emitting YAML.
 		sim.resetLog()
-		if out := runCLI(t, true, "--import", "--org", "acme", "--include-roles"); out != "" {
-			t.Fatalf("failed --include-roles emitted stdout:\n%s", out)
+		out, err := runCLIErr(t, "--import", "--org", "acme", "--include-roles")
+		if out != "" || !strings.Contains(err.Error(), "organisation roles") {
+			t.Fatalf("expected organisation roles error with empty stdout, got err=%v out=%q", err, out)
 		}
 		if _, writes, _, roleReads, _, _ := sim.snapshotLogs(); len(writes) != 0 || roleReads == 0 {
 			t.Fatalf("expected role read attempt and no writes: writes=%v roleReads=%d", writes, roleReads)
@@ -1309,7 +1374,10 @@ repositories:
 			t.Fatal(err)
 		}
 		sim.resetLog()
-		runCLI(t, true, "--apply")
+		out, err = runCLIErr(t, "--apply")
+		if !strings.Contains(err.Error(), "blocked") || !strings.Contains(out, "repository archive is archived") {
+			t.Fatalf("expected archived-repo blocker, got err=%v\n%s", err, out)
+		}
 		if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
 			t.Fatalf("archived-repo blocked apply wrote to GitHub: %v", writes)
 		}
@@ -1326,7 +1394,7 @@ repositories:
 		sim.setTeamGrant("core", "service", "push")
 
 		// Without direct collaborators, fallback without permissionSources succeeds for import and preview.
-		exported := runCLI(t, false, "--import", "--org", "acme")
+		exported := runCLI(t, "--import", "--org", "acme")
 		_, writes, _, roleReads, _, sourceQueries := sim.snapshotLogs()
 		if len(writes) != 0 || roleReads != 0 || sourceQueries != 1 {
 			t.Fatalf("unexpected fallback behavior: writes=%v roles=%d sourceQueries=%d", writes, roleReads, sourceQueries)
@@ -1335,7 +1403,7 @@ repositories:
 			t.Fatal(err)
 		}
 		sim.resetLog()
-		runCLI(t, false, "--strict")
+		runCLI(t, "--strict")
 		if _, writes, _, _, _, sourceQueries := sim.snapshotLogs(); len(writes) != 0 || sourceQueries != 1 {
 			t.Fatalf("strict preview fallback mismatch: writes=%v sourceQueries=%d", writes, sourceQueries)
 		}
@@ -1344,10 +1412,14 @@ repositories:
 		// import refuses to emit ambiguous YAML and apply blocks with zero writes.
 		sim.setCollaborator("service", "guest", "pull")
 		sim.resetLog()
-		if out := runCLI(t, true, "--import", "--org", "acme"); out != "" {
-			t.Fatalf("ambiguous import emitted stdout:\n%s", out)
+		out, err := runCLIErr(t, "--import", "--org", "acme")
+		if out != "" || !strings.Contains(err.Error(), "cannot verify direct access for guest") {
+			t.Fatalf("expected ambiguous collaborator import error with empty stdout, got err=%v out=%q", err, out)
 		}
-		runCLI(t, true, "--apply")
+		out, err = runCLIErr(t, "--apply")
+		if !strings.Contains(err.Error(), "blocked") || !strings.Contains(out, "cannot verify direct access for guest") {
+			t.Fatalf("expected ambiguous collaborator blocker, got err=%v\n%s", err, out)
+		}
 		if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
 			t.Fatalf("ambiguous direct collaborator did not block writes: %v", writes)
 		}
