@@ -1,4 +1,8 @@
-# This list is authoritative. Import existing teams before applying.
+# yaml-language-server: $schema=../hayward.schema.json
+# Minimal starter configuration.
+# Declared sections are authoritative: import existing access before applying.
+# Omitting "members" leaves organisation membership unmanaged.
+# Validate offline with: hayward --validate --config examples/hayward.yaml
 version: 1
 organization: acme
 

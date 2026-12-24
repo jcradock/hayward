@@ -1,0 +1,17 @@
+# Infrastructure repositories do not grant org-wide read access by default.
+defaults:
+  repositories:
+    teams:
+      platform: maintain
+      security: read
+
+repositories:
+  terraform-prod:
+    teams:
+      platform: admin
+
+  audit-logs:
+    teams:
+      # Cancel the file-local platform default on a restricted repository.
+      platform: none
+      security: maintain

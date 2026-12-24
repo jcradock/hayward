@@ -6,7 +6,13 @@ previews changes. Only `--apply` writes to GitHub.
 
 ## First run
 
-With Go installed, run `go install .` from this checkout.
+With Go installed (see `go.mod` for the toolchain version), build and install
+from a local checkout:
+
+```sh
+go install .
+```
+
 Set `GITHUB_TOKEN` using the [GitHub permissions](#github-permissions) below.
 `hayward --validate` runs offline and needs no token.
 
@@ -33,7 +39,9 @@ level is treated as inherited.
 
 Each file targets one organisation. Use `--config path/to/hayward.yaml` to
 choose a different file. For a new organisation, see the
-[example](examples/hayward.yaml). **Declaring a section makes it authoritative.**
+[minimal example](examples/hayward.yaml) or the
+[worked multi-file example](examples/worked/README.md).
+**Declaring a section makes it authoritative.**
 Applying a partial team list can delete other teams.
 
 ## GitHub permissions
@@ -52,7 +60,7 @@ The `repo` scope covers private repositories and grants write access as well.
 Hayward only writes to GitHub with `--apply`.
 
 ```sh
-GITHUB_TOKEN="$(gh auth token --hostname github.com)" hayward --import --org acme
+GITHUB_TOKEN="$(gh auth token --hostname github.com)" hayward --import --org acme > hayward.yaml
 GITHUB_TOKEN="$(gh auth token --hostname github.com)" hayward --strict
 ```
 
@@ -87,9 +95,10 @@ these permissions for the REST endpoints Hayward calls.
 | Repository | [Metadata](https://docs.github.com/en/rest/collaborators/collaborators) | Read | Read |
 | Repository | [Administration](https://docs.github.com/en/rest/collaborators/invitations) | Read | Read and write for [team grants](https://docs.github.com/en/rest/teams/teams#add-or-update-team-repository-permissions), collaborators and invitations |
 
-Keep the read permissions for every apply. Enable write access only for the
-operations you intend to run. Hayward assigns existing organisation roles
-through **Members** and never edits role definitions.
+Keep the read permissions for every apply. Read-only preview workflows need
+only the read column. Enable write access only for the operations you intend
+to run. Hayward assigns existing organisation roles through **Members** and
+never edits role definitions.
 
 GraphQL can still return only a collaborator's overall access level. Import
 stops if it cannot distinguish direct grants from inherited access. Retry with
@@ -98,11 +107,14 @@ an organisation owner's token using the scopes above.
 In GitHub Actions, the [built-in workflow token](https://docs.github.com/en/actions/concepts/security/github_token)
 is scoped to the workflow repository. Pass a separate organisation-authorised
 token through the action's `token` input. Keep privileged tokens out of
-untrusted pull request workflows.
+untrusted pull request workflows (such as forked pull requests or
+`pull_request_target`).
 
 ## Configuration
 
-Use the [JSON Schema](hayward.schema.json) for editor completion in the main file.
+Use the [JSON Schema](hayward.schema.json) for editor completion and validation
+in the main configuration file (included fragment files omit `version` and
+`organization`).
 
 ```yaml
 version: 1
@@ -134,12 +146,15 @@ repositories:
 ```
 
 - Members default to `member`. An optional numeric GitHub `id` lets Hayward
-  recognise a renamed member. A new member must accept their invitation before
-  Hayward can reconcile their maintainer role.
-- Team keys are GitHub slugs. Set `name` and optionally `description`, `parent`,
-  `privacy` (`closed` or `secret`), `notification_setting` (`notifications_enabled`
-  or `notifications_disabled`). Declare parents in the same
-  configuration. Secret teams cannot be nested. List each login once per team.
+  recognise a renamed member instead of treating the change as a removal and
+  new invitation. A new member must accept their invitation before Hayward can
+  reconcile their maintainer role.
+- Team keys must match GitHub's slugified form of `name` (lowercase letters,
+  digits and underscores separated by hyphens). Set `name` and optionally
+  `description`, `parent`, `privacy` (`closed` or `secret`),
+  `notification_setting` (`notifications_enabled` or `notifications_disabled`).
+  Declare parents in the same configuration. Secret teams cannot be nested.
+  List each login once per team.
 - Use `org_roles` on members and teams for a list of direct organisation roles.
   A team can also use `org_role` for one role. Omission leaves that member's
   or team's assignments unmanaged, even if another entry specifies roles.
@@ -148,7 +163,8 @@ repositories:
 - Repository permissions are `read`, `triage`, `write`, `maintain` and `admin`.
   Reports use GitHub's API names `pull` and `push` for read and write.
   Team grants override defaults. `none` cancels a default for that repository.
-  Collaborators are users with direct access, including members. Repositories must already exist.
+  Collaborators are users with direct access, including members. Repositories
+  must already exist.
 
 ### Split a configuration
 
@@ -165,6 +181,8 @@ Paths are relative to the main file and must stay within its directory.
 Included files contain any combination of `members`, `teams`, `repositories`
 and `defaults`. Defaults apply only to repositories in the same file.
 Hayward rejects unmatched patterns, duplicate declarations and unknown fields.
+See the [worked example](examples/worked/README.md) for a complete multi-file
+layout and walkthrough.
 
 ### Managing removals
 
@@ -188,9 +206,9 @@ management:
   repositories. Grants from declared teams are also reconciled on omitted
   repositories. Archived repositories are read-only.
 
-When upgrading, import into a separate file and review the preview. Prior
-baseline files no longer protect exceptions. Move any access you want to keep
-into the configuration before applying.
+Hayward does not use a separate baseline or allowlist file. Move any access
+you want to keep into the configuration before applying. When adopting or
+upgrading, import into a separate file and review the preview first.
 
 ### Change limits
 
@@ -210,6 +228,24 @@ A team deletion counts as one removal even if it affects many users.
 A blocked change stops the whole apply before writes begin. API failures during
 an apply can leave partial changes. Preview again before retrying.
 
+## CLI reference
+
+| Flag | Default | Purpose |
+| --- | --- | --- |
+| `--config` | `hayward.yaml` | Path to the main configuration file |
+| `--validate` | `false` | Validate the configuration offline without contacting GitHub |
+| `--import` | `false` | Write existing GitHub access to stdout as YAML (requires `--org`) |
+| `--org` | `""` | Organisation to import (used only with `--import`) |
+| `--include-roles` | `false` | Include direct organisation role assignments during `--import` |
+| `--apply` | `false` | Apply planned changes to GitHub |
+| `--strict` | `false` | Fail a preview if any changes or renames are detected |
+| `--all` | `false` | List individual undeclared items in the preview report |
+| `--only-invites` | `false` | Limit planned or applied changes to organisation invitations |
+| `--check-invitations` | `false` | Check every active repository for pending invitations |
+| `--max-changes` | `25` | Maximum total changes allowed in a run |
+| `--max-removals` | `10` | Maximum removals allowed in a run |
+| `--max-wait` | `10m` | Total rate-limit wait budget before stopping |
+
 ## Automation
 
 Run `hayward --strict` to fail a preview on changes or renames. Use `--all`
@@ -217,24 +253,46 @@ to list undeclared access and `--check-invitations` to check every active
 repository for pending invitations. Use `--only-invites` to preview missing
 organisation invitations and add `--apply` to send them.
 
-In a GitHub Actions workflow, check out the configuration and run the action
-with a token for the organisation. Replace the placeholder with a reviewed
-commit SHA.
+In a GitHub Actions workflow, use a trusted trigger (such as a schedule or
+default-branch push), grant minimal workflow permissions, check out the
+configuration and run the action with a token for the organisation. Replace
+the placeholder with a reviewed commit SHA. For untrusted pull requests, run
+`hayward --validate` offline without passing `HAYWARD_TOKEN`.
 
 ```yaml
-- uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-  with:
-    persist-credentials: false
-- uses: jcradock/hayward@<commit SHA>
-  with:
-    token: ${{ secrets.HAYWARD_TOKEN }}
-    config: hayward.yaml
-    strict: true
+name: Access drift check
+
+on:
+  schedule:
+    - cron: '0 8 * * 1-5'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: hayward-acme
+  cancel-in-progress: false
+
+jobs:
+  access:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jcradock/hayward@<commit SHA>
+        with:
+          token: ${{ secrets.HAYWARD_TOKEN }}
+          config: hayward.yaml
+          strict: true
 ```
 
 Set `apply: true` only in a trusted workflow running the latest configuration.
-Run one apply per organisation at a time. The action adds the report to the job
-summary and returns its file path in the `report` output.
+Run one apply per organisation at a time (`cancel-in-progress: false` prevents
+overlapping runs from interrupting an in-flight apply). The action adds the
+report to the job summary and returns its file path in the `report` output.
 
 ## Limits
 
@@ -244,3 +302,12 @@ summary and returns its file path in the `report` output.
 - Seat checks require visibility of the organisation's plan.
 - Writes are spaced at least a second apart and limited to 450 per hour.
   The default rate-limit wait budget is 10 minutes. Adjust it with `--max-wait`.
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for Hayward's security model and vulnerability
+reporting policy.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
