@@ -32,21 +32,12 @@ type Client struct {
 	Remaining map[string]int
 
 	omitPermissionSources bool
+	orgRepos              orgRepoCounts
 	http                  *http.Client
 	now                   func() time.Time
 	sleep                 func(context.Context, time.Duration) error
 	waited                time.Duration
 	writes                []time.Time
-}
-
-type StatusError struct {
-	Method, Path string
-	Status       int
-	Message      string
-}
-
-func (e *StatusError) Error() string {
-	return fmt.Sprintf("%s %s: %d %s", e.Method, e.Path, e.Status, e.Message)
 }
 
 type RateLimitError struct {
@@ -128,7 +119,13 @@ func (c *Client) send(ctx context.Context, method, path string, body, into any) 
 			continue
 		}
 		if status >= 300 {
-			return nil, &StatusError{Method: method, Path: path, Status: status, Message: message(data)}
+			return nil, statusError(method, path, status, header, data)
+		}
+		if sso := ssoKind(header.Get("X-GitHub-SSO")); sso != "" {
+			return header, &VisibilityError{
+				Reason: fmt.Sprintf("%s %s returned SAML SSO restriction (%s)", method, path, sso),
+				Hint:   ssoHint(sso),
+			}
 		}
 		if into != nil && len(data) > 0 {
 			if err := json.Unmarshal(data, into); err != nil {
@@ -243,16 +240,37 @@ var nextLink = regexp.MustCompile(`<([^>]+)>;\s*rel="next"`)
 
 func list[T any](ctx context.Context, c *Client, path string) ([]T, error) {
 	var all []T
+	seen := map[string]bool{}
 	for path != "" {
+		if seen[path] {
+			return nil, &VisibilityError{
+				Reason: fmt.Sprintf("REST pagination repeated %s", path),
+				Hint:   "retry the command",
+			}
+		}
+		seen[path] = true
 		var page []T
 		header, err := c.send(ctx, http.MethodGet, path, nil, &page)
 		if err != nil {
 			return nil, err
 		}
+		if page == nil {
+			return nil, &VisibilityError{
+				Reason: fmt.Sprintf("GET %s returned null or empty list response", path),
+				Hint:   orgReadHint,
+			}
+		}
 		all = append(all, page...)
 		path = ""
 		if match := nextLink.FindStringSubmatch(header.Get("Link")); match != nil {
-			path = strings.TrimPrefix(match[1], c.BaseURL)
+			next := match[1]
+			if strings.HasPrefix(next, "/") {
+				path = next
+			} else if trimmed, ok := strings.CutPrefix(next, c.BaseURL); ok && strings.HasPrefix(trimmed, "/") {
+				path = trimmed
+			} else {
+				return nil, fmt.Errorf("unexpected pagination link %q", next)
+			}
 		}
 	}
 	return all, nil
@@ -260,14 +278,14 @@ func list[T any](ctx context.Context, c *Client, path string) ([]T, error) {
 
 func query[T any](ctx context.Context, c *Client, text string, variables map[string]any) (T, error) {
 	var result struct {
-		Data   T `json:"data"`
-		Errors []struct {
-			Message string `json:"message"`
-		} `json:"errors"`
+		Data   T          `json:"data"`
+		Errors []gqlError `json:"errors"`
 	}
-	_, err := c.send(ctx, http.MethodPost, "/graphql", map[string]any{"query": text, "variables": variables}, &result)
+	header, err := c.send(ctx, http.MethodPost, "/graphql", map[string]any{"query": text, "variables": variables}, &result)
 	if err == nil && len(result.Errors) > 0 {
-		err = fmt.Errorf("graphql: %s", result.Errors[0].Message)
+		gqlErr := graphqlError(header, result.Errors)
+		gqlErr.raw = result.Errors
+		err = gqlErr
 	}
 	return result.Data, err
 }
