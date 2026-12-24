@@ -24,7 +24,7 @@ func TestLeastPrivilegeCLI(t *testing.T) {
 	t.Cleanup(func() { http.DefaultTransport = old })
 	var mode string
 	var drift bool
-	http.DefaultTransport = fakeTransport(func(r *http.Request) (*http.Response, error) {
+	http.DefaultTransport = checkedTransport(t, func(r *http.Request) (*http.Response, error) {
 		deny := func(reason string) (*http.Response, error) {
 			t.Errorf("%s permission regression: %s (%s %s). Keep default reads within read:org + repo and gate writes behind --apply.", mode, reason, r.Method, r.URL.Path)
 			return &http.Response{StatusCode: 403, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{}"))}, nil

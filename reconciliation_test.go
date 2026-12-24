@@ -155,7 +155,7 @@ func newSimGitHub(t *testing.T, org string) *simGitHub {
 
 	previous := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = previous })
-	http.DefaultTransport = fakeTransport(sim.roundTrip)
+	http.DefaultTransport = checkedTransport(t, sim.roundTrip)
 	return sim
 }
 

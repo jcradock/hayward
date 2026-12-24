@@ -1,0 +1,84 @@
+import hashlib
+import json
+from pathlib import Path
+from urllib.request import urlopen
+
+revision = "969698b2f8d0d511d3ed208a3868d0772d4f5df6"
+version = "2022-11-28"
+digest = "cd5e8999815ddd9e98e711615dce3003cf3a2bf1fda851f11e607829c42fe809"
+base = f"https://raw.githubusercontent.com/github/rest-api-description/{revision}"
+source = f"{base}/descriptions/api.github.com/api.github.com.{version}.json"
+target = Path(__file__).resolve().parents[1] / "testdata" / "github"
+
+operations = set("""
+orgs/get
+orgs/list-pending-invitations
+orgs/create-invitation
+orgs/set-membership-for-user
+orgs/remove-membership-for-user
+orgs/list-org-roles
+orgs/assign-team-to-org-role
+orgs/revoke-org-role-team
+orgs/assign-user-to-org-role
+orgs/revoke-org-role-user
+orgs/list-org-role-teams
+orgs/list-org-role-users
+orgs/convert-member-to-outside-collaborator
+teams/create
+teams/update-in-org
+teams/delete-in-org
+teams/add-or-update-membership-for-user-in-org
+teams/remove-membership-for-user-in-org
+teams/add-or-update-repo-permissions-in-org
+teams/remove-repo-in-org
+rate-limit/get
+repos/get
+repos/add-collaborator
+repos/remove-collaborator
+repos/list-invitations
+repos/delete-invitation
+users/get-by-username
+""".split())
+
+with urlopen(source, timeout=60) as response:
+    raw = response.read()
+if hashlib.sha256(raw).hexdigest() != digest:
+    raise SystemExit("Unexpected GitHub OpenAPI digest")
+api = json.loads(raw)
+
+
+def compact(value):
+    if isinstance(value, list):
+        return [compact(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    if "$ref" in value:
+        ref = value["$ref"]
+        if not ref.startswith("#/components/parameters/"):
+            raise ValueError(f"Unexpected reference {ref}")
+        return compact(api["components"]["parameters"][ref.split("/")[-1]])
+    return {k: compact(v) for k, v in value.items()
+            if k not in ("example", "examples", "externalDocs") and not k.startswith("x-")
+            and not (k == "description" and isinstance(v, str))}
+
+
+paths = {}
+for path, item in api["paths"].items():
+    for method, op in item.items():
+        if not isinstance(op, dict) or op.get("operationId") not in operations:
+            continue
+        operations.remove(op["operationId"])
+        request = {"operationId": op["operationId"],
+                   "parameters": compact(item.get("parameters", []) + op.get("parameters", [])),
+                   "responses": {"default": {"description": "Request validation only"}}}
+        if "requestBody" in op:
+            request["requestBody"] = compact(op["requestBody"])
+        paths.setdefault(path, {})[method] = request
+if operations:
+    raise SystemExit(f"Missing operations: {sorted(operations)}")
+
+contract = {"openapi": api["openapi"], "info": {"title": api["info"]["title"],
+            "version": version}, "x-source": source, "paths": paths}
+with urlopen(f"{base}/LICENSE.md", timeout=30) as response:
+    (target / "LICENSE.md").write_bytes(response.read())
+(target / "requests.json").write_text(json.dumps(contract, indent=2, sort_keys=True) + "\n")

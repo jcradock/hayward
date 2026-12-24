@@ -145,6 +145,9 @@ func (c *Client) once(ctx context.Context, method, path string, payload []byte) 
 	if err != nil {
 		return 0, nil, nil, err
 	}
+	if len(payload) > 0 {
+		request.Header.Set("Content-Type", "application/json")
+	}
 	request.Header.Set("Accept", "application/vnd.github+json")
 	request.Header.Set("Authorization", "Bearer "+c.Token)
 	request.Header.Set("User-Agent", "hayward")
