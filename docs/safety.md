@@ -169,5 +169,38 @@ and counts as `1` toward `--max-removals`.
   — still counts as `1` removal even though it may affect many members or
   repositories. Always review preview output and pair `--max-removals` with
   `--max-changes`.
-- **Interaction with `--only-invites`**: Limits are checked after
-  `--only-invites` filtering; invitations are additive and count `0` removals.
+- **Invitation limits**. In `--only-invites` mode, Hayward counts only new
+  organisation invitations towards the change limit. These count as zero
+  removals. When seat information is available, Hayward uses the current
+  number of free seats. If an invitee needs a team that does not yet exist,
+  the run stops before any writes. Unrelated missing teams do not block it.
+
+## Reconciliation dependencies and invitation checks
+
+### Converting a member to an outside collaborator
+
+GitHub retains direct repository access and turns access through teams into
+direct grants. Hayward converts members before moving teams or granting them
+new access. This prevents a departing member from picking up extra permissions
+during the move.
+
+Hayward reconciles retained access on managed repositories. It reports access
+on unmanaged repositories under `UNDECLARED`. If a conversion would leave
+unwanted team access on an archived managed repository, Hayward blocks the
+plan. If conversion fails, Hayward skips dependent collaborator changes for
+that user.
+
+### Pending invitations
+
+When Hayward checks an invitation for a declared member or collaborator, it
+compares the invitation's role or permission with the configuration. Matching
+invitations remain in `WAITING`. A mismatch blocks the run before any writes.
+Review the invitation and correct it or the configuration before retrying.
+
+### Inherited repository access
+
+A child team may rely on a parent's grant that is about to be removed or
+reduced. The same access can disappear when a team moves. Hayward grants
+access to the child or its new ancestor first. If a necessary grant or team
+move fails, Hayward skips the changes that depend on it, including parent
+team deletions.

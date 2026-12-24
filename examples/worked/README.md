@@ -96,7 +96,8 @@ Notes on the preview:
 ### 3. Apply safely with change limits
 
 To send only the pending organisation invitation without applying other
-changes (the `--only-invites` filter runs before change-limit checks):
+changes (`--only-invites` plans against actual free seats and existing teams
+before change-limit checks):
 
 ```sh
 hayward --config examples/worked/hayward.yaml --only-invites --apply

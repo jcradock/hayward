@@ -199,9 +199,17 @@ management:
 
 - **Members** require at least one declared admin. Hayward can remove members,
   cancel invitations, convert members to outside collaborators and reconcile
-  explicitly managed organisation roles.
+  explicitly managed organisation roles. Converting a member also reconciles
+  direct and team-derived collaborator access they would retain on managed
+  repositories while leaving unmanaged repositories untouched. Pending
+  organisation or repository invitations whose role or permission differs from
+  the configuration are blocked rather than left waiting.
 - **Teams** can be deleted or reparented. Hayward also reconciles settings,
   membership and roles. Removing a member or team affects its other grants.
+  When a parent team's repository grant is removed or reduced, or a team's
+  parent changes, Hayward grants any affected child team its desired direct
+  access before the destructive change and refuses dependent removals if that
+  prerequisite fails.
 - **Repositories** reconcile team grants and direct collaborators on declared
   repositories. Grants from declared teams are also reconciled on omitted
   repositories. Archived repositories are read-only.
@@ -214,7 +222,8 @@ upgrading, import into a separate file and review the preview first.
 
 Both the preview and apply exit unsuccessfully if the selected changes exceed
 either limit. Hayward shows the proposed changes and makes no writes in that
-case. The limits are inclusive and apply after `--only-invites` filtering.
+case. The limits are inclusive and apply to the invite-only plan when
+`--only-invites` is set.
 
 | CLI | Action | Default | Counts |
 | --- | --- | ---: | --- |
@@ -222,7 +231,7 @@ case. The limits are inclusive and apply after `--only-invites` filtering.
 | `--max-removals` | `max-removals` | 10 | Operations marked with a minus sign |
 
 For example, `hayward --apply --max-changes 5 --max-removals 0` allows up to
-five operations and refuses any removal. A permission downgrade is an update.
+five operations and refuses any removal. Permission downgrades count as removals.
 A team deletion counts as one removal even if it affects many users.
 
 A blocked change stops the whole apply before writes begin. API failures during
@@ -246,7 +255,7 @@ See [CLI output and automation](docs/cli.md) for the JSON format and
 | `--apply` | `false` | Apply planned changes to GitHub |
 | `--strict` | `false` | Fail a preview if any changes or renames are detected |
 | `--all` | `false` | List individual undeclared items in the preview report |
-| `--only-invites` | `false` | Limit planned or applied changes to organisation invitations |
+| `--only-invites` | `false` | Plan and apply only organisation invitations using actual seats and existing teams |
 | `--check-invitations` | `false` | Check every active repository for pending invitations |
 | `--max-changes` | `25` | Maximum total changes allowed in a run |
 | `--max-removals` | `10` | Maximum removals allowed in a run |
@@ -257,7 +266,9 @@ See [CLI output and automation](docs/cli.md) for the JSON format and
 Run `hayward --strict` to fail a preview on changes or renames. Use `--all`
 to list undeclared access and `--check-invitations` to check every active
 repository for pending invitations. Use `--only-invites` to preview missing
-organisation invitations and add `--apply` to send them.
+organisation invitations (planned against actual free seats and existing teams,
+blocking if a new invitation requires a team not yet created on GitHub) and add
+`--apply` to send them.
 
 In a GitHub Actions workflow, use a trusted trigger (such as a schedule or
 default-branch push), grant minimal workflow permissions, check out the
