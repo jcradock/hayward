@@ -59,7 +59,11 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   release:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      github.event.created == true &&
+      github.event.deleted == false
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -118,6 +122,8 @@ jobs:
     if: >-
       github.event_name == 'push' &&
       startsWith(github.ref, 'refs/tags/v') &&
+      github.event.created == true &&
+      github.event.deleted == false &&
       (github.event.repository.private == false || vars.HAYWARD_ENABLE_PRIVATE_ATTESTATIONS == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 10

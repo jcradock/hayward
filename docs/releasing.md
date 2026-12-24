@@ -15,7 +15,10 @@ commit-derived timestamps (`mod_timestamp` and archive `mtime`), pinned Go from
 
 The workflow never runs on pull requests, never requests `pull-requests: write`
 and always creates GitHub releases as **drafts** (`release.draft: true`) with
-automatic pre-release detection (`release.prerelease: auto`).
+automatic pre-release detection (`release.prerelease: auto`). Privileged
+`release` and `attest` jobs run only on newly created, non-deleted version tags
+(`github.event.created == true` and `github.event.deleted == false`), while
+manual `workflow_dispatch` runs only the read-only `snapshot` job.
 
 ## Safe private `v0.1.0-rc.2` release procedure
 
@@ -86,10 +89,11 @@ git push origin v0.1.0-rc.2
 
 Wait for the `Release` workflow on `jcradock/hayward` to complete:
 
-- The `release` job (`contents: write` only) re-runs formatting, module tidy,
-  vet, least-privilege and race tests, then runs GoReleaser to create a
-  **draft** pre-release for `v0.1.0-rc.2` with all five archives and
-  `checksums.txt`.
+- The `release` job (`contents: write` only) runs only on newly created,
+  non-deleted version tag pushes (tag updates and deletions are ignored). It
+  re-runs formatting, module tidy, vet, least-privilege and race tests, then
+  runs GoReleaser to create a **draft** pre-release for `v0.1.0-rc.2` with all
+  five archives and `checksums.txt`.
 - The `attest` job is automatically **skipped** while `jcradock/hayward` is a
   private personal repository (see [Provenance](#provenance)).
 
@@ -128,21 +132,21 @@ gh release edit v0.1.0-rc.2 --repo jcradock/hayward --draft=false --prerelease
 
 ### Recovering from a failed unpublished draft
 
-Because releases start as drafts with `replace_existing_draft: true`, if the
-`release` job fails before you publish:
+Do not move or force-push a tag after pushing it to `origin`—the workflow
+intentionally ignores tag updates and deletions (`github.event.created == true`
+and `github.event.deleted == false`), and immutable tags keep release history
+clear:
 
-1. Delete the unpublished draft release if one was created.
-2. Delete the unpublished tag locally and on `origin`:
+- **Transient failure (runner, network or GitHub API error with no code change):**
+  Re-run the failed `Release` workflow in GitHub Actions. Because
+  `release.draft: true` and `release.replace_existing_draft: true` are set, the
+  re-run safely replaces any incomplete draft for that tag.
+- **Code or configuration fix required:** Merge the fix to `main`, delete the
+  superseded unpublished draft release in GitHub if one was created, and cut a
+  fresh signed pre-release tag instead (for example, `v0.1.0-rc.3`).
 
-   ```sh
-   git tag -d v0.1.0-rc.2
-   git push origin :refs/tags/v0.1.0-rc.2
-   ```
-
-3. Merge the fix to `main`, create a fresh signed tag and push it again.
-
-Never delete or move a tag after a release has been published; cut the next
-pre-release tag (such as `v0.1.0-rc.3`) instead.
+Never delete or move a tag after a release has been published; always cut the
+next version tag instead.
 
 ## Provenance
 
