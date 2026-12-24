@@ -110,3 +110,17 @@ check_main
 { printf 'Hayward %s\n\n' "$tag"; cat "$file"; printf '\n'; } | git tag -s --cleanup=verbatim -F - "$tag" "$head"
 git push --no-follow-tags origin "refs/tags/$tag"
 echo "Follow the draft build at https://github.com/$repo/actions/workflows/release.yml"
+
+# A tag push can take a few seconds to appear in the Actions API.
+echo "If interrupted, resume with ./script/verify-release $tag after the draft is built."
+for _ in {1..12}; do
+  run=$(gh run list --repo "$repo" --workflow release.yml --event push --branch "$tag" \
+    --commit "$head" --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+  if [[ -n $run ]]; then
+    gh run watch "$run" --repo "$repo" --exit-status --interval 15
+    ./script/verify-release "$tag"
+    exit 0
+  fi
+  sleep 5
+done
+die "tag pushed but the release run has not appeared yet"

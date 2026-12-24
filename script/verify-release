@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Verify a Hayward draft or published release against a local rebuild."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+REPO = "jcradock/hayward"
+TARGETS = ("darwin_amd64", "darwin_arm64", "linux_amd64", "linux_arm64", "windows_amd64")
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def output(*args, cwd=ROOT, env=None):
+    return subprocess.check_output(args, cwd=cwd, env=env, text=True).strip()
+
+
+def api(path, *args):
+    return json.loads(output("gh", "api", f"repos/{REPO}/{path}", *args))
+
+
+def verified_commit(tag):
+    ref = f"refs/tags/{tag}"
+    obj = api(f"git/ref/tags/{tag}")["object"]
+    require(obj["type"] == "tag", "Expected an annotated tag")
+    signed = api("git/tags/" + obj["sha"])
+    require(signed["verification"]["verified"] and signed["tag"] == tag,
+            "GitHub could not verify the tag signature")
+    commit = signed["object"]["sha"]
+    require(output("git", "rev-parse", ref) == obj["sha"] and
+            output("git", "rev-parse", ref + "^{commit}") == commit,
+            "Local and remote tags disagree")
+    subprocess.run(["git", "merge-base", "--is-ancestor", commit, "origin/main"],
+                   cwd=ROOT, check=True)
+    return commit
+
+
+def download(tag, folder):
+    # The releases list includes unpublished drafts for authenticated maintainers.
+    raw = output("gh", "api", f"repos/{REPO}/releases", "--paginate",
+                 "--jq", f'.[] | select(.tag_name == "{tag}")')
+    require(raw, f"No draft or published release found for {tag}")
+    release = json.loads(raw)
+    require(release["prerelease"] == ("-rc." in tag), "Incorrect pre-release flag")
+    print("Checking", "draft" if release["draft"] else "published release", tag, flush=True)
+    names = {f"hayward_{tag[1:]}_{t}" + (".zip" if t.startswith("windows") else ".tar.gz")
+             for t in TARGETS}
+    assets = release["assets"]
+    require(len(assets) == len(names) + 1 and
+            {a["name"] for a in assets} == names | {"checksums.txt"},
+            "Expected five platform archives and checksums.txt")
+    for asset in assets:
+        require(asset["state"] == "uploaded", "Incomplete upload")
+        with (folder / asset["name"]).open("wb") as stream:
+            subprocess.run(["gh", "api", f"repos/{REPO}/releases/assets/{asset['id']}",
+                            "-H", "Accept: application/octet-stream"], stdout=stream, check=True)
+    return names
+
+
+def check_archives(folder, names):
+    # Never use paths supplied by the checksum file to open files.
+    lines = (folder / "checksums.txt").read_text().splitlines()
+    expected = []
+    for name in sorted(names):
+        digest = hashlib.sha256((folder / name).read_bytes()).hexdigest()
+        expected.append(f"{digest}  {name}")
+    require(sorted(lines) == sorted(expected), "Checksum mismatch or unexpected manifest entries")
+    return expected
+
+
+def rebuild(src, tag, commit, env):
+    subprocess.run(["git", "clone", "-q", "--no-hardlinks", "--no-checkout", str(ROOT), str(src)],
+                   check=True, env=env)
+    subprocess.run(["git", "checkout", "-q", "--detach", commit], cwd=src, env=env, check=True)
+    workflow = (src / ".github/workflows/release.yml").read_text()
+    versions = set(re.findall(r"^ +version: v([0-9]+[.][0-9]+[.][0-9]+) *$", workflow, re.M))
+    require(len(versions) == 1, "Cannot identify pinned GoReleaser version")
+    version = versions.pop()
+    env["MISE_GORELEASER_VERSION"] = version
+    env["GORELEASER_CURRENT_TAG"] = tag
+    info = output("goreleaser", "--version", cwd=src, env=env)
+    require(re.search(rf"^GitVersion:\s+{re.escape(version)}$", info, re.M),
+            f"Install GoReleaser {version}")
+    subprocess.run(["goreleaser", "release", "--skip=publish"], cwd=src, env=env, check=True)
+
+
+def smoke_test(folder, tag, commit, src, env):
+    arch = {"x86_64": "amd64", "arm64": "arm64", "aarch64": "arm64"}.get(platform.machine())
+    target = f"{platform.system().lower()}_{arch}"
+    require(target in TARGETS, "Native smoke test requires Linux or macOS on amd64 or arm64")
+    binary = folder / "hayward"
+    with tarfile.open(folder / f"hayward_{tag[1:]}_{target}.tar.gz") as archive:
+        entry = archive.getmember("hayward")
+        require(entry.isfile() and entry.mode & 0o111, "Expected executable hayward")
+        binary.write_bytes(archive.extractfile(entry).read())
+    binary.chmod(0o700)
+    version = output(binary, "--version", env=env)
+    require(version.startswith(f"hayward {tag[1:]} (commit {commit},"), "Wrong binary version or commit")
+    print(version)
+    for example in ("examples/hayward.yaml", "examples/worked/hayward.yaml"):
+        output(binary, "--validate", "--config", example, cwd=src, env=env)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("tag", help="e.g. v0.1.0-rc.2")
+    tag = parser.parse_args().tag
+    if not re.fullmatch(r"v[0-9]+[.][0-9]+[.][0-9]+(-rc[.][0-9]+)?", tag):
+        parser.error("Expected vMAJOR.MINOR.PATCH with optional -rc.N")
+    commit = verified_commit(tag)
+    env = {k: v for k, v in os.environ.items() if k not in
+           ("GITHUB_TOKEN", "GH_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_ENTERPRISE_TOKEN")}
+    with tempfile.TemporaryDirectory(prefix="hayward-verify-") as tmp:
+        folder = Path(tmp)
+        names = download(tag, folder)
+        actual = check_archives(folder, names)
+        src = folder / "source"
+        rebuild(src, tag, commit, env)
+        require(actual == check_archives(src / "dist", names), "Rebuild differs from release")
+        smoke_test(folder, tag, commit, src, env)
+    print(f"Verified {tag}: signed tag, five reproducible archives and native smoke tests")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, KeyError, OSError, subprocess.CalledProcessError, tarfile.TarError) as err:
+        sys.exit(f"verify-release: {err}")

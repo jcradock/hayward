@@ -2,6 +2,7 @@
 # Exercise real signed tag creation and push against a disposable local remote.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+./script/test-verify-release
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
@@ -9,11 +10,19 @@ export REAL_GIT GIT_EDITOR='sed -i.bak -e s/Feature/Reviewed/'
 REAL_GIT=$(command -v git)
 mkdir -p "$tmp/bin" "$tmp/work/script"
 cp script/release "$tmp/work/script/"
+cat > "$tmp/work/script/verify-release" <<'STUB'
+#!/usr/bin/env bash
+echo "$1" >> "$TEST_LOG"
+STUB
+export TEST_LOG="$tmp/verified"
+chmod +x "$tmp/work/script/verify-release"
 cat > "$tmp/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 case "$*" in
   "workflow run release.yml --repo jcradock/hayward --ref main") echo snapshot ;;
   "run list --repo jcradock/hayward --workflow ci.yml "* ) echo "${CI_RESULT:-success}" ;;
+  "run list --repo jcradock/hayward --workflow release.yml --event push --branch v"* ) echo 123 ;;
+  "run watch 123 --repo jcradock/hayward --exit-status --interval 15") exit "${WATCH_STATUS:-0}" ;;
   *) exit 1 ;;
 esac
 STUB
@@ -76,4 +85,10 @@ git verify-tag "$tag"
 reject rc
 ./script/release 0.1.0 <<< y
 [[ $(./script/release --print) == "Hayward v0.1.1-rc.1 "* ]]
+[[ $(cat "$TEST_LOG") == $'v0.1.0-rc.3\nv0.1.0' ]]
+git commit --allow-empty -qm Next
+git push -q origin main
+WATCH_STATUS=1 reject rc
+git rev-parse --verify --quiet refs/tags/v0.1.1-rc.1 >/dev/null
+[[ $(wc -l < "$TEST_LOG") -eq 2 ]]
 echo 'Release tests passed'
