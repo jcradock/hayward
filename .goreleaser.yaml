@@ -1,0 +1,104 @@
+# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
+version: 2
+
+project_name: hayward
+
+builds:
+  - id: hayward
+    main: .
+    binary: hayward
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ignore:
+      - goos: windows
+        goarch: arm64
+    flags:
+      - -trimpath
+      - -buildvcs=false
+    ldflags:
+      - -s -w
+      - -X main.version={{ .Version }}
+      - -X main.commit={{ .Commit }}
+    mod_timestamp: '{{ .CommitTimestamp }}'
+
+archives:
+  - id: default
+    ids:
+      - hayward
+    name_template: '{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}'
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    builds_info:
+      owner: root
+      group: root
+      mode: 0755
+      mtime: '{{ .CommitDate }}'
+    files:
+      - src: README.md
+        info:
+          owner: root
+          group: root
+          mode: 0644
+          mtime: '{{ .CommitDate }}'
+      - src: LICENSE*
+        info:
+          owner: root
+          group: root
+          mode: 0644
+          mtime: '{{ .CommitDate }}'
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+snapshot:
+  version_template: '{{ incpatch .Version }}-next'
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - '^Merge pull request '
+      - '^Merge branch '
+
+release:
+  github:
+    owner: jcradock
+    name: hayward
+  draft: true
+  replace_existing_draft: true
+  prerelease: auto
+
+# Optional future Homebrew distribution (keep disabled while jcradock/hayward is private).
+# Once the repository is public and a dedicated tap repository (for example,
+# jcradock/homebrew-tap) plus a narrowly scoped HOMEBREW_TAP_GITHUB_TOKEN secret exist:
+#   1. Set release.draft to false so Homebrew Cask URLs point to a published release.
+#   2. Pass HOMEBREW_TAP_GITHUB_TOKEN to the GoReleaser step in .github/workflows/release.yml.
+#   3. Uncomment and review the block below (including license and macOS signing notes).
+#
+# homebrew_casks:
+#   - name: hayward
+#     ids:
+#       - default
+#     homepage: https://github.com/jcradock/hayward
+#     description: Compare a GitHub organisation with its declared access, and optionally apply it
+#     directory: Casks
+#     skip_upload: auto
+#     repository:
+#       owner: jcradock
+#       name: homebrew-tap
+#       token: '{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}'
+#     commit_author:
+#       name: goreleaserbot
+#       email: bot@goreleaser.com

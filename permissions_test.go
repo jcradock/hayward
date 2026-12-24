@@ -113,7 +113,8 @@ func checkReadQuery(query string) error {
 }
 
 func TestLeastPrivilegeWorkflows(t *testing.T) {
-	// Only the dependency updater needs to push a branch and open a PR.
+	// Only the dependency updater needs PR writes; the release workflow
+	// separates release uploads from provenance attestations.
 	paths, err := filepath.Glob(".github/workflows/*")
 	if err != nil || len(paths) == 0 {
 		t.Fatalf("cannot find workflows: %v", err)
@@ -145,8 +146,94 @@ func TestLeastPrivilegeWorkflows(t *testing.T) {
 				if filepath.Base(path) == "update-go-version.yml" && job == "update" && (scope == "contents" || scope == "pull-requests") && level == "write" {
 					continue
 				}
+				if filepath.Base(path) == "release.yml" && job == "release" && scope == "contents" && level == "write" {
+					continue
+				}
+				if filepath.Base(path) == "release.yml" && job == "attest" && (scope == "id-token" || scope == "attestations") && level == "write" {
+					continue
+				}
 				t.Errorf("%s job %s: unexpected token permission %s: %s. Review why this job needs additional access.", path, job, scope, level)
 			}
+		}
+	}
+}
+
+func TestLeastPrivilegeReleaseWorkflow(t *testing.T) {
+	data, err := os.ReadFile(".github/workflows/release.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workflow struct {
+		On map[string]struct {
+			Branches       []string `yaml:"branches"`
+			BranchesIgnore []string `yaml:"branches-ignore"`
+			Tags           []string `yaml:"tags"`
+			TagsIgnore     []string `yaml:"tags-ignore"`
+		} `yaml:"on"`
+		Jobs map[string]struct {
+			If          string            `yaml:"if"`
+			Permissions map[string]string `yaml:"permissions"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal(data, &workflow); err != nil {
+		t.Fatalf("parse release workflow: %v", err)
+	}
+	for event := range workflow.On {
+		if event != "push" && event != "workflow_dispatch" {
+			t.Errorf("release.yml trigger %q is not allowed; restrict release automation to version tag pushes and read-only workflow_dispatch", event)
+		}
+	}
+	push, ok := workflow.On["push"]
+	if !ok {
+		t.Fatal("release.yml must trigger on version tag pushes")
+	}
+	if len(push.Branches) > 0 || len(push.BranchesIgnore) > 0 || len(push.TagsIgnore) > 0 {
+		t.Errorf("release.yml push trigger must only filter version tags")
+	}
+	if len(push.Tags) == 0 {
+		t.Errorf("release.yml push trigger must restrict tags to version tags")
+	}
+	for _, pattern := range push.Tags {
+		if !strings.HasPrefix(pattern, "v") {
+			t.Errorf("release.yml tag pattern %q must start with 'v'", pattern)
+		}
+	}
+	requiredGuards := []string{
+		"github.event_name == 'push'",
+		"startsWith(github.ref, 'refs/tags/v')",
+		"github.event.created == true",
+		"github.event.deleted == false",
+	}
+	if _, ok := workflow.Jobs["release"]; !ok {
+		t.Fatal("release.yml must define a release job")
+	}
+	if _, ok := workflow.Jobs["snapshot"]; !ok {
+		t.Fatal("release.yml must define a read-only snapshot job")
+	}
+	for job, spec := range workflow.Jobs {
+		hasWrite := false
+		for _, level := range spec.Permissions {
+			if level == "write" {
+				hasWrite = true
+				break
+			}
+		}
+		if hasWrite {
+			if strings.Contains(spec.If, "workflow_dispatch") {
+				t.Errorf("release.yml job %s has write permissions and must not run on workflow_dispatch", job)
+			}
+			if job == "release" && strings.Contains(spec.If, "||") {
+				t.Errorf("release.yml release job condition must not contain '||' bypasses (got %q)", spec.If)
+			}
+			for _, guard := range requiredGuards {
+				if !strings.Contains(spec.If, guard) {
+					t.Errorf("release.yml privileged job %s must gate on %q (got %q)", job, guard, spec.If)
+				}
+			}
+			continue
+		}
+		if job == "snapshot" && strings.TrimSpace(spec.If) != "github.event_name == 'workflow_dispatch'" {
+			t.Errorf("release.yml snapshot job must run only on workflow_dispatch (got %q)", spec.If)
 		}
 	}
 }
