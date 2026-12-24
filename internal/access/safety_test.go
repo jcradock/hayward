@@ -193,6 +193,16 @@ func TestOwnerProtectionPlannerBlocksUnsafeSequences(t *testing.T) {
 			wantBlockedSubs: []string{"cannot remove boss from the organisation: no active organisation owner would remain"},
 		},
 		{
+			name: "active member without resolved live ID cannot satisfy owner requirement",
+			edit: func(head *config.Org, live *github.Live) {
+				live.Members["ann"] = github.Member{Login: "ann", ID: 0}
+				head.Members["ann"] = config.Member{Login: "ann", Admin: true}
+				head.Members["boss"] = config.Member{Login: "boss", Admin: false}
+			},
+			wantChanges:     []Op{SetMemberRole},
+			wantBlockedSubs: []string{"cannot demote boss to a member: no active organisation owner would remain"},
+		},
+		{
 			name: "rename collision with active member blocks both promotion and sole owner demotion",
 			edit: func(head *config.Org, live *github.Live) {
 				head.Members["old-ann"] = config.Member{Login: "old-ann", ID: 1, Admin: true}
@@ -351,22 +361,272 @@ func TestOwnerHandoverOrdering(t *testing.T) {
 }
 
 func TestApplyOwnerHandoverSucceedsInOrder(t *testing.T) {
-	head, live := declared(), matching()
-	head.Members["ann"] = config.Member{Login: "ann", Admin: true}
-	delete(head.Members, "boss")
+	cases := []struct {
+		name      string
+		edit      func(head *config.Org, live *github.Live)
+		promoPath string
+		promoBody string
+		wantCalls []string
+	}{
+		{
+			name: "verified active promotion then remove sole owner",
+			edit: func(head *config.Org, _ *github.Live) {
+				head.Members["ann"] = config.Member{Login: "ann", Admin: true}
+				delete(head.Members, "boss")
+			},
+			promoPath: "/orgs/acme/memberships/ann",
+			promoBody: `{"state":"active","role":"admin","user":{"login":"ann","id":1}}`,
+			wantCalls: []string{
+				`PUT /orgs/acme/memberships/ann {"role":"admin"}`,
+				`DELETE /orgs/acme/memberships/boss `,
+			},
+		},
+		{
+			name: "verified active promotion with different login casing then demote sole owner",
+			edit: func(head *config.Org, _ *github.Live) {
+				head.Members["ann"] = config.Member{Login: "ann", Admin: true}
+				head.Members["boss"] = config.Member{Login: "boss", Admin: false}
+			},
+			promoPath: "/orgs/acme/memberships/ann",
+			promoBody: `{"state":"active","role":"admin","user":{"login":"Ann","id":1}}`,
+			wantCalls: []string{
+				`PUT /orgs/acme/memberships/ann {"role":"admin"}`,
+				`PUT /orgs/acme/memberships/boss {"role":"member"}`,
+			},
+		},
+		{
+			name: "verified active promotion then convert sole owner to collaborator",
+			edit: func(head *config.Org, _ *github.Live) {
+				head.Members["ann"] = config.Member{Login: "ann", Admin: true}
+				delete(head.Members, "boss")
+				head.Repos["app"].Collaborators["boss"] = config.Collaborator{Login: "boss", Permission: "pull"}
+			},
+			promoPath: "/orgs/acme/memberships/ann",
+			promoBody: `{"state":"active","role":"admin","user":{"login":"ann","id":1}}`,
+			wantCalls: []string{
+				`PUT /orgs/acme/memberships/ann {"role":"admin"}`,
+				`PUT /orgs/acme/outside_collaborators/boss `,
+				`PUT /repos/acme/app/collaborators/boss {"permission":"pull"}`,
+			},
+		},
+		{
+			name: "verified active promotion of renamed member matched by ID then demote sole owner",
+			edit: func(head *config.Org, live *github.Live) {
+				live.Members["ann-new"] = github.Member{Login: "ann-new", ID: 1}
+				delete(live.Members, "ann")
+				live.Teams["core"].Members = map[string]github.TeamMember{"ann-new": {Login: "ann-new"}}
+				head.Members["ann"] = config.Member{Login: "ann", ID: 1, Admin: true}
+				head.Members["boss"] = config.Member{Login: "boss", Admin: false}
+			},
+			promoPath: "/orgs/acme/memberships/ann-new",
+			promoBody: `{"state":"active","role":"admin","user":{"login":"ann-new","id":1}}`,
+			wantCalls: []string{
+				`PUT /orgs/acme/memberships/ann-new {"role":"admin"}`,
+				`PUT /orgs/acme/memberships/boss {"role":"member"}`,
+			},
+		},
+	}
 
-	var calls []string
-	client := recorder(t, &calls)
-	plan := Build(head, live)
-	if err := Apply(context.Background(), client, plan, live, Limits{Changes: 10, Removals: 10}, io.Discard); err != nil {
-		t.Fatal(err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			head, live := declared(), matching()
+			tc.edit(head, live)
+			plan := Build(head, live)
+			if len(plan.Blocked) != 0 {
+				t.Fatalf("unexpected blockers: %v", plan.Blocked)
+			}
+
+			var calls []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/rate_limit" {
+					io.WriteString(w, `{"resources":{"core":{"remaining":100}}}`)
+					return
+				}
+				body, _ := io.ReadAll(r.Body)
+				calls = append(calls, r.Method+" "+r.URL.Path+" "+string(body))
+				if r.Method == http.MethodPut && r.URL.Path == tc.promoPath {
+					io.WriteString(w, tc.promoBody)
+					return
+				}
+				if r.Method == http.MethodPut && r.URL.Path == "/orgs/acme/memberships/boss" {
+					io.WriteString(w, `{"state":"active","role":"member","user":{"login":"boss","id":2}}`)
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			t.Cleanup(server.Close)
+			client := github.NewClient("token", time.Minute, io.Discard)
+			client.BaseURL = server.URL
+
+			if err := Apply(context.Background(), client, plan, live, Limits{Changes: 10, Removals: 10}, io.Discard); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(calls, tc.wantCalls) {
+				t.Fatalf("calls = %q, want %q", calls, tc.wantCalls)
+			}
+		})
 	}
-	want := []string{
-		`PUT /orgs/acme/memberships/ann {"role":"admin"}`,
-		`DELETE /orgs/acme/memberships/boss `,
+}
+
+func TestApplyUnconfirmedPromotionProtectsSoleActiveOwner(t *testing.T) {
+	ownerActions := []struct {
+		name string
+		edit func(head *config.Org)
+	}{
+		{
+			name: "remove sole owner",
+			edit: func(head *config.Org) {
+				head.Members["ann"] = config.Member{Login: "ann", Admin: true}
+				delete(head.Members, "boss")
+			},
+		},
+		{
+			name: "demote sole owner",
+			edit: func(head *config.Org) {
+				head.Members["ann"] = config.Member{Login: "ann", Admin: true}
+				head.Members["boss"] = config.Member{Login: "boss", Admin: false}
+			},
+		},
+		{
+			name: "convert sole owner",
+			edit: func(head *config.Org) {
+				head.Members["ann"] = config.Member{Login: "ann", Admin: true}
+				delete(head.Members, "boss")
+				head.Repos["app"].Collaborators["boss"] = config.Collaborator{Login: "boss", Permission: "pull"}
+			},
+		},
 	}
-	if !slices.Equal(calls, want) {
-		t.Fatalf("calls = %q, want %q", calls, want)
+
+	responses := []struct {
+		name       string
+		status     int
+		body       string
+		wantErrSub string
+	}{
+		{
+			name:       "pending 200 with login only",
+			status:     http.StatusOK,
+			body:       `{"state":"pending","role":"admin","user":{"login":"ann"}}`,
+			wantErrSub: `expected active membership for ann, got state "pending"`,
+		},
+		{
+			name:       "pending 200 with full user identity",
+			status:     http.StatusOK,
+			body:       `{"state":"pending","role":"admin","user":{"login":"ann","id":1}}`,
+			wantErrSub: `expected active membership for ann, got state "pending"`,
+		},
+		{
+			name:       "incorrect role member",
+			status:     http.StatusOK,
+			body:       `{"state":"active","role":"member","user":{"login":"ann","id":1}}`,
+			wantErrSub: `expected admin role for ann, got role "member"`,
+		},
+		{
+			name:       "empty 200 body",
+			status:     http.StatusOK,
+			body:       ``,
+			wantErrSub: `expected active membership for ann, got state ""`,
+		},
+		{
+			name:       "empty 204 response",
+			status:     http.StatusNoContent,
+			body:       ``,
+			wantErrSub: `expected active membership for ann, got state ""`,
+		},
+		{
+			name:       "empty json object",
+			status:     http.StatusOK,
+			body:       `{}`,
+			wantErrSub: `expected active membership for ann, got state ""`,
+		},
+		{
+			name:       "json null body",
+			status:     http.StatusOK,
+			body:       `null`,
+			wantErrSub: `expected active membership for ann, got state ""`,
+		},
+		{
+			name:       "invalid json body",
+			status:     http.StatusOK,
+			body:       `not-json`,
+			wantErrSub: `PUT /orgs/acme/memberships/ann`,
+		},
+		{
+			name:       "missing user object",
+			status:     http.StatusOK,
+			body:       `{"state":"active","role":"admin"}`,
+			wantErrSub: `expected membership for ann, got login ""`,
+		},
+		{
+			name:       "missing user id",
+			status:     http.StatusOK,
+			body:       `{"state":"active","role":"admin","user":{"login":"ann"}}`,
+			wantErrSub: `missing user id in membership response for ann`,
+		},
+		{
+			name:       "wrong account login",
+			status:     http.StatusOK,
+			body:       `{"state":"active","role":"admin","user":{"login":"mallory","id":1}}`,
+			wantErrSub: `expected membership for ann, got login "mallory"`,
+		},
+		{
+			name:       "wrong account id",
+			status:     http.StatusOK,
+			body:       `{"state":"active","role":"admin","user":{"login":"ann","id":999}}`,
+			wantErrSub: `expected account id 1 for ann, got 999`,
+		},
+	}
+
+	for _, resp := range responses {
+		for _, action := range ownerActions {
+			t.Run(resp.name+"/"+action.name, func(t *testing.T) {
+				head, live := declared(), matching()
+				action.edit(head)
+				plan := Build(head, live)
+				if len(plan.Blocked) != 0 {
+					t.Fatalf("unexpected blockers: %v", plan.Blocked)
+				}
+
+				var calls []string
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/rate_limit" {
+						io.WriteString(w, `{"resources":{"core":{"remaining":100}}}`)
+						return
+					}
+					body, _ := io.ReadAll(r.Body)
+					calls = append(calls, r.Method+" "+r.URL.Path+" "+string(body))
+					if r.Method == http.MethodPut && r.URL.Path == "/orgs/acme/memberships/ann" {
+						w.WriteHeader(resp.status)
+						io.WriteString(w, resp.body)
+						return
+					}
+					w.WriteHeader(http.StatusNoContent)
+				}))
+				t.Cleanup(server.Close)
+				client := github.NewClient("token", time.Minute, io.Discard)
+				client.BaseURL = server.URL
+
+				var out strings.Builder
+				err := Apply(context.Background(), client, plan, live, Limits{Changes: 10, Removals: 10}, &out)
+				if err == nil {
+					t.Fatal("expected Apply to fail closed on unconfirmed promotion")
+				}
+				if !strings.Contains(err.Error(), resp.wantErrSub) {
+					t.Errorf("expected error containing %q, got: %v", resp.wantErrSub, err)
+				}
+				if !strings.Contains(err.Error(), "would leave no active organisation owner") {
+					t.Errorf("expected last-owner refusal error, got: %v", err)
+				}
+				if !strings.Contains(out.String(), "refused:") {
+					t.Errorf("expected refused log line, got:\n%s", out.String())
+				}
+				for _, call := range calls {
+					if strings.Contains(call, "/memberships/boss") || strings.Contains(call, "/outside_collaborators/boss") {
+						t.Fatalf("applier must not modify sole active owner boss after unconfirmed promotion; calls: %q", calls)
+					}
+				}
+			})
+		}
 	}
 }
 
@@ -588,6 +848,13 @@ func TestApplyPreflightRefusesUnsafeHandCraftedPlansWithZeroCalls(t *testing.T) 
 			}},
 		},
 		{
+			name: "conflicting planned and live account ids on promotion refused before API calls",
+			plan: &Plan{Org: "acme", Changes: []Change{
+				{Op: SetMemberRole, User: "ann", UserID: 999, Permission: "admin", Text: "promote ann"},
+				{Op: RemoveMember, User: "boss", Removal: true, Text: "remove boss"},
+			}},
+		},
+		{
 			name: "blocked plan refused before any API calls",
 			plan: &Plan{
 				Org:     "acme",
@@ -618,6 +885,30 @@ func TestApplyPreflightRefusesUnsafeHandCraftedPlansWithZeroCalls(t *testing.T) 
 			}
 		})
 	}
+
+	t.Run("missing known account id on promotion refused before API calls", func(t *testing.T) {
+		live := matching()
+		live.Members["ann"] = github.Member{Login: "ann", ID: 0}
+		plan := &Plan{Org: "acme", Changes: []Change{
+			{Op: SetMemberRole, User: "ann", Permission: "admin", Text: "promote ann"},
+			{Op: RemoveMember, User: "boss", Removal: true, Text: "remove boss"},
+		}}
+		requests := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests++
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		t.Cleanup(server.Close)
+		client := github.NewClient("token", time.Minute, io.Discard)
+		client.BaseURL = server.URL
+
+		if err := Apply(context.Background(), client, plan, live, Limits{Changes: 10, Removals: 10}, io.Discard); err == nil {
+			t.Fatal("expected Apply to refuse promotion with missing known account id")
+		}
+		if requests != 0 {
+			t.Fatalf("expected 0 HTTP requests, got %d", requests)
+		}
+	})
 }
 
 func TestPermissionDowngradesCountedAgainstRemovalLimits(t *testing.T) {

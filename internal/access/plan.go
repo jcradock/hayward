@@ -232,7 +232,7 @@ func (b *builder) members() {
 				}
 				continue
 			}
-			if want.Admin {
+			if want.Admin && (member.Admin || member.ID > 0) {
 				projectedOwners++
 			}
 			continue
@@ -284,6 +284,7 @@ func (b *builder) members() {
 				b.change(Change{
 					Op:         SetMemberRole,
 					User:       current.Login,
+					UserID:     current.ID,
 					Permission: orgRole(member.Admin),
 					Removal:    current.Admin && !member.Admin,
 				}, "make %s %s (was %s)", current.Login, role(member.Admin), role(current.Admin))

@@ -36,11 +36,11 @@ func Apply(ctx context.Context, client *github.Client, plan *Plan, live *github.
 	if err := client.CheckBudget(ctx, len(plan.Changes)); err != nil {
 		return err
 	}
-	a := &applier{client: client, org: plan.Org, live: live, teams: map[string]int64{}}
+	owners := newOwnerState(live)
+	a := &applier{client: client, org: plan.Org, live: live, teams: map[string]int64{}, owners: owners}
 	for slug, team := range live.Teams {
 		a.teams[slug] = team.ID
 	}
-	owners := newOwnerState(live)
 	var failures []error
 	for i, change := range plan.Changes {
 		if owners.wouldRemoveLastOwner(change) {
@@ -67,14 +67,16 @@ func Apply(ctx context.Context, client *github.Client, plan *Plan, live *github.
 }
 
 type ownerState struct {
-	members map[string]bool
-	owners  map[string]bool
+	members   map[string]bool
+	memberIDs map[string]int64
+	owners    map[string]bool
 }
 
 func newOwnerState(live *github.Live) *ownerState {
 	s := &ownerState{
-		members: map[string]bool{},
-		owners:  map[string]bool{},
+		members:   map[string]bool{},
+		memberIDs: map[string]int64{},
+		owners:    map[string]bool{},
 	}
 	if live == nil {
 		return s
@@ -85,11 +87,56 @@ func newOwnerState(live *github.Live) *ownerState {
 			k = config.Key(member.Login)
 		}
 		s.members[k] = true
+		if member.ID > 0 {
+			s.memberIDs[k] = member.ID
+		}
 		if member.Admin {
 			s.owners[k] = true
 		}
 	}
 	return s
+}
+
+func (s *ownerState) expectedPromotionID(c Change) (int64, error) {
+	key := config.Key(c.User)
+	if !s.members[key] {
+		return 0, fmt.Errorf("user %s is not an active organisation member", c.User)
+	}
+	liveID := s.memberIDs[key]
+	if c.UserID != 0 && liveID != 0 && c.UserID != liveID {
+		return 0, fmt.Errorf("conflicting account ids for %s: planned %d, live %d", c.User, c.UserID, liveID)
+	}
+	expectedID := c.UserID
+	if expectedID == 0 {
+		expectedID = liveID
+	}
+	if expectedID <= 0 {
+		return 0, fmt.Errorf("no known account id to verify promotion of %s", c.User)
+	}
+	return expectedID, nil
+}
+
+func (s *ownerState) verifyPromotion(c Change, m github.Membership) error {
+	expectedID, err := s.expectedPromotionID(c)
+	if err != nil {
+		return err
+	}
+	if m.State != "active" {
+		return fmt.Errorf("expected active membership for %s, got state %q", c.User, m.State)
+	}
+	if m.Role != "admin" {
+		return fmt.Errorf("expected admin role for %s, got role %q", c.User, m.Role)
+	}
+	if m.Login == "" || config.Key(m.Login) != config.Key(c.User) {
+		return fmt.Errorf("expected membership for %s, got login %q", c.User, m.Login)
+	}
+	if m.UserID <= 0 {
+		return fmt.Errorf("missing user id in membership response for %s", c.User)
+	}
+	if m.UserID != expectedID {
+		return fmt.Errorf("expected account id %d for %s, got %d", expectedID, c.User, m.UserID)
+	}
+	return nil
 }
 
 func removesOrDemotesOwner(c Change) bool {
@@ -117,9 +164,10 @@ func (s *ownerState) applySuccess(c Change) {
 	case RemoveMember, ConvertMember:
 		delete(s.owners, key)
 		delete(s.members, key)
+		delete(s.memberIDs, key)
 	case SetMemberRole:
 		if c.Permission == "admin" {
-			if s.members[key] {
+			if _, err := s.expectedPromotionID(c); err == nil {
 				s.owners[key] = true
 			}
 		} else {
@@ -134,6 +182,7 @@ func (s *ownerState) applyAttemptFailure(c Change) {
 	case RemoveMember, ConvertMember:
 		delete(s.owners, key)
 		delete(s.members, key)
+		delete(s.memberIDs, key)
 	case SetMemberRole:
 		if c.Permission != "admin" {
 			delete(s.owners, key)
@@ -167,6 +216,7 @@ type applier struct {
 	org    string
 	live   *github.Live
 	teams  map[string]int64
+	owners *ownerState
 }
 
 func (a *applier) apply(ctx context.Context, c Change) error {
@@ -196,7 +246,14 @@ func (a *applier) apply(ctx context.Context, c Change) error {
 	case ConvertMember:
 		return a.client.ConvertMember(ctx, a.org, c.User)
 	case SetMemberRole:
-		return a.client.SetMemberRole(ctx, a.org, c.User, c.Permission)
+		membership, err := a.client.SetMemberRole(ctx, a.org, c.User, c.Permission)
+		if err != nil {
+			return err
+		}
+		if c.Permission == "admin" {
+			return a.owners.verifyPromotion(c, membership)
+		}
+		return nil
 	case Invite:
 		ids := []int64{}
 		for _, slug := range c.Teams {

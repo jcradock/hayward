@@ -26,19 +26,25 @@ Hayward enforces owner protection in both planning and applying.
 
 Only an **active organisation member** currently present in the live
 organisation membership with role `admin` — or an active organisation member
-whose identity matches and who is promoted to `admin` earlier in the same run —
-counts as an active organisation owner.
+with a known account ID whose identity matches and whose `PUT` membership
+response positively confirms `state: "active"`, `role: "admin"`, and matching
+account identity (`user.login` and `user.id`) earlier in the same run — counts
+as an active organisation owner.
 
 The following **never** count as active organisation owners:
 
-- **Pending organisation invitations**, even when invited with `role: admin`
-  or declared as `role: admin` in YAML.
+- **Pending organisation invitations**, even when invited with `role: admin`,
+  declared as `role: admin` in YAML, or returned as HTTP 200 `state: "pending"`
+  from `PUT /orgs/{org}/memberships/{username}` against a stale snapshot.
 - **New (uninvited) users** whose invitation will be created during the run.
 - **Email-only invitations** without a GitHub login.
 - **Missing GitHub accounts** (renamed or deleted users) and **unresolved user
-  IDs**.
+  IDs** (including live member entries with no known account ID).
 - **Identity mismatches**, where a declared member's `id` does not match the
-  live account ID for that login.
+  live account ID for that login, or where a `PUT` membership response returns
+  a different `user.login` or `user.id`.
+- **Absent or invalid promotion responses** (empty body, invalid JSON, missing
+  `user` object or `user.id`, or a non-`admin` role in the `PUT` response).
 - **Rename collisions**, where both the old login (matched by `id`) and the new
   login are declared in the same configuration.
 
@@ -74,11 +80,18 @@ The applier enforces the same invariant independently of the planner:
      `SetMemberRole` calls targeting non-members, which on GitHub only send a
      pending invitation rather than creating an active owner).
 2. **Runtime enforcement during `--apply`**:
-   - Tracks active members and active owners dynamically as each change runs.
-   - Adds a member to the active-owner set **only** after a `SetMemberRole`
-     promotion to `admin` succeeds for an active member. If a promotion fails,
-     is rate-limited, or is cancelled, that user is not counted as an active
-     owner.
+   - Tracks active members, their known account IDs, and active owners
+     dynamically as each change runs.
+   - Parses the JSON response body returned by `PUT /orgs/{org}/memberships/{login}`
+     (requiring no additional GitHub scopes or requests). Adds a member to the
+     active-owner set **only** after the `PUT` response positively confirms
+     `state == "active"`, `role == "admin"`, a case-insensitive `user.login`
+     match, and a `user.id` match against the known account ID.
+   - Fails closed if a promotion errors, is rate-limited or cancelled, returns
+     `state: "pending"` (for example when a user left the organisation after
+     the snapshot was fetched), returns a non-`admin` role, returns an absent
+     or invalid body, or identifies a different account: the promotion is
+     recorded as failed and that user is never added to active owners.
    - If an attempted removal, conversion, or demotion of an active owner fails
      (for example after a timeout or ambiguous server error), the applier
      conservatively assumes that owner may no longer be active so a subsequent

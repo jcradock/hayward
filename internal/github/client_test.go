@@ -249,3 +249,69 @@ func TestPermissionSourceSelection(t *testing.T) {
 		}
 	}
 }
+
+func TestSetMemberRoleParsesMembership(t *testing.T) {
+	tests := []struct {
+		name    string
+		status  int
+		body    string
+		want    Membership
+		wantErr bool
+	}{
+		{
+			name:   "active admin response",
+			status: http.StatusOK,
+			body:   `{"state":"active","role":"admin","user":{"login":"ann","id":1}}`,
+			want:   Membership{State: "active", Role: "admin", Login: "ann", UserID: 1},
+		},
+		{
+			name:   "pending invitation response",
+			status: http.StatusOK,
+			body:   `{"state":"pending","role":"admin","user":{"login":"ann","id":1}}`,
+			want:   Membership{State: "pending", Role: "admin", Login: "ann", UserID: 1},
+		},
+		{
+			name:   "empty body returns zero membership",
+			status: http.StatusOK,
+			body:   "",
+			want:   Membership{},
+		},
+		{
+			name:   "missing user object leaves login and id empty",
+			status: http.StatusOK,
+			body:   `{"state":"active","role":"admin"}`,
+			want:   Membership{State: "active", Role: "admin"},
+		},
+		{
+			name:    "invalid json returns error",
+			status:  http.StatusOK,
+			body:    `not-json`,
+			wantErr: true,
+		},
+		{
+			name:    "http error status returns error",
+			status:  http.StatusUnprocessableEntity,
+			body:    `{"message":"2FA required"}`,
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPut || r.URL.Path != "/orgs/acme/memberships/ann" {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				}
+				w.WriteHeader(tc.status)
+				io.WriteString(w, tc.body)
+			})
+			got, err := client.SetMemberRole(context.Background(), "acme", "ann", "admin")
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, wantErr = %v", err, tc.wantErr)
+			}
+			if !tc.wantErr && got != tc.want {
+				t.Errorf("got %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
