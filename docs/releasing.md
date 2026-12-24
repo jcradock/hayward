@@ -23,7 +23,9 @@ manual `workflow_dispatch` runs only the read-only `snapshot` job.
 ## Start a release
 
 Use Bash, Git with tag signing configured, and the GitHub CLI authenticated
-for this repository. Run these commands from the repository root.
+for this repository. Verification also needs Python 3.9+, Go and GoReleaser
+at the versions pinned for the target release. Run these commands from the
+repository root.
 
 ```sh
 ./script/release --print    # Preview the next candidate from local history
@@ -57,20 +59,26 @@ draft and publication is a separate decision.
 
 ## Verify the draft
 
-Check the tag, commit, notes and pre-release flag in GitHub. Download all five
-archives and `checksums.txt` into an empty directory and run
-`sha256sum -c checksums.txt` (on macOS, `shasum -a 256 -c checksums.txt`).
-Extract the native archive and run `./hayward --version` to confirm the version
-and commit. For an independent rebuild, use a clean checkout of the signed tag
-with the same Go and GoReleaser versions and run:
+After pushing, `./script/release` waits for the Actions run for that exact tag
+and commit. If the run succeeds, it calls the verifier automatically. You can
+also run it independently for a draft or an existing release from RC2 onwards:
 
 ```sh
-goreleaser release --skip=publish --clean
-diff -u /path/to/downloaded/checksums.txt dist/checksums.txt
+git fetch origin main --tags
+./script/verify-release v0.1.0-rc.2
 ```
 
-Publish the verified draft in the GitHub UI. Keep the pre-release flag set for
-release candidates. Publication uses the existing repository visibility.
+The verifier checks GitHub's tag signature result, matches the tag against
+local Git and requires its commit to be on `origin/main`. It downloads exactly
+five archives and the checksum manifest, verifies SHA-256 digests and compares
+them with an independent GoReleaser build in a temporary clone. After all
+five match, it runs the native binary's version and offline example checks.
+Run on Linux or macOS with amd64 or arm64. Temporary files are cleaned up
+and the current checkout and `dist/` stay untouched.
+
+Review the notes in GitHub and publish the verified draft separately. Keep
+the pre-release flag set for release candidates. If verification fails, leave
+the draft unpublished and investigate before retrying.
 
 ## Recovery
 

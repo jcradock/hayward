@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+"""Offline checks for the release manifest boundary."""
+
+import hashlib
+from pathlib import Path
+import runpy
+import tempfile
+import unittest
+
+verify = runpy.run_path(str(Path(__file__).with_name("verify-release")))
+
+
+class ManifestTest(unittest.TestCase):
+    def test_exact_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            asset = root / "example.tar.gz"
+            asset.write_bytes(b"archive")
+            manifest = root / "checksums.txt"
+            line = hashlib.sha256(asset.read_bytes()).hexdigest() + "  " + asset.name
+            manifest.write_text(line + "\n")
+            check = verify["check_archives"]
+            self.assertEqual(check(root, {asset.name}), [line])
+            for bad in ("", line + "\n" + line, line + "\nextra", line.replace(asset.name, "../other")):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    manifest.write_text(bad)
+                    check(root, {asset.name})
+            manifest.write_text(line)
+            asset.write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                check(root, {asset.name})
+
+
+if __name__ == "__main__":
+    unittest.main()
