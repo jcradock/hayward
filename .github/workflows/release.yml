@@ -34,12 +34,7 @@ jobs:
           cache: false
 
       - name: Check release prerequisites
-        run: |
-          go test -count=1 -run '^TestLeastPrivilege' .
-          test -z "$(gofmt -l . | tee /dev/stderr)"
-          go mod tidy -diff
-          go vet ./...
-          go test -race ./...
+        run: ./script/check
 
       - name: Run GoReleaser snapshot
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de  # v7.3.0
@@ -85,12 +80,7 @@ jobs:
           cache: false
 
       - name: Check release prerequisites
-        run: |
-          go test -count=1 -run '^TestLeastPrivilege' .
-          test -z "$(gofmt -l . | tee /dev/stderr)"
-          go mod tidy -diff
-          go vet ./...
-          go test -race ./...
+        run: ./script/check
 
       - name: Read reviewed notes from the annotated tag
         id: notes
