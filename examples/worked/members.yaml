@@ -1,0 +1,18 @@
+# Numeric GitHub user IDs allow Hayward to recognise account renames instead
+# of treating a renamed user as a removal plus a new invitation.
+members:
+  alice:
+    role: admin
+    id: 100001
+  ben:
+    role: admin
+    id: 100002
+  claire:
+    id: 100003
+  david:
+    id: 100004
+  elena:
+    id: 100005
+  farah:
+    id: 100006
+  priya: {} # Newly onboarded member; record their id after they accept

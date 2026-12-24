@@ -1,0 +1,46 @@
+teams:
+  engineering:
+    name: Engineering
+    description: All engineering staff
+    privacy: closed
+    notification_setting: notifications_enabled
+    maintainers:
+      - alice
+      - ben
+    members:
+      - claire
+      - david
+      - elena
+      - farah
+      - priya
+
+  platform:
+    name: Platform
+    description: Infrastructure, CI/CD and runtime operations
+    parent: engineering
+    maintainers:
+      - ben
+    members:
+      - david
+      - farah
+
+  product:
+    name: Product
+    description: Application services and web frontend
+    parent: engineering
+    maintainers:
+      - alice
+    members:
+      - claire
+      - elena
+      - priya
+
+  security:
+    name: Security
+    description: Incident response and security reviews
+    privacy: secret
+    notification_setting: notifications_disabled
+    maintainers:
+      - alice
+    members:
+      - ben

@@ -1,0 +1,13 @@
+# yaml-language-server: $schema=../../hayward.schema.json
+version: 1
+organization: acme
+
+management:
+  members: authoritative
+  teams: authoritative
+  repositories: authoritative
+
+include:
+  - members.yaml
+  - teams.yaml
+  - repositories/*.yaml

@@ -1,0 +1,22 @@
+# File-local defaults apply only to repositories declared in this file.
+defaults:
+  repositories:
+    teams:
+      engineering: read
+
+repositories:
+  web-app:
+    teams:
+      product: maintain
+
+  api:
+    teams:
+      product: write
+      platform: maintain
+
+  docs:
+    teams:
+      product: write
+    collaborators:
+      # Direct collaborator outside organisation teams (e.g. external writer).
+      sam-contractor: triage
