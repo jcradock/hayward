@@ -22,7 +22,7 @@ func TestCLI(t *testing.T) {
 	old := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = old })
 	writes, requests, roleReads := 0, 0, 0
-	http.DefaultTransport = fakeTransport(func(r *http.Request) (*http.Response, error) {
+	http.DefaultTransport = checkedTransport(t, func(r *http.Request) (*http.Response, error) {
 		requests++
 		body := "{}"
 		switch r.Method + " " + r.URL.Path {

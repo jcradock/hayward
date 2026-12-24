@@ -54,7 +54,7 @@ func TestCLIVersionOfflineAndLdflags(t *testing.T) {
 	t.Setenv("GITHUB_TOKEN", "")
 	old := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = old })
-	http.DefaultTransport = fakeTransport(func(r *http.Request) (*http.Response, error) {
+	http.DefaultTransport = checkedTransport(t, func(r *http.Request) (*http.Response, error) {
 		return nil, fmt.Errorf("unexpected network request %s %s", r.Method, r.URL)
 	})
 
@@ -108,7 +108,7 @@ func TestCLIJSONPreviewApplyAndErrors(t *testing.T) {
 	teamCreated := false
 	writes := 0
 	failCreate := false
-	http.DefaultTransport = fakeTransport(func(r *http.Request) (*http.Response, error) {
+	http.DefaultTransport = checkedTransport(t, func(r *http.Request) (*http.Response, error) {
 		body := "{}"
 		status := http.StatusOK
 		switch r.Method + " " + r.URL.Path {
@@ -284,7 +284,7 @@ func TestCLINoColorAndSummary(t *testing.T) {
 	old := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = old })
 
-	http.DefaultTransport = fakeTransport(func(r *http.Request) (*http.Response, error) {
+	http.DefaultTransport = checkedTransport(t, func(r *http.Request) (*http.Response, error) {
 		body := "{}"
 		switch r.Method + " " + r.URL.Path {
 		case "GET /orgs/acme":

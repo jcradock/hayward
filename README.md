@@ -329,6 +329,17 @@ the release script against a local remote, runs vet and race tests, and builds
 a temporary binary. Go downloads the pinned Actionlint tool on first use.
 CI runs the same command and scans for known vulnerabilities separately.
 
+The CLI tests check outgoing REST requests against a pinned extract of
+[GitHub’s OpenAPI description](https://github.com/github/rest-api-description).
+They run offline and check the API version, method, path, declared parameters
+and request body. Responses, GraphQL and live permission checks are outside
+this contract.
+
+To refresh the extract, update the revision and SHA-256 digest in
+`script/update-rest-contract`, then run `python3 script/update-rest-contract`
+and review the changes in `testdata/github`. Add the operation ID to the
+script when Hayward starts using another REST endpoint.
+
 ## Releases
 
 Maintainers can preview the next release candidate with `./script/release --print`.
