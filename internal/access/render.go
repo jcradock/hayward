@@ -106,10 +106,19 @@ func (p *Plan) Render(w io.Writer, all bool, limits Limits) {
 	p.RenderWithOptions(w, RenderOptions{All: all, Limits: limits})
 }
 
+// Group downgrades with removals so the preview matches --max-removals.
+func classifyPreview(change Change) Classification {
+	cl := Classify(change)
+	if change.Removal {
+		cl.Kind = KindRemoval
+	}
+	return cl
+}
+
 // RenderWithOptions writes a human-readable, accessible plan report to w.
 func (p *Plan) RenderWithOptions(w io.Writer, opts RenderOptions) {
 	c := opts.Color
-	summary := p.Summarize()
+	summary := p.summarize(classifyPreview)
 
 	section := func(title string, count int) bool {
 		if count > 0 {
@@ -127,7 +136,7 @@ func (p *Plan) RenderWithOptions(w io.Writer, opts RenderOptions) {
 		header += ")"
 		fmt.Fprintf(w, "\n%s\n", paint(c, ansiBold, header))
 		for _, change := range p.Changes {
-			cl := Classify(change)
+			cl := classifyPreview(change)
 			sign, code := "+", ansiGreen
 			switch cl.Kind {
 			case KindModification:

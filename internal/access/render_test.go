@@ -641,3 +641,34 @@ func TestLimitsRemovalsUsesPlanRemovals(t *testing.T) {
 		t.Fatalf("expected --max-removals=0 in limits.error, got %q", report.Limits.Error)
 	}
 }
+
+func TestApplyWithReportPendingPromotionProtectsOwner(t *testing.T) {
+	head, live := declared(), matching()
+	head.Members["ann"] = config.Member{Login: "ann", Admin: true}
+	delete(head.Members, "boss")
+	plan := Build(head, live)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /rate_limit":
+			io.WriteString(w, `{"resources":{"core":{"remaining":100}}}`)
+		case "PUT /orgs/acme/memberships/ann":
+			io.WriteString(w, `{"state":"pending","role":"admin","user":{"login":"ann","id":1}}`)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(server.Close)
+	client := github.NewClient("token", time.Minute, io.Discard)
+	client.BaseURL = server.URL
+	report, err := ApplyWithReport(t.Context(), client, plan, live, Limits{Changes: 2, Removals: 1})
+	if err == nil || !report.Attempted || report.Applied != 0 || report.Failed != 1 || report.Skipped != 1 || len(report.Results) != 2 {
+		t.Fatalf("unexpected handover result: %+v, %v", report, err)
+	}
+	if got := report.Results[0]; got.Status != "failed" || !strings.Contains(got.Error, "pending") {
+		t.Errorf("promotion result: %+v", got)
+	}
+	if got := report.Results[1]; got.Status != "skipped" || !strings.Contains(got.Error, "no active organisation owner") {
+		t.Errorf("owner removal result: %+v", got)
+	}
+}

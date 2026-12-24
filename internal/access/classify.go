@@ -150,6 +150,10 @@ func Classify(c Change) Classification {
 
 // Summarize computes aggregate counts for the plan.
 func (p *Plan) Summarize() Summary {
+	return p.summarize(Classify)
+}
+
+func (p *Plan) summarize(classify func(Change) Classification) Summary {
 	s := Summary{
 		TotalChanges: len(p.Changes),
 		Blocked:      len(p.Blocked),
@@ -158,7 +162,7 @@ func (p *Plan) Summarize() Summary {
 		Undeclared:   len(p.Undeclared),
 	}
 	for _, change := range p.Changes {
-		cl := Classify(change)
+		cl := classify(change)
 		switch cl.Kind {
 		case KindAddition:
 			s.Additions++

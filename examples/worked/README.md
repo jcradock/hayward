@@ -68,14 +68,18 @@ For example, when onboarding `priya`, promoting `product` on `web-app` from
 ```text
 acme
 
-CHANGE (3)
+CHANGE (3: +1 add, ~1 modify, -1 remove)
   + invite priya as a member, joining engineering, product
-  + give team product maintain on web-app (was push)
+  ~ give team product maintain on web-app (was push)
   - take maintain on audit-logs from team platform
 
 UNDECLARED (1)
   ! 1 direct access on undeclared repositories
   Run with --all to list them.
+
+SUMMARY
+  Changes: 3 total (1 addition, 1 modification, 1 removal)
+  Other: 1 undeclared
 
 Dry run. Use --apply to make changes.
 ```
@@ -84,7 +88,7 @@ Notes on the preview:
 
 - Reports use GitHub's API permission names `pull` and `push` for `read` and
   `write`.
-- Additions and updates are prefixed with `+`; removals are prefixed with `-`.
+- Additions use `+`, updates use `~` and changes counted against the removal limit use `-`.
 - Run with `--all` to list individual undeclared items, and add
   `--check-invitations` to inspect pending invitations across all active
   repositories.

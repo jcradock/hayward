@@ -1194,6 +1194,9 @@ func TestRenderMatchesConservativeRemovalCount(t *testing.T) {
 	if !strings.Contains(rendered, "planned removals (3) exceed --max-removals=2") {
 		t.Fatalf("expected limit warning in render output:\n%s", rendered)
 	}
+	if !strings.Contains(rendered, "1 addition, 0 modifications, 3 removals") {
+		t.Fatalf("summary must match the removal limit count:\n%s", rendered)
+	}
 	minusLines := 0
 	for _, line := range strings.Split(rendered, "\n") {
 		if strings.HasPrefix(line, "  - ") {

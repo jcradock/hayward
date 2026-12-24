@@ -230,8 +230,14 @@ an apply can leave partial changes. Preview again before retrying.
 
 ## CLI reference
 
+See [CLI output and automation](docs/cli.md) for the JSON format and
+[access safeguards](docs/safety.md) for owner protection and removal limits.
+
 | Flag | Default | Purpose |
 | --- | --- | --- |
+| `--version` | `false` | Print version and build information offline |
+| `--json` | `false` | Report preview or apply results as JSON |
+| `--no-color` | `false` | Disable terminal colour |
 | `--config` | `hayward.yaml` | Path to the main configuration file |
 | `--validate` | `false` | Validate the configuration offline without contacting GitHub |
 | `--import` | `false` | Write existing GitHub access to stdout as YAML (requires `--org`) |
