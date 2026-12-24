@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Shared local, pull request and release checks. Keep vulnerability scanning separate.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+echo 'Checking GitHub permissions'
+go test -count=1 -run '^TestLeastPrivilege' .
+echo 'Checking formatting and modules'
+gofmt -l . > "$tmp/unformatted"
+if [[ -s $tmp/unformatted ]]; then
+  cat "$tmp/unformatted" >&2
+  echo 'Run gofmt on the listed files.' >&2
+  exit 1
+fi
+go mod tidy -diff
+
+echo 'Linting GitHub Actions workflows'
+go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+echo 'Testing the release script offline'
+./script/test-release
+echo 'Checking Go code and running the race detector'
+go vet ./...
+go test -race -count=1 ./...
+go build -o "$tmp/hayward" .
+echo 'Checks passed'

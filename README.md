@@ -309,6 +309,15 @@ report to the job summary and returns its file path in the `report` output.
 - Writes are spaced at least a second apart and limited to 450 per hour.
   The default rate-limit wait budget is 10 minutes. Adjust it with `--max-wait`.
 
+## Development
+
+Run `./script/check` from the checkout with Bash, Git, OpenSSH and the Go
+toolchain in `go.mod` (including a C compiler for the race detector).
+It checks GitHub permissions, formatting, modules and workflow syntax, tests
+the release script against a local remote, runs vet and race tests, and builds
+a temporary binary. Go downloads the pinned Actionlint tool on first use.
+CI runs the same command and scans for known vulnerabilities separately.
+
 ## Releases
 
 Maintainers can preview the next release candidate with `./script/release --print`.
