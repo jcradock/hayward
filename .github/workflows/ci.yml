@@ -35,6 +35,9 @@ jobs:
       - name: Check for GitHub permission regressions
         run: go test -count=1 -run '^TestLeastPrivilege' .
 
+      - name: Test release script with local Git and a stub GitHub CLI
+        run: ./script/test-release
+
       - name: Check formatting
         run: test -z "$(gofmt -l . | tee /dev/stderr)"
 

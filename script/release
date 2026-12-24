@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'HELP'
+Usage: ./script/release [--print] [rc|patch|minor|major|VERSION]
+       ./script/release --snapshot
+
+Default: next release candidate. VERSION may be v1.2.3 or 1.2.3-rc.1.
+--print     Preview the version and notes from local Git history only.
+--snapshot  Start the read-only Release workflow on GitHub's main branch.
+HELP
+}
+die() { echo "release: $*" >&2; exit 1; }
+
+cd "$(dirname "$0")/.."
+repo=jcradock/hayward
+preview=false
+case ${1:-} in
+  -h|--help) usage; exit 0 ;;
+  --snapshot)
+    [[ $# == 1 ]] || die "--snapshot takes no version"
+    exec gh workflow run release.yml --repo "$repo" --ref main ;;
+  --print) preview=true; shift ;;
+esac
+[[ $# -le 1 ]] || die "expected a single version or bump"
+bump=${1-rc}
+num='(0|[1-9][0-9]*)'
+pattern="^v${num}[.]${num}[.]$num(-rc[.]([1-9][0-9]*))?$"
+case "$bump" in
+  rc|patch|minor|major) ;;
+  *) [[ v${bump#v} =~ $pattern ]] || die "invalid version: $bump" ;;
+esac
+
+head=$(git rev-parse HEAD)
+check_main() {
+  [[ $(git branch --show-current) == main ]] || die "switch to main first"
+  local status
+  status=$(git status --porcelain)
+  [[ -z $status ]] || die "commit or stash local changes first"
+  git fetch --quiet origin --tags main
+  [[ $(git rev-parse FETCH_HEAD) == "$head" && $(git rev-parse HEAD) == "$head" ]] ||
+    die "HEAD must match the reviewed origin/main"
+}
+
+if ! $preview; then
+  for url in "$(git remote get-url origin)" "$(git remote get-url --push origin)"; do
+    case ${url%.git} in
+      "git@github.com:$repo"|"https://github.com/$repo"|"ssh://git@github.com/$repo") ;;
+      *) die "expected origin to point to github.com/$repo" ;;
+    esac
+  done
+  check_main
+fi
+
+tags=$(git -c versionsort.suffix=-rc. -c versionsort.suffix= tag --list --sort=-version:refname |
+  grep -E "$pattern") || die "no release tags found"
+latest=${tags%%$'\n'*}
+[[ $latest =~ $pattern ]] || die "invalid previous release"
+major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]} patch=${BASH_REMATCH[3]} rc=${BASH_REMATCH[5]:-0}
+case "$bump" in
+  rc)
+    if (( rc == 0 )); then patch=$((patch+1)); fi
+    tag="v$major.$minor.$patch-rc.$((rc+1))" ;;
+  patch) tag="v$major.$minor.$((patch+1))" ;;
+  minor) tag="v$major.$((minor+1)).0" ;;
+  major) tag="v$((major+1)).0.0" ;;
+  *) tag=v${bump#v} ;;
+esac
+[[ $tag =~ $pattern ]] || die "invalid computed tag"
+next_major=${BASH_REMATCH[1]} next_minor=${BASH_REMATCH[2]} next_patch=${BASH_REMATCH[3]} next_rc=${BASH_REMATCH[5]:-0}
+git show-ref --verify --quiet "refs/tags/$tag" && die "$tag already exists"
+if (( next_major < major ||
+      (next_major == major && next_minor < minor) ||
+      (next_major == major && next_minor == minor && next_patch < patch) )) ||
+   { [[ ${tag%-rc.*} == "${latest%-rc.*}" ]] && (( rc == 0 || (next_rc > 0 && next_rc <= rc) )); }; then
+  die "version must be newer than $latest"
+fi
+git merge-base --is-ancestor "$latest" "$head" || die "$latest is outside this branch's history"
+
+# Stable releases include the changes from all their release candidates.
+base=$latest
+if [[ $tag != *-rc.* ]]; then
+  base=$(printf '%s\n' "$tags" | awk '!/-rc[.]/ {print; exit}')
+fi
+range=${base:+$base..}$head
+notes=$(git log --format='- %s (%h)' "$range")
+printf 'Hayward %s at %s (since %s)\n\n' "$tag" "$head" "${base:-the first commit}"
+if $preview; then
+  printf '%s\n' "${notes:-No changes.}"
+  exit 0
+fi
+[[ -n $notes ]] || die "no changes to release"
+ci=$(gh run list --repo "$repo" --workflow ci.yml --branch main --event push --commit "$head" --limit 1 --json conclusion --jq '.[0].conclusion')
+[[ $ci == success ]] || die "main CI has not passed for $head"
+
+dir=$(mktemp -d "${TMPDIR:-/tmp}/hayward-release.XXXXXXXX")
+trap 'rm -rf "$dir"' EXIT
+file="$dir/notes.md"
+printf '%s\n' "$notes" > "$file"
+editor=$(git var GIT_EDITOR)
+# Use the same trusted editor command and options as git commit.
+sh -c "$editor \"\$1\"" release "$file"
+grep -q '[^[:space:]]' "$file" || die "empty release notes"
+cat "$file"
+printf '\nSign and push %s to build a draft on %s? [y/N] ' "$tag" "$repo"
+read -r answer || exit 1
+case "$answer" in y|Y|yes|YES) ;; *) echo "Cancelled."; exit 0 ;; esac
+check_main
+{ printf 'Hayward %s\n\n' "$tag"; cat "$file"; printf '\n'; } | git tag -s --cleanup=verbatim -F - "$tag" "$head"
+git push --no-follow-tags origin "refs/tags/$tag"
+echo "Follow the draft build at https://github.com/$repo/actions/workflows/release.yml"

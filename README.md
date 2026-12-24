@@ -309,6 +309,11 @@ report to the job summary and returns its file path in the `report` output.
 - Writes are spaced at least a second apart and limited to 450 per hour.
   The default rate-limit wait budget is 10 minutes. Adjust it with `--max-wait`.
 
+## Releases
+
+Maintainers can preview the next release candidate with `./script/release --print`.
+See [Releasing Hayward](docs/releasing.md) for snapshot builds, signed tags and draft review.
+
 ## Security
 
 See [SECURITY.md](SECURITY.md) for Hayward's security model and vulnerability
