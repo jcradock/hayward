@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Exercise real signed tag creation and push against a disposable local remote.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
+export REAL_GIT GIT_EDITOR='sed -i.bak -e s/Feature/Reviewed/'
+REAL_GIT=$(command -v git)
+mkdir -p "$tmp/bin" "$tmp/work/script"
+cp script/release "$tmp/work/script/"
+cat > "$tmp/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  "workflow run release.yml --repo jcradock/hayward --ref main") echo snapshot ;;
+  "run list --repo jcradock/hayward --workflow ci.yml "* ) echo "${CI_RESULT:-success}" ;;
+  *) exit 1 ;;
+esac
+STUB
+cat > "$tmp/bin/git" <<'STUB'
+#!/usr/bin/env bash
+if [[ $1 == remote && $2 == get-url ]]; then
+  echo "${TEST_REMOTE:-git@github.com:jcradock/hayward.git}"
+  exit
+fi
+exec "$REAL_GIT" "$@"
+STUB
+chmod +x "$tmp/bin/"*
+export PATH="$tmp/bin:$PATH"
+git init -q --bare "$tmp/origin"
+cd "$tmp/work"
+git init -q -b main
+git config user.name Tester
+git config user.email test@example.org
+ssh-keygen -q -t ed25519 -N '' -f "$tmp/key"
+git config gpg.format ssh
+git config user.signingkey "$tmp/key"
+echo "test@example.org $(cat "$tmp/key.pub")" > "$tmp/signers"
+git config gpg.ssh.allowedSignersFile "$tmp/signers"
+git remote add origin "$tmp/origin"
+git add script
+git commit -qm Initial
+git tag v0.1.0-rc.2
+git commit --allow-empty -qm Feature
+git push -q origin main --tags
+
+reject() {
+  if ./script/release "$@" <<< y >"$tmp/out" 2>&1; then
+    echo "Expected rejection for $*" >&2
+    exit 1
+  fi
+}
+[[ $(./script/release --snapshot) == snapshot ]]
+[[ $(./script/release --print) == "Hayward v0.1.0-rc.3 "* ]]
+[[ $(./script/release --print 0.1.0) == "Hayward v0.1.0 "* ]]
+[[ $(./script/release --print patch) == "Hayward v0.1.1 "* ]]
+[[ $(./script/release --print minor) == "Hayward v0.2.0 "* ]]
+[[ $(./script/release --print major) == "Hayward v1.0.0 "* ]]
+reject v0.1.0-rc.2
+reject v0.1.0-rc.1
+reject 1.0.0-rc.01
+reject --snapshot rc
+TEST_REMOTE=https://github.com/example/fork reject rc
+CI_RESULT=failure reject rc
+touch dirty
+reject rc
+rm dirty
+./script/release rc <<< n
+[[ $(git tag -l) == v0.1.0-rc.2 ]]
+./script/release rc <<< y
+tag=refs/tags/v0.1.0-rc.3
+git verify-tag "$tag"
+[[ $(git rev-parse "$tag^{commit}") == "$(git rev-parse HEAD)" ]]
+[[ $(git --git-dir="$tmp/origin" rev-parse "$tag") == "$(git rev-parse "$tag")" ]]
+[[ $(git for-each-ref --format='%(contents:body)' "$tag") == "- Reviewed ($(git rev-parse --short HEAD))" ]]
+reject rc
+./script/release 0.1.0 <<< y
+[[ $(./script/release --print) == "Hayward v0.1.1-rc.1 "* ]]
+echo 'Release tests passed'

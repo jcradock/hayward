@@ -20,133 +20,70 @@ automatic pre-release detection (`release.prerelease: auto`). Privileged
 (`github.event.created == true` and `github.event.deleted == false`), while
 manual `workflow_dispatch` runs only the read-only `snapshot` job.
 
-## Safe private `v0.1.0-rc.2` release procedure
+## Start a release
 
-Follow these steps in order. Do not create tags, drafts or releases until all
-intended pull requests are merged to `main` and CI is green.
-
-### 1. Prepare a clean checkout of `main`
-
-Confirm that all target PRs (including the CLI version/commit `ldflags` wiring
-and this release automation) are merged into `main` and that CI passed on the
-commit you plan to tag.
+Use Bash, Git with tag signing configured, and the GitHub CLI authenticated
+for this repository. Run these commands from the repository root.
 
 ```sh
-git fetch origin --tags
-git checkout main
-git pull --ff-only origin main
-git status
-git log --oneline v0.1.0-rc.1..HEAD
+./script/release --print    # Preview the next candidate from local history
+./script/release --snapshot # Run the read-only workflow on GitHub's main branch
+./script/release            # Review the next candidate and confirm the signed tag
 ```
 
-Verify commit and tag signing is configured locally (`git config --get commit.gpgsign`
-and `git config --get user.signingkey`).
+The default is `rc`. For example, after `v0.1.0-rc.2` the next candidate is
+`v0.1.0-rc.3`. After a stable release, `rc` starts the next patch at `-rc.1`.
 
-### 2. Verify tests and run a local GoReleaser snapshot
+| Command | Result |
+| --- | --- |
+| `./script/release --print minor` | Preview a minor release offline |
+| `./script/release 0.1.0` | Prepare the stable release after the 0.1.0 candidates |
+| `./script/release 0.2.0-rc.1` | Start candidates for a specific version |
+| `./script/release patch`, `minor` or `major` | Increment that part of the latest version and prepare a stable release |
 
-Run the repository checks and a local snapshot build with the same Go version
-declared in `go.mod` and GoReleaser `v2.20.7`:
+For a release, start on a clean `main` matching `origin/main`. The script
+fetches tags, checks the exact commit passed CI and opens the commit list in
+your Git editor. Candidate notes start after the previous tag. Stable notes
+include all changes since the previous stable release, or all history for the
+first stable release. Review the notes for sensitive details before signing.
+Empty notes abort. Answering anything other than yes cancels the release.
+
+After confirmation the script rechecks the checkout, signs the annotated tag
+locally and pushes only that tag. The tag push starts the
+[Release workflow](https://github.com/jcradock/hayward/actions/workflows/release.yml).
+GoReleaser uses the tag body as Markdown release notes. Tags without a body
+use the automatic changelog. Signing keys stay local. The workflow stops at a
+draft and publication is a separate decision.
+
+## Verify the draft
+
+Check the tag, commit, notes and pre-release flag in GitHub. Download all five
+archives and `checksums.txt` into an empty directory and run
+`sha256sum -c checksums.txt` (on macOS, `shasum -a 256 -c checksums.txt`).
+Extract the native archive and run `./hayward --version` to confirm the version
+and commit. For an independent rebuild, use a clean checkout of the signed tag
+with the same Go and GoReleaser versions and run:
 
 ```sh
-test -z "$(gofmt -l . | tee /dev/stderr)"
-go mod tidy -diff
-go vet ./...
-go test -race ./...
-goreleaser check
-goreleaser release --snapshot --clean
+goreleaser release --skip=publish --clean
+diff -u /path/to/downloaded/checksums.txt dist/checksums.txt
 ```
 
-Inspect `dist/` and `dist/checksums.txt`:
+Publish the verified draft in the GitHub UI. Keep the pre-release flag set for
+release candidates. Publication uses the existing repository visibility.
 
-- Confirm exactly five archives exist:
-  `hayward_*_linux_amd64.tar.gz`, `hayward_*_linux_arm64.tar.gz`,
-  `hayward_*_darwin_amd64.tar.gz`, `hayward_*_darwin_arm64.tar.gz` and
-  `hayward_*_windows_amd64.zip`.
-- Confirm `dist/checksums.txt` lists SHA-256 digests for all five archives.
-- Smoke-test the native binary from `dist/` (for example,
-  `./dist/hayward_linux_amd64_v1/hayward --help`).
+## Recovery
 
-Optionally run the `Release` workflow manually via `workflow_dispatch` on `main`
-to execute the read-only `snapshot` job (`contents: read`) on GitHub Actions
-before creating a tag.
+- If signing succeeded but the push failed, verify the local tag with
+  `git tag -v <tag>` and check its target and notes. If absent from the remote,
+  retry with `git push --no-follow-tags origin refs/tags/<tag>`.
+- For transient workflow failures, re-run the failed job in GitHub Actions.
+  GoReleaser replaces the incomplete draft for that tag.
+- For changes to code or notes after pushing, use a new version. Never move or
+  delete a pushed tag. Remove a superseded unpublished draft separately.
 
-### 3. Create and verify a signed tag
-
-Create an annotated, cryptographically signed tag on the verified `main` commit:
-
-```sh
-git tag -s v0.1.0-rc.2 -m "Hayward v0.1.0-rc.2"
-git tag -v v0.1.0-rc.2
-```
-
-### 4. Push the tag to build the draft pre-release
-
-Push only the new tag:
-
-```sh
-git push origin v0.1.0-rc.2
-```
-
-Wait for the `Release` workflow on `jcradock/hayward` to complete:
-
-- The `release` job (`contents: write` only) runs only on newly created,
-  non-deleted version tag pushes (tag updates and deletions are ignored). It
-  re-runs formatting, module tidy, vet, least-privilege and race tests, then
-  runs GoReleaser to create a **draft** pre-release for `v0.1.0-rc.2` with all
-  five archives and `checksums.txt`.
-- The `attest` job is automatically **skipped** while `jcradock/hayward` is a
-  private personal repository (see [Provenance](#provenance)).
-
-### 5. Inspect and verify the draft release
-
-Before publishing the draft release:
-
-1. Open the draft release in `jcradock/hayward` and confirm:
-   - Tag is `v0.1.0-rc.2` pointing to the expected commit SHA.
-   - **Pre-release** is checked.
-   - Release notes match `git log v0.1.0-rc.1..v0.1.0-rc.2`.
-   - All five archives and `checksums.txt` are attached.
-2. Download an archive and `checksums.txt` and verify the digest:
-
-   ```sh
-   sha256sum --ignore-missing -c checksums.txt
-   ```
-
-   (On macOS, use `shasum -a 256 --ignore-missing -c checksums.txt`.)
-3. Optional reproducibility check: on the signed `v0.1.0-rc.2` checkout with the
-   same Go version (`go.mod`) and GoReleaser `v2.20.7`, rebuild locally without
-   publishing and compare checksums:
-
-   ```sh
-   goreleaser release --skip=publish --clean
-   diff -u /path/to/downloaded/checksums.txt dist/checksums.txt
-   ```
-
-### 6. Publish the private pre-release
-
-Once verified, publish the draft in the GitHub UI or with the GitHub CLI:
-
-```sh
-gh release edit v0.1.0-rc.2 --repo jcradock/hayward --draft=false --prerelease
-```
-
-### Recovering from a failed unpublished draft
-
-Do not move or force-push a tag after pushing it to `origin`—the workflow
-intentionally ignores tag updates and deletions (`github.event.created == true`
-and `github.event.deleted == false`), and immutable tags keep release history
-clear:
-
-- **Transient failure (runner, network or GitHub API error with no code change):**
-  Re-run the failed `Release` workflow in GitHub Actions. Because
-  `release.draft: true` and `release.replace_existing_draft: true` are set, the
-  re-run safely replaces any incomplete draft for that tag.
-- **Code or configuration fix required:** Merge the fix to `main`, delete the
-  superseded unpublished draft release in GitHub if one was created, and cut a
-  fresh signed pre-release tag instead (for example, `v0.1.0-rc.3`).
-
-Never delete or move a tag after a release has been published; always cut the
-next version tag instead.
+Run `./script/test-release` to exercise the script offline with a temporary
+signing key, local Git remote and stub GitHub CLI.
 
 ## Provenance
 
@@ -164,7 +101,7 @@ personal or Team repositories, where calling the attestation API fails.
 Accordingly, `.github/workflows/release.yml` splits provenance into a separate
 `attest` job (`contents: read`, `id-token: write`, `attestations: write`):
 
-- **Private personal repository (current `v0.1.0-rc.2`):** The `attest` job is
+- **Private personal repository:** The `attest` job is
   skipped. Provenance relies on signed commits and signed tags, builds running
   exclusively in GitHub Actions from pinned actions and toolchain versions, and
   reproducible SHA-256 `checksums.txt` that collaborators can independently
