@@ -2,20 +2,17 @@
 
 ## Supported versions
 
-Hayward has not yet published a stable public release. Security fixes target
-the `main` branch and will apply to tagged releases once published.
+Security fixes target `main` and the latest tagged release.
 
 ## Reporting a vulnerability
 
 Please **do not** report suspected security vulnerabilities in public GitHub
-issues, pull requests or discussions.
+issues, pull requests, or discussions.
 
-A private vulnerability reporting channel is not yet configured for this
-repository. Before making this repository public, the maintainer should enable
-GitHub Private Vulnerability Reporting (or designate an approved private
-contact) and update this section with the active reporting instructions.
+Use [GitHub Private Vulnerability Reporting](https://github.com/jcradock/hayward/security/advisories/new)
+to submit a report privately to the maintainer.
 
-When submitting a report through an active private channel, please include:
+When submitting a report, please include:
 
 - The Hayward commit SHA or version affected.
 - The CLI flags, GitHub Action inputs or a minimal sanitised YAML configuration
