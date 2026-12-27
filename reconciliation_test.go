@@ -938,16 +938,17 @@ func TestCLIReconcilesTeamGrant(t *testing.T) {
 	sim.addRepo("service", false)
 	sim.setTeamGrant("core", "service", "push")
 
-	exported := runCLI(t, "--import", "--org", "acme")
-	parsed, err := config.ParseStandalone([]byte(exported))
+	runCLI(t, "--import", "--org", "acme")
+	exported, err := os.ReadFile("hayward.yaml")
 	if err != nil {
-		t.Fatalf("imported YAML invalid: %v\n%s", err, exported)
+		t.Fatal(err)
+	}
+	parsed, err := config.ParseStandalone(exported)
+	if err != nil {
+		t.Fatalf("imported YAML invalid: %v\n%s", err, string(exported))
 	}
 	if got := parsed.Repos["service"].Teams["core"]; got != "push" {
 		t.Fatalf("imported core grant on service = %q, want push", got)
-	}
-	if err := os.WriteFile("hayward.yaml", []byte(exported), 0600); err != nil {
-		t.Fatal(err)
 	}
 	runCLI(t, "--strict")
 	if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
@@ -1017,10 +1018,14 @@ func TestCLIComplexOrgNestedTeamsAndPartialFailureRecovery(t *testing.T) {
 	sim.setTeamGrant("engineering", "legacy", "pull")
 
 	// Phase 1: Import, verify structural hierarchy & inheritance elision, validate offline, strict preview.
-	exported := runCLI(t, "--import", "--org", "northwind")
-	imported, err := config.ParseStandalone([]byte(exported))
+	runCLI(t, "--import", "--org", "northwind")
+	exported, err := os.ReadFile("hayward.yaml")
 	if err != nil {
-		t.Fatalf("imported YAML invalid: %v\n%s", err, exported)
+		t.Fatal(err)
+	}
+	imported, err := config.ParseStandalone(exported)
+	if err != nil {
+		t.Fatalf("imported YAML invalid: %v\n%s", err, string(exported))
 	}
 	if imported.Teams["platform"].Parent != "engineering" || imported.Teams["storage"].Parent != "platform" {
 		t.Fatalf("nested team parents not preserved: %+v", imported.Teams)
@@ -1038,9 +1043,6 @@ func TestCLIComplexOrgNestedTeamsAndPartialFailureRecovery(t *testing.T) {
 		t.Fatalf("archived repo grant not imported: %v", got)
 	}
 
-	if err := os.WriteFile("hayward.yaml", []byte(exported), 0600); err != nil {
-		t.Fatal(err)
-	}
 	reqs, writes, _, roleReads, rateLimitReads, sourceQueries := sim.snapshotLogs()
 	if len(writes) != 0 || roleReads != 0 || rateLimitReads != 0 || sourceQueries != 0 {
 		t.Fatalf("import violated least-privilege reads: writes=%v roles=%d rateLimit=%d permissionSources=%d", writes, roleReads, rateLimitReads, sourceQueries)
@@ -1287,10 +1289,7 @@ func TestCLIRateLimitPartialApplyAndRecovery(t *testing.T) {
 	sim.setTeamGrant("platform", "service", "push")
 
 	// Start from a clean imported baseline.
-	exported := runCLI(t, "--import", "--org", "acme")
-	if err := os.WriteFile("hayward.yaml", []byte(exported), 0600); err != nil {
-		t.Fatal(err)
-	}
+	runCLI(t, "--import", "--org", "acme")
 	runCLI(t, "--strict")
 
 	// Reparent storage directly under engineering and promote carol on platform,
@@ -1432,16 +1431,13 @@ func TestCLILeastPrivilegeReadsAndSafetyGuards(t *testing.T) {
 		sim.setTeamGrant("engineering", "archive", "pull")
 
 		// Ordinary import never touches org roles, rate limit, permissionSources, or archived repo invitations.
-		exported := runCLI(t, "--import", "--org", "acme")
+		runCLI(t, "--import", "--org", "acme")
 		reqs, writes, _, roleReads, rateLimitReads, sourceQueries := sim.snapshotLogs()
 		if len(writes) != 0 || roleReads != 0 || rateLimitReads != 0 || sourceQueries != 0 {
 			t.Fatalf("import exceeded least-privilege reads: writes=%v roles=%d rateLimit=%d permissionSources=%d", writes, roleReads, rateLimitReads, sourceQueries)
 		}
 		if slices.Contains(reqs, "GET /repos/acme/archive/invitations") {
 			t.Fatal("import queried invitations for archived repository")
-		}
-		if err := os.WriteFile("hayward.yaml", []byte(exported), 0600); err != nil {
-			t.Fatal(err)
 		}
 
 		// Offline validation needs no token and makes zero HTTP calls.
@@ -1466,9 +1462,12 @@ func TestCLILeastPrivilegeReadsAndSafetyGuards(t *testing.T) {
 
 		// Explicit --include-roles fails cleanly under a least-privilege token without emitting YAML.
 		sim.resetLog()
-		out, err := runCLIErr(t, "--import", "--org", "acme", "--include-roles")
+		out, err := runCLIErr(t, "--import", "--org", "acme", "--include-roles", "--output", "roles.yaml")
 		if out != "" || !strings.Contains(err.Error(), "organisation roles") {
 			t.Fatalf("expected organisation roles error with empty stdout, got err=%v out=%q", err, out)
+		}
+		if _, statErr := os.Stat("roles.yaml"); !os.IsNotExist(statErr) {
+			t.Fatalf("failed import created roles.yaml: %v", statErr)
 		}
 		if _, writes, _, roleReads, _, _ := sim.snapshotLogs(); len(writes) != 0 || roleReads == 0 {
 			t.Fatalf("expected role read attempt and no writes: writes=%v roleReads=%d", writes, roleReads)
@@ -1518,13 +1517,10 @@ repositories:
 		sim.setTeamGrant("core", "service", "push")
 
 		// Without direct collaborators, fallback without permissionSources succeeds for import and preview.
-		exported := runCLI(t, "--import", "--org", "acme")
+		runCLI(t, "--import", "--org", "acme")
 		_, writes, _, roleReads, _, sourceQueries := sim.snapshotLogs()
 		if len(writes) != 0 || roleReads != 0 || sourceQueries != 1 {
 			t.Fatalf("unexpected fallback behavior: writes=%v roles=%d sourceQueries=%d", writes, roleReads, sourceQueries)
-		}
-		if err := os.WriteFile("hayward.yaml", []byte(exported), 0600); err != nil {
-			t.Fatal(err)
 		}
 		sim.resetLog()
 		runCLI(t, "--strict")
@@ -1536,9 +1532,12 @@ repositories:
 		// import refuses to emit ambiguous YAML and apply blocks with zero writes.
 		sim.setCollaborator("service", "guest", "pull")
 		sim.resetLog()
-		out, err := runCLIErr(t, "--import", "--org", "acme")
+		out, err := runCLIErr(t, "--import", "--org", "acme", "--output", "ambiguous.yaml")
 		if out != "" || !strings.Contains(err.Error(), "cannot verify direct access for guest") {
 			t.Fatalf("expected ambiguous collaborator import error with empty stdout, got err=%v out=%q", err, out)
+		}
+		if _, statErr := os.Stat("ambiguous.yaml"); !os.IsNotExist(statErr) {
+			t.Fatalf("failed import created ambiguous.yaml: %v", statErr)
 		}
 		out, err = runCLIErr(t, "--apply")
 		if !strings.Contains(err.Error(), "blocked") || !strings.Contains(out, "cannot verify direct access for guest") {

@@ -22,13 +22,13 @@ Export a `GITHUB_TOKEN` with `read:org` and `repo` scopes (start with an organis
 ```sh
 export GITHUB_TOKEN="$(gh auth token --hostname github.com)"
 
-hayward --import --org acme > hayward.yaml  # Export existing access into a new file
-hayward --validate                          # Check syntax offline (no token needed)
-hayward                                     # Preview drift (read-only)
-hayward --apply                             # Apply changes to GitHub
+hayward --import --org acme  # Export existing access into hayward.yaml
+hayward --validate           # Check syntax offline (no token needed)
+hayward                      # Preview drift (read-only)
+hayward --apply              # Apply changes to GitHub
 ```
 
-Import writes to stdout, so always redirect into a new file. Review the preview before applying: declaring a section (`members`, `teams`, or `repositories`) makes it authoritative, so omitting an item proposes removing it.
+Import writes to `hayward.yaml` by default (use `--output path/to/file.yaml` to choose another path, or `--output -` for stdout) and refuses to overwrite an existing file. Review the preview before applying: declaring a section (`members`, `teams`, or `repositories`) makes it authoritative, so omitting an item proposes removing it.
 
 Runs stop before writing if changes exceed `--max-changes` (25) or `--max-removals` (10), or if any change is blocked.
 

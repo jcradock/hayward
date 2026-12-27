@@ -70,6 +70,7 @@ func TestCLIVersionOfflineAndLdflags(t *testing.T) {
 		{"--version", "--json"},
 		{"--version", "--apply"},
 		{"--version", "--validate"},
+		{"--version", "--output", "out.yaml"},
 		{"--version", "--import", "--org", "acme"},
 	} {
 		out.Reset()
