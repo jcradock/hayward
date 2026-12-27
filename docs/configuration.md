@@ -11,7 +11,7 @@ Start with an organisation owner's account and the `read:org` and `repo` [OAuth 
 Two features can require the broader `admin:org` scope:
 
 - **Organisation role assignments** (opt-in): use `hayward --import --org acme --include-roles` to export them. Preview and apply read roles only when the configuration manages `org_roles` or `org_role`. Ordinary `member` and `admin` membership roles are always managed without it.
-- **Direct collaborator levels:** Hayward uses GraphQL `permissionSources` when available to separate direct grants from inherited team access. If a direct grant cannot be verified, `--import` stops without emitting YAML and previews block the managed repository rather than guessing.
+- **Direct collaborator levels:** Hayward uses GraphQL `permissionSources` when available to separate direct grants from inherited team access. If a direct grant cannot be verified, `--import` stops without writing YAML and previews block the managed repository rather than guessing.
 
 If you need `admin:org` with the GitHub CLI, run `gh auth refresh --hostname github.com --scopes admin:org` (this persists in your stored CLI credentials).
 
@@ -67,7 +67,7 @@ management:
 - **Teams:** Hayward reconciles settings, membership, roles, hierarchy, and deletion. Before reducing or removing a parent team's grant or reparenting a team, Hayward grants affected child teams their required direct access first and skips dependent removals if that prerequisite fails.
 - **Repositories:** reconciles team grants and direct collaborators on declared repositories, and reconciles grants from declared teams on omitted repositories.
 
-Hayward has no separate baseline or allowlist file. Import into a separate file and review the preview before adopting or upgrading.
+Hayward has no separate baseline or allowlist file. Import into a separate file (`hayward --import --org <org> --output export.yaml`) and review the preview before adopting or upgrading.
 
 ## Change limits and operational limits
 

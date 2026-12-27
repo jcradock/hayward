@@ -66,15 +66,16 @@ func TestLeastPrivilegeCLI(t *testing.T) {
 		return &http.Response{StatusCode: 200, Header: headers, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})
 	mode = "import"
-	var export strings.Builder
-	if err := run(t.Context(), []string{"--import", "--org", "acme"}, &export); err != nil {
+	var importOut strings.Builder
+	if err := run(t.Context(), []string{"--import", "--org", "acme"}, &importOut); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(export.String(), "alice:") || !strings.Contains(export.String(), "app:") {
-		t.Fatalf("incomplete import: %s", export.String())
-	}
-	if err := os.WriteFile("hayward.yaml", []byte(export.String()), 0600); err != nil {
+	export, err := os.ReadFile("hayward.yaml")
+	if err != nil {
 		t.Fatal(err)
+	}
+	if !strings.Contains(string(export), "alice:") || !strings.Contains(string(export), "app:") {
+		t.Fatalf("incomplete import: %s", string(export))
 	}
 	mode = "validate"
 	if err := run(t.Context(), []string{"--validate"}, io.Discard); err != nil {

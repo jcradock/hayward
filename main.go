@@ -102,7 +102,8 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	file := flags.String("config", "hayward.yaml", "configuration file")
 	apply := flags.Bool("apply", false, "apply changes to GitHub")
 	validate := flags.Bool("validate", false, "check configuration offline")
-	importing := flags.Bool("import", false, "write existing GitHub access to stdout as YAML")
+	importing := flags.Bool("import", false, "export existing GitHub access as YAML (writes hayward.yaml by default)")
+	output := flags.String("output", "hayward.yaml", "output file for --import, or - for stdout")
 	includeRoles := flags.Bool("include-roles", false, "import direct organisation role assignments (requires role access)")
 	org := flags.String("org", "", "organisation to import")
 	maxChanges := flags.Int("max-changes", 25, "maximum total changes per run")
@@ -143,7 +144,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		var bad string
 		flags.Visit(func(f *flag.Flag) {
 			switch f.Name {
-			case "import", "org", "max-wait", "include-roles":
+			case "import", "org", "output", "max-wait", "include-roles", "no-color":
 			default:
 				if bad == "" {
 					bad = f.Name
@@ -156,8 +157,16 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		if !config.ValidOrganization(*org) {
 			return errors.New("--import requires a valid --org")
 		}
+		if *output == "" {
+			return errors.New("--output cannot be empty")
+		}
 		if token == "" {
 			return errors.New("GITHUB_TOKEN is required")
+		}
+		if *output != "-" {
+			if err := checkImportOutput(*output); err != nil {
+				return err
+			}
 		}
 		client := github.NewClient(token, *maxWait, os.Stderr)
 		live, err := client.Fetch(ctx, *org, *includeRoles)
@@ -174,8 +183,25 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		_, err = out.Write(data)
+		if *output == "-" {
+			_, err = out.Write(data)
+			return err
+		}
+		if err := writeNewFile(*output, data); err != nil {
+			return err
+		}
+		color := access.ColorEnabled(out, *noColor, os.Getenv)
+		_, err = fmt.Fprintln(out, access.FormatSuccess("Wrote "+*output, color))
 		return err
+	}
+	outputSet := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "output" {
+			outputSet = true
+		}
+	})
+	if outputSet {
+		return errors.New("--output is only used with --import")
 	}
 	if *includeRoles {
 		return errors.New("--include-roles requires --import")
@@ -276,6 +302,46 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	}
 	if *strict && len(plan.Changes)+len(plan.Renamed) > 0 {
 		return errors.New("GitHub does not match the configuration")
+	}
+	return nil
+}
+
+func checkImportOutput(path string) error {
+	if _, err := os.Lstat(path); err == nil {
+		return fmt.Errorf("%s already exists", path)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	dir := filepath.Dir(path)
+	if dir != "." {
+		info, err := os.Stat(dir)
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("%s is not a directory", dir)
+		}
+	}
+	return nil
+}
+
+func writeNewFile(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("%s already exists", path)
+		}
+		return err
+	}
+	_, writeErr := f.Write(data)
+	closeErr := f.Close()
+	if writeErr != nil {
+		_ = os.Remove(path)
+		return writeErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(path)
+		return closeErr
 	}
 	return nil
 }

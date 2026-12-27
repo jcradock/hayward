@@ -130,7 +130,7 @@ func Load(root fs.FS, file string) (*Org, error) {
 	return m.load(root, file)
 }
 
-// ParseStandalone validates a self-contained export before it reaches stdout.
+// ParseStandalone validates a self-contained export before writing it.
 func ParseStandalone(data []byte) (*Org, error) {
 	var m manifest
 	if err := decodeBytes(data, "import", &m); err != nil {

@@ -15,7 +15,7 @@ Hayward stops with a visibility error when it observes:
 - **Unreadable or truncated collaborators:** `collaborators: null` or more than 100 direct collaborators on a repository.
 - **Invalid pagination or wrong account type:** empty/repeated GraphQL cursors, repeated or cross-origin REST `Link: rel="next"` URLs, or a non-`Organization` response from `GET /orgs/{org}`.
 
-When GraphQL `permissionSources` is unavailable, ambiguous direct collaborator grants are kept as overall permissions: `--import` refuses to emit YAML and previews block managed repositories.
+When GraphQL `permissionSources` is unavailable, ambiguous direct collaborator grants are kept as overall permissions: `--import` refuses to write YAML and previews block managed repositories.
 
 ## Known limitations
 

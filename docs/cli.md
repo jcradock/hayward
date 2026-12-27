@@ -9,7 +9,8 @@ Hayward previews changes by default and writes to GitHub only when `--apply` is 
 | `--config` | `hayward.yaml` | Path to the main configuration file |
 | `--apply` | `false` | Apply planned changes to GitHub |
 | `--validate` | `false` | Validate the configuration offline without `GITHUB_TOKEN` |
-| `--import` | `false` | Export current GitHub access to stdout as YAML (requires `--org`) |
+| `--import` | `false` | Export current GitHub access as YAML (requires `--org`; writes `hayward.yaml` by default) |
+| `--output` | `hayward.yaml` | Output file for `--import`, or `-` for stdout (refuses to overwrite existing files) |
 | `--org` | `""` | Organisation to export (only valid with `--import`) |
 | `--include-roles` | `false` | Include direct organisation role assignments during `--import` |
 | `--all` | `false` | List individual undeclared items in text output |
@@ -28,11 +29,11 @@ Hayward previews changes by default and writes to GitHub only when `--apply` is 
 Incompatible flag combinations fail before reading configuration or contacting GitHub (stdout stays empty; the error goes to stderr):
 
 - `--version` cannot be combined with any other flag.
-- `--import` only accepts `--org`, `--max-wait`, and `--include-roles`.
+- `--import` only accepts `--org`, `--output`, `--max-wait`, `--include-roles`, and `--no-color`.
 - `--json` works only with preview and `--apply` (`--no-color` is accepted as a no-op).
 - `--apply` cannot be combined with `--strict` or `--validate`.
 - `--validate` cannot be combined with `--apply`, `--strict`, `--only-invites`, or `--json`.
-- `--org` and `--include-roles` require `--import`.
+- `--org`, `--output`, and `--include-roles` require `--import`.
 
 ## Version (`--version`)
 
@@ -129,7 +130,7 @@ hayward --json --apply
 
 ## Colour and readable summaries
 
-ANSI colour is enabled in text mode only when stdout is an interactive terminal. It is disabled by `--no-color`, any non-empty `NO_COLOR` ([no-color.org](https://no-color.org/)), `TERM=dumb`, non-TTY stdout (pipes, files, CI), `--json`, or `--import`.
+ANSI colour is enabled in text mode only when stdout is an interactive terminal. It is disabled by `--no-color`, any non-empty `NO_COLOR` ([no-color.org](https://no-color.org/)), `TERM=dumb`, non-TTY stdout (pipes, files, CI), `--json`, or `--import --output -`.
 
 Text output never relies on colour alone. Every line uses an ASCII prefix, and any non-empty report ends with a `SUMMARY` section:
 
