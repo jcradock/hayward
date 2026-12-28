@@ -124,15 +124,10 @@ func BuildJSONReport(plan *Plan, opts JSONOptions, apply *JSONApply, runErr erro
 	}
 	summary := plan.Summarize()
 	limitErr := opts.Limits.Check(plan)
-	var maxAdmin *int
-	if opts.Limits.MaxAdminExposures != nil {
-		v := *opts.Limits.MaxAdminExposures
-		maxAdmin = &v
-	}
 	limits := JSONLimits{
 		MaxChanges:        opts.Limits.Changes,
 		MaxRemovals:       opts.Limits.Removals,
-		MaxAdminExposures: maxAdmin,
+		MaxAdminExposures: opts.Limits.MaxAdminExposures,
 		Changes:           len(plan.Changes),
 		Removals:          plan.Removals(),
 		AdminExposures:    plan.AdminExposures(),

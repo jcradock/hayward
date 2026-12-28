@@ -11,10 +11,6 @@ import (
 	"github.com/jcradock/hayward/internal/github"
 )
 
-type VerifyOptions struct {
-	EnforceOffboarding bool
-}
-
 type OffboardingEntry struct {
 	Action string `json:"action"`
 	UserAudit
@@ -81,17 +77,13 @@ func FailedVerificationRead(err error) (*Verification, error) {
 	return v, fmt.Errorf("post-apply verification failed: %w", err)
 }
 
-func VerifyPostApply(head *config.Org, appliedPlan *Plan, postLive *github.Live, buildOpts BuildOptions) (*Verification, error) {
-	return VerifyPostApplyWithOptions(head, appliedPlan, postLive, buildOpts, VerifyOptions{})
-}
-
-func VerifyPostApplyWithOptions(head *config.Org, appliedPlan *Plan, postLive *github.Live, buildOpts BuildOptions, opts VerifyOptions) (*Verification, error) {
+func VerifyPostApply(head *config.Org, appliedPlan *Plan, postLive *github.Live, buildOpts BuildOptions, enforce bool) (*Verification, error) {
 	verifyPlan := BuildWithOptions(head, postLive, buildOpts)
 	offboarding := buildOffboarding(head, appliedPlan, postLive)
 
 	var violationsCount, unverifiableCount int
-	if opts.EnforceOffboarding {
-		allowedByUser := allowedRetainedDirectGrants(head, postLive)
+	if enforce && len(offboarding) > 0 {
+		allowedByUser := allowedRetainedDirectGrants(head, postLive, offboarding)
 		for i := range offboarding {
 			enforceOffboardingEntry(&offboarding[i], allowedByUser[config.Key(offboarding[i].User)])
 			violationsCount += len(offboarding[i].Violations)
@@ -102,7 +94,7 @@ func VerifyPostApplyWithOptions(head *config.Org, appliedPlan *Plan, postLive *g
 	v := &Verification{
 		Attempted:           true,
 		OnlyInvites:         buildOpts.OnlyInvites,
-		OffboardingEnforced: opts.EnforceOffboarding,
+		OffboardingEnforced: enforce,
 		Plan:                verifyPlan,
 		Offboarding:         offboarding,
 	}
@@ -129,10 +121,13 @@ func VerifyPostApplyWithOptions(head *config.Org, appliedPlan *Plan, postLive *g
 	return v, nil
 }
 
-func allowedRetainedDirectGrants(head *config.Org, postLive *github.Live) map[string]map[string]string {
+func allowedRetainedDirectGrants(head *config.Org, postLive *github.Live, entries []OffboardingEntry) map[string]map[string]string {
 	allowed := map[string]map[string]string{}
 	if head == nil || head.Management.Repositories == config.Unmanaged {
 		return allowed
+	}
+	for _, e := range entries {
+		allowed[config.Key(e.User)] = map[string]string{}
 	}
 	for repoKey, repo := range head.Repos {
 		if head.RepoManagement(repo) == config.Unmanaged {
@@ -144,10 +139,9 @@ func allowedRetainedDirectGrants(head *config.Org, postLive *github.Live) map[st
 		}
 		for userKey, collab := range repo.Collaborators {
 			uk := config.Key(userKey)
-			if allowed[uk] == nil {
-				allowed[uk] = map[string]string{}
+			if grants := allowed[uk]; grants != nil {
+				grants[rk] = collab.Permission
 			}
-			allowed[uk][rk] = collab.Permission
 		}
 	}
 	return allowed
@@ -170,54 +164,26 @@ func enforceOffboardingEntry(e *OffboardingEntry, allowed map[string]string) {
 		violations = append(violations, fmt.Sprintf("has pending organisation invitation (%s)", formatOrgInviteRole(e.PendingOrgInvitation.Role)))
 	}
 
-	for _, repo := range e.Repositories {
-		rk := config.Key(repo.Repo)
-		wantPerm, ok := allowed[rk]
-		if !ok {
-			violations = append(violations, fmt.Sprintf("unexpected %s access on %s", repo.Permission, repo.Repo))
-			continue
-		}
-		for _, src := range repo.Sources {
-			if src.Kind != "direct" && src.Kind != "direct_overall" {
-				violations = append(violations, fmt.Sprintf("unexpected non-direct access on %s via %s", repo.Repo, src.Label))
-			}
-		}
-		overallOnly := len(repo.Sources) == 1 && repo.Sources[0].Kind == "direct_overall"
-		if repo.Permission == wantPerm {
-			continue
-		}
-		haveRank, wantRank := config.Rank(repo.Permission), config.Rank(wantPerm)
+	checkGrant := func(kind, repo, permission string) {
+		want, ok := allowed[config.Key(repo)]
 		switch {
-		case haveRank >= 0 && wantRank >= 0 && haveRank <= wantRank:
-		case haveRank >= 0 && wantRank >= 0:
-			permLabel := repo.Permission
-			if overallOnly {
-				permLabel = "at most " + repo.Permission
-			}
-			violations = append(violations, fmt.Sprintf("access %s on %s exceeds allowed %s", permLabel, repo.Repo, wantPerm))
-		default:
-			unverifiable = append(unverifiable, fmt.Sprintf("cannot verify custom permission %s on %s against allowed %s", repo.Permission, repo.Repo, wantPerm))
+		case !ok:
+			violations = append(violations, fmt.Sprintf("unexpected %s on %s (%s)", kind, repo, permission))
+		case permission == want:
+		case config.Rank(permission) < 0 || config.Rank(want) < 0:
+			unverifiable = append(unverifiable, fmt.Sprintf("cannot compare %s on %s (%s) with allowed %s", kind, repo, permission, want))
+		case config.Rank(permission) > config.Rank(want):
+			violations = append(violations, fmt.Sprintf("%s on %s (%s) exceeds allowed %s", kind, repo, permission, want))
 		}
 	}
-
+	for _, repo := range e.Repositories {
+		checkGrant("access", repo.Repo, repo.Permission)
+		if slices.Contains(repo.Uncertainties, "ambiguous_direct_access") {
+			unverifiable = append(unverifiable, fmt.Sprintf("cannot verify direct permission on %s", repo.Repo))
+		}
+	}
 	for _, inv := range e.PendingRepoInvitations {
-		rk := config.Key(inv.Repo)
-		wantPerm, ok := allowed[rk]
-		if !ok {
-			violations = append(violations, fmt.Sprintf("unexpected pending repository invitation on %s (%s)", inv.Repo, inv.Permission))
-			continue
-		}
-		if inv.Permission == wantPerm {
-			continue
-		}
-		haveRank, wantRank := config.Rank(inv.Permission), config.Rank(wantPerm)
-		switch {
-		case haveRank >= 0 && wantRank >= 0 && haveRank <= wantRank:
-		case haveRank >= 0 && wantRank >= 0:
-			violations = append(violations, fmt.Sprintf("pending repository invitation on %s (%s) exceeds allowed %s", inv.Repo, inv.Permission, wantPerm))
-		default:
-			unverifiable = append(unverifiable, fmt.Sprintf("cannot verify custom pending repository invitation permission %s on %s against allowed %s", inv.Permission, inv.Repo, wantPerm))
-		}
+		checkGrant("pending repository invitation", inv.Repo, inv.Permission)
 	}
 
 	if e.UncheckedRepos > 0 {
@@ -236,13 +202,14 @@ func enforceOffboardingEntry(e *OffboardingEntry, allowed map[string]string) {
 func buildOffboarding(head *config.Org, appliedPlan *Plan, postLive *github.Live) []OffboardingEntry {
 	type target struct{ login, action string }
 	seen := map[string]target{}
+	byID := map[int64]string{}
 	for _, c := range appliedPlan.Changes {
 		var action string
 		switch c.Op {
 		case ConvertMember:
 			action = "converted"
 		case RemoveMember:
-			if strings.HasPrefix(c.Text, "cancel ") {
+			if c.InvitationID != 0 {
 				action = "invitation_cancelled"
 			} else {
 				action = "removed"
@@ -252,10 +219,26 @@ func buildOffboarding(head *config.Org, appliedPlan *Plan, postLive *github.Live
 		}
 		if key := config.Key(c.User); key != "" {
 			seen[key] = target{c.User, action}
+			if c.UserID != 0 {
+				byID[c.UserID] = key
+			}
 		}
 	}
 	if len(seen) == 0 {
 		return []OffboardingEntry{}
+	}
+	trackLogin := func(id int64, login string) {
+		if key, ok := byID[id]; ok && config.Key(login) != key {
+			seen[key] = target{login, seen[key].action}
+		}
+	}
+	for _, m := range postLive.Members {
+		trackLogin(m.ID, m.Login)
+	}
+	for _, repo := range postLive.Repos {
+		for _, d := range repo.Direct {
+			trackLogin(d.ID, d.Login)
+		}
 	}
 	ctx := newAuditContext(head, postLive)
 	out := make([]OffboardingEntry, 0, len(seen))

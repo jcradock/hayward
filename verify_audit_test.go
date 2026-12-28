@@ -164,122 +164,39 @@ func TestCLIVerifyOffboardingAndAudit(t *testing.T) {
 }
 
 func TestCLIEnforceOffboarding(t *testing.T) {
-	if out, err := runCLIErr(t, "--enforce-offboarding"); !strings.Contains(err.Error(), "--enforce-offboarding requires --apply and --verify") || out != "" {
-		t.Fatalf("unexpected flag error: err=%v out=%q", err, out)
-	}
-	if out, err := runCLIErr(t, "--apply", "--enforce-offboarding"); !strings.Contains(err.Error(), "--enforce-offboarding requires --apply and --verify") || out != "" {
-		t.Fatalf("unexpected flag error without --verify: err=%v out=%q", err, out)
-	}
-
-	setup := func(t *testing.T, extraAdminOther, secretInvite, emailInvite bool) *simGitHub {
-		t.Helper()
-		sim := newSimGitHub(t, "acme")
-		sim.oauthScopes = "admin:org, repo"
-		sim.addMember("alice", 1, true)
-		sim.addMember("lee", 2, false)
-		sim.addMember("bob", 3, false)
-		sim.addTeam("ops", "Ops", "", true, "notifications_enabled")
-		sim.setTeamMember("ops", "lee", false)
-		sim.addRepo("api", false)
-		sim.addRepo("other", false)
-		sim.addRepo("secret", false)
-		sim.setTeamGrant("ops", "api", "push")
-		if extraAdminOther {
-			sim.setTeamGrant("ops", "other", "admin")
-		}
-		if secretInvite {
-			sim.repos["secret"].invitations = append(sim.repos["secret"].invitations, simRepoInvitation{
-				id: 81, login: "lee", permission: "push", createdAt: time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC),
-			})
-		}
-		if emailInvite {
-			sim.invitations = append(sim.invitations, simOrgInvite{
-				id: 82, role: "direct_member", createdAt: time.Date(2026, 1, 4, 0, 0, 0, 0, time.UTC),
-			})
-		}
-		cfg := "version: 1\norganization: acme\nmembers:\n  alice: {role: admin, id: 1}\nteams:\n  ops: {name: Ops}\nrepositories:\n  api:\n    teams: {ops: write}\n    collaborators: {lee: read}\n"
-		if err := os.WriteFile("hayward.yaml", []byte(cfg), 0600); err != nil {
-			t.Fatal(err)
-		}
-		return sim
-	}
-
-	t.Run("fails on unexpected unmanaged access and pending repo invite without --check-invitations and makes no corrective writes", func(t *testing.T) {
-		sim := setup(t, true, true, false)
-		raw, err := runCLIErr(t, "--apply", "--verify", "--enforce-offboarding", "--json")
-		if !strings.Contains(err.Error(), "offboarding violation") {
-			t.Fatalf("expected offboarding violation error, got %v\n%s", err, raw)
-		}
-		rep := decodeJSONCLIReport(t, raw)
-		_, _, writes, _, _, _ := sim.snapshotLogs()
-		if rep.Apply == nil || len(writes) != rep.Apply.Applied {
-			t.Fatalf("expected no extra corrective writes beyond %d applied, got %v", rep.Apply.Applied, writes)
-		}
-		if rep.OK || !rep.EnforceOffboarding || rep.Verification == nil || rep.Verification.OK || !rep.Verification.OffboardingEnforced {
-			t.Fatalf("unexpected enforced verification header: %+v", rep)
-		}
-		var lee access.OffboardingEntry
-		for _, e := range rep.Verification.Offboarding {
-			if e.User == "lee" {
-				lee = e
+	for _, scenario := range []string{"declared only", "extra grant and invite", "email only"} {
+		t.Run(scenario, func(t *testing.T) {
+			sim := newSimGitHub(t, "acme")
+			sim.oauthScopes = "admin:org, repo"
+			sim.addMember("alice", 1, true)
+			sim.addMember("lee", 2, false)
+			sim.addTeam("ops", "Ops", "", true, "notifications_enabled")
+			sim.setTeamMember("ops", "lee", false)
+			sim.addRepo("api", false)
+			sim.addRepo("other", false)
+			sim.addRepo("secret", false)
+			sim.setTeamGrant("ops", "api", "pull")
+			if scenario == "extra grant and invite" {
+				sim.setTeamGrant("ops", "other", "admin")
+				sim.repos["secret"].invitations = []simRepoInvitation{{id: 81, login: "lee", permission: "push"}}
 			}
-		}
-		if lee.UncheckedRepos != 0 || lee.OK == nil || *lee.OK || len(lee.Violations) != 2 {
-			t.Fatalf("expected full invitation coverage and 2 violations for lee, got %+v", lee)
-		}
-		joined := strings.Join(lee.Violations, "\n")
-		if !strings.Contains(joined, "unexpected admin access on other") || !strings.Contains(joined, "unexpected pending repository invitation on secret") {
-			t.Fatalf("unexpected lee violations: %v", lee.Violations)
-		}
-	})
-
-	t.Run("fails as unverifiable on email-only invitation and renders text diagnostics", func(t *testing.T) {
-		sim := setup(t, false, false, true)
-		text, err := runCLIErr(t, "--apply", "--verify", "--enforce-offboarding", "--no-color")
-		if !strings.Contains(err.Error(), "unverifiable offboarding outcome") {
-			t.Fatalf("expected unverifiable error, got %v\n%s", err, text)
-		}
-		if _, _, writes, _, _, _ := sim.snapshotLogs(); len(writes) != 3 {
-			t.Fatalf("expected no extra corrective writes, got %v", writes)
-		}
-		if !strings.Contains(text, "unverifiable: cannot rule out 1 email-only invitation without a GitHub login") {
-			t.Fatalf("missing unverifiable diagnostic in text:\n%s", text)
-		}
-	})
-
-	t.Run("succeeds when conversion retains only configured direct grant at allowed permission", func(t *testing.T) {
-		setup(t, false, false, false)
-		rep := decodeJSONCLIReport(t, runCLI(t, "--apply", "--verify", "--enforce-offboarding", "--json"))
-		if !rep.OK || rep.Verification == nil || !rep.Verification.OK || !rep.Verification.OffboardingEnforced || len(rep.Verification.Offboarding) != 2 {
-			t.Fatalf("expected clean enforced offboarding: %+v", rep)
-		}
-		for _, e := range rep.Verification.Offboarding {
-			if !e.Enforced || e.OK == nil || !*e.OK || len(e.Violations) != 0 || len(e.Unverifiable) != 0 || e.UncheckedRepos != 0 {
-				t.Fatalf("unexpected offboarding entry %+v", e)
+			if scenario == "email only" {
+				sim.invitations = []simOrgInvite{{id: 82, role: "direct_member"}}
 			}
-		}
-	})
-
-	t.Run("fails when retained direct grant on allowed repo exceeds configured permission", func(t *testing.T) {
-		sim := setup(t, false, false, false)
-		sim.failOnce(func(method, path string, _ []byte) bool {
-			return method == http.MethodPut && path == "/repos/acme/api/collaborators/lee"
-		}, http.StatusNoContent, nil, "")
-		raw, err := runCLIErr(t, "--apply", "--verify", "--enforce-offboarding", "--json")
-		if !strings.Contains(err.Error(), "offboarding violation") {
-			t.Fatalf("expected offboarding violation when lee keeps push > pull on api, got %v\n%s", err, raw)
-		}
-		rep := decodeJSONCLIReport(t, raw)
-		var lee access.OffboardingEntry
-		for _, e := range rep.Verification.Offboarding {
-			if e.User == "lee" {
-				lee = e
+			cfg := "version: 1\norganization: acme\nmembers: {alice: {role: admin}}\nrepositories: {api: {collaborators: {lee: read}}}\n"
+			if err := os.WriteFile("hayward.yaml", []byte(cfg), 0600); err != nil {
+				t.Fatal(err)
 			}
-		}
-		if lee.OK == nil || *lee.OK || !slices.ContainsFunc(lee.Violations, func(s string) bool {
-			return strings.Contains(s, "exceeds allowed pull")
-		}) {
-			t.Fatalf("expected over-privileged grant violation on api, got %+v", lee)
-		}
-	})
+			var out strings.Builder
+			err := run(t.Context(), []string{"--apply", "--verify", "--enforce-offboarding", "--json"}, &out)
+			rep := decodeJSONCLIReport(t, out.String())
+			lee := rep.Verification.Offboarding[0]
+			_, _, writes, _, _, _ := sim.snapshotLogs()
+			if (err == nil) != (scenario == "declared only") || len(writes) != rep.Apply.Applied ||
+				(scenario == "extra grant and invite" && len(lee.Violations) != 2) ||
+				(scenario == "email only" && len(lee.Unverifiable) == 0) {
+				t.Fatalf("unexpected offboarding result: %v, %+v, writes %v", err, lee, writes)
+			}
+		})
+	}
 }

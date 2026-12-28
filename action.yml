@@ -21,7 +21,7 @@ inputs:
     description: Re-read GitHub after applying changes to verify managed state. Ignored unless apply is true
     default: 'true'
   enforce-offboarding:
-    description: Fail post-apply verification if a removed or converted user retains unexpected access, invitations, or unverifiable visibility. Ignored unless apply and verify are true
+    description: Fail post-apply verification if a removed or converted user retains unexpected access, invitations, or unverifiable visibility. Requires verify when applying
     default: 'false'
   only-invites:
     description: Only invite declared members who are neither members nor invited
@@ -86,7 +86,7 @@ runs:
         fi
         if [ "$APPLY" = true ]; then
           arguments+=(--apply --verify="$VERIFY")
-          if [ "$VERIFY" = true ] && [ "$ENFORCE_OFFBOARDING" = true ]; then
+          if [ "$ENFORCE_OFFBOARDING" = true ]; then
             arguments+=(--enforce-offboarding)
           fi
           if [ -n "$EXPECT_REVIEW_ID" ]; then

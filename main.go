@@ -157,8 +157,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	}
 	limits := access.Limits{Changes: *maxChanges, Removals: *maxRemovals}
 	if maxAdminSet {
-		v := *maxAdminExposures
-		limits.MaxAdminExposures = &v
+		limits.MaxAdminExposures = maxAdminExposures
 	}
 	token := os.Getenv("GITHUB_TOKEN")
 	if *importing {
@@ -398,7 +397,7 @@ func verifyAfterApply(ctx context.Context, client *github.Client, head *config.O
 		v.OffboardingEnforced = enforceOffboarding
 		return v, readErr
 	}
-	return access.VerifyPostApplyWithOptions(head, appliedPlan, postLive, access.BuildOptions{OnlyInvites: onlyInvites}, access.VerifyOptions{EnforceOffboarding: enforceOffboarding})
+	return access.VerifyPostApply(head, appliedPlan, postLive, access.BuildOptions{OnlyInvites: onlyInvites}, enforceOffboarding)
 }
 
 func runAudit(ctx context.Context, args []string, out io.Writer) error {

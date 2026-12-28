@@ -265,20 +265,15 @@ func checkOwnerSafety(plan *Plan, live *github.Live) error {
 }
 
 func checkDependencyOrder(plan *Plan) error {
-	if plan == nil {
-		return nil
-	}
-	index := make(map[string]int, len(plan.Changes))
-	for i, c := range plan.Changes {
-		if k := changeKey(c); k != "" {
-			index[k] = i
-		}
-	}
-	for i, c := range plan.Changes {
+	seen := map[string]bool{}
+	for _, c := range plan.Changes {
 		for _, req := range c.requires {
-			if prereqIdx, ok := index[req]; ok && prereqIdx >= i {
-				return fmt.Errorf("cannot %s: prerequisite %s is not ordered earlier", changeLabel(c), changeLabel(plan.Changes[prereqIdx]))
+			if !seen[req] {
+				return fmt.Errorf("cannot %s: prerequisite %s is missing or not ordered earlier", changeLabel(c), req)
 			}
+		}
+		if key := changeKey(c); key != "" {
+			seen[key] = true
 		}
 	}
 	return nil
