@@ -96,6 +96,7 @@ type builder struct {
 	seats        int
 	limited      bool
 	onlyInvites  bool
+	orderEdges   [][2]int
 }
 
 func Build(head *config.Org, live *github.Live) *Plan {
@@ -129,20 +130,12 @@ func BuildWithOptions(head *config.Org, live *github.Live, opts BuildOptions) *P
 		if head.Management.Repositories != config.Unmanaged {
 			b.repos()
 		}
-		b.linkDependencies()
+		if len(b.plan.Changes) > 1 {
+			b.linkDependencies()
+		}
 	}
 
-	slices.SortStableFunc(b.plan.Changes, func(x, y Change) int {
-		if c := cmp.Compare(changeOrder(x), changeOrder(y)); c != 0 {
-			return c
-		}
-		if x.Op == SetTeamRepo && x.preserve {
-			if c := cmp.Compare(y.depth, x.depth); c != 0 {
-				return c
-			}
-		}
-		return cmp.Or(cmp.Compare(x.Settings.Depth, y.Settings.Depth), strings.Compare(x.Text, y.Text))
-	})
+	b.orderChanges()
 	slices.Sort(b.plan.Waiting)
 	slices.Sort(b.plan.Renamed)
 	slices.Sort(b.plan.Blocked)
@@ -1019,12 +1012,42 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 
 func changeKey(c Change) string {
 	switch c.Op {
+	case CreateTeam:
+		return "create_team:" + c.Team
 	case UpdateTeam:
 		return "update_team:" + c.Team
+	case RemoveMember:
+		return "remove_member:" + config.Key(c.User)
 	case ConvertMember:
 		return "convert_member:" + config.Key(c.User)
+	case SetMemberRole:
+		return "set_member_role:" + config.Key(c.User)
+	case Invite:
+		return "invite:" + config.Key(c.User)
+	case SetTeamMember:
+		return "set_team_member:" + c.Team + ":" + config.Key(c.User)
+	case RemoveTeamMember:
+		return "remove_team_member:" + c.Team + ":" + config.Key(c.User)
+	case AddTeamRole:
+		return "add_team_role:" + c.Team + ":" + c.Permission
+	case RemoveTeamRole:
+		return "remove_team_role:" + c.Team + ":" + c.Permission
+	case AddUserRole:
+		return "add_user_role:" + config.Key(c.User) + ":" + c.Permission
+	case RemoveUserRole:
+		return "remove_user_role:" + config.Key(c.User) + ":" + c.Permission
 	case SetTeamRepo:
 		return "set_team_repo:" + c.Team + ":" + config.Key(c.Repo)
+	case RemoveTeamRepo:
+		return "remove_team_repo:" + c.Team + ":" + config.Key(c.Repo)
+	case SetCollaborator:
+		return "set_collaborator:" + config.Key(c.Repo) + ":" + config.Key(c.User)
+	case RemoveCollaborator:
+		return "remove_collaborator:" + config.Key(c.Repo) + ":" + config.Key(c.User)
+	case CancelRepoInvitation:
+		return fmt.Sprintf("cancel_repo_invitation:%s:%d", config.Key(c.Repo), c.InvitationID)
+	case DeleteTeam:
+		return "delete_team:" + c.Team
 	default:
 		return ""
 	}
@@ -1037,32 +1060,160 @@ func addRequirement(c *Change, req string) {
 	c.requires = append(c.requires, req)
 }
 
+func (b *builder) addOrderEdge(from, to int) {
+	if from < 0 || to < 0 || from == to {
+		return
+	}
+	b.orderEdges = append(b.orderEdges, [2]int{from, to})
+}
+
+func (b *builder) requireChange(prereqIdx, depIdx int) {
+	if prereqIdx < 0 || depIdx < 0 || prereqIdx == depIdx {
+		return
+	}
+	addRequirement(&b.plan.Changes[depIdx], changeKey(b.plan.Changes[prereqIdx]))
+	b.addOrderEdge(prereqIdx, depIdx)
+}
+
+func (b *builder) liveAncestors(slug string) map[string]bool {
+	ancs := map[string]bool{}
+	seen := map[string]bool{slug: true}
+	t := b.live.Teams[slug]
+	if t == nil {
+		return ancs
+	}
+	for cur := t.Parent; cur != "" && !seen[cur]; {
+		seen[cur] = true
+		ancs[cur] = true
+		p := b.live.Teams[cur]
+		if p == nil {
+			break
+		}
+		cur = p.Parent
+	}
+	return ancs
+}
+
+func (b *builder) targetAncestors(slug string) []string {
+	var ancs []string
+	seen := map[string]bool{slug: true}
+	for cur := b.targetParent(slug); cur != "" && !seen[cur]; {
+		seen[cur] = true
+		ancs = append(ancs, cur)
+		cur = b.targetParent(cur)
+	}
+	return ancs
+}
+
+func (b *builder) isLiveTeamMember(slug, userKey string) bool {
+	t := b.live.Teams[slug]
+	if t == nil {
+		return false
+	}
+	_, ok := t.Members[userKey]
+	return ok
+}
+
 func (b *builder) linkDependencies() {
+	createTeam := map[string]int{}
 	setTeamRepo := map[string]int{}
 	removeTeamRepo := map[string]int{}
 	updateTeam := map[string]int{}
 	deleteTeam := map[string]int{}
 	convertMember := map[string]int{}
+	removeMember := map[string]int{}
+	removeTeamMember := map[string]int{}
+	teamReductions := map[string][]int{}
+	var ownerPromotes, ownerReductions, memberRemovals, invites []int
 
 	for i, c := range b.plan.Changes {
 		switch c.Op {
+		case CreateTeam:
+			createTeam[c.Team] = i
 		case SetTeamRepo:
 			setTeamRepo[c.Team+"\x00"+config.Key(c.Repo)] = i
+			if c.Removal {
+				teamReductions[c.Team] = append(teamReductions[c.Team], i)
+			}
 		case RemoveTeamRepo:
 			removeTeamRepo[c.Team+"\x00"+config.Key(c.Repo)] = i
+			teamReductions[c.Team] = append(teamReductions[c.Team], i)
+		case RemoveTeamRole:
+			teamReductions[c.Team] = append(teamReductions[c.Team], i)
 		case UpdateTeam:
 			updateTeam[c.Team] = i
 		case DeleteTeam:
 			deleteTeam[c.Team] = i
 		case ConvertMember:
-			convertMember[config.Key(c.User)] = i
+			uk := config.Key(c.User)
+			convertMember[uk] = i
+			if b.live.Members[uk].Admin {
+				ownerReductions = append(ownerReductions, i)
+			}
+		case RemoveMember:
+			uk := config.Key(c.User)
+			removeMember[uk] = i
+			memberRemovals = append(memberRemovals, i)
+			if b.live.Members[uk].Admin {
+				ownerReductions = append(ownerReductions, i)
+			}
+		case RemoveTeamMember:
+			removeTeamMember[c.Team+"\x00"+config.Key(c.User)] = i
+		case SetMemberRole:
+			uk := config.Key(c.User)
+			if c.Permission == "admin" {
+				ownerPromotes = append(ownerPromotes, i)
+			} else if b.live.Members[uk].Admin {
+				ownerReductions = append(ownerReductions, i)
+			}
+		case Invite:
+			invites = append(invites, i)
+		}
+	}
+
+	for _, p := range ownerPromotes {
+		for _, r := range ownerReductions {
+			b.addOrderEdge(p, r)
+		}
+	}
+	for _, r := range memberRemovals {
+		for _, inv := range invites {
+			b.addOrderEdge(r, inv)
+		}
+	}
+	for i, c := range b.plan.Changes {
+		switch c.Op {
+		case CreateTeam:
+			if c.Settings.Parent != "" {
+				if pIdx, ok := createTeam[c.Settings.Parent]; ok {
+					b.addOrderEdge(pIdx, i)
+				}
+			}
+		case UpdateTeam:
+			if c.Settings.Parent != "" {
+				if pIdx, ok := createTeam[c.Settings.Parent]; ok {
+					b.addOrderEdge(pIdx, i)
+				}
+			}
+		case Invite:
+			for _, slug := range c.Teams {
+				if cIdx, ok := createTeam[slug]; ok {
+					b.addOrderEdge(cIdx, i)
+				}
+			}
+		default:
+			if c.Team != "" {
+				if cIdx, ok := createTeam[c.Team]; ok {
+					b.addOrderEdge(cIdx, i)
+				}
+			}
 		}
 	}
 
 	for i, c := range b.plan.Changes {
 		if c.Op == SetCollaborator || c.Op == RemoveCollaborator {
 			if convIdx, ok := convertMember[config.Key(c.User)]; ok {
-				addRequirement(&b.plan.Changes[i], changeKey(b.plan.Changes[convIdx]))
+				b.requireChange(convIdx, i)
 			}
 		}
 	}
@@ -1073,7 +1224,7 @@ func (b *builder) linkDependencies() {
 		}
 		if delIdx, deleting := deleteTeam[liveTeam.Parent]; deleting {
 			if updIdx, updating := updateTeam[slug]; updating {
-				addRequirement(&b.plan.Changes[delIdx], changeKey(b.plan.Changes[updIdx]))
+				b.requireChange(updIdx, delIdx)
 			}
 		}
 	}
@@ -1083,11 +1234,11 @@ func (b *builder) linkDependencies() {
 		if parent == b.live.Teams[slug].Parent {
 			continue
 		}
-		detach := ""
+		detachIdx := -1
 		seen := map[string]bool{}
 		for cur := parent; cur != "" && !seen[cur]; {
 			if cur == slug {
-				addRequirement(&b.plan.Changes[idx], detach)
+				b.requireChange(detachIdx, idx)
 				break
 			}
 			seen[cur] = true
@@ -1095,8 +1246,8 @@ func (b *builder) linkDependencies() {
 			if live == nil {
 				break
 			}
-			if step, ok := updateTeam[cur]; ok && detach == "" && live.Parent != b.targetParent(cur) {
-				detach = changeKey(b.plan.Changes[step])
+			if step, ok := updateTeam[cur]; ok && detachIdx < 0 && live.Parent != b.targetParent(cur) {
+				detachIdx = step
 			}
 			cur = live.Parent
 		}
@@ -1123,7 +1274,7 @@ func (b *builder) linkDependencies() {
 			}
 
 			providerIdx := -1
-			var pathReqs []string
+			var pathReqIdxs []int
 			if idx, ok := setTeamRepo[slug+"\x00"+repoKey]; ok && permCovers(b.plan.Changes[idx].Permission, needed) {
 				providerIdx = idx
 			} else if permCovers(targetInh, needed) {
@@ -1133,7 +1284,7 @@ func (b *builder) linkDependencies() {
 				for anc := b.targetParent(slug); anc != "" && !seen[anc]; {
 					seen[anc] = true
 					if updIdx, ok := updateTeam[step]; ok {
-						pathReqs = append(pathReqs, changeKey(b.plan.Changes[updIdx]))
+						pathReqIdxs = append(pathReqIdxs, updIdx)
 					}
 					if permCovers(b.targetTeamDirect(anc, repoKey, liveRepo, headRepo), needed) {
 						if idx, ok := setTeamRepo[anc+"\x00"+repoKey]; ok {
@@ -1156,11 +1307,11 @@ func (b *builder) linkDependencies() {
 			guard := func(targetIdx int, includePath bool) {
 				if providerIdx >= 0 && targetIdx != providerIdx {
 					b.plan.Changes[providerIdx].preserve = true
-					addRequirement(&b.plan.Changes[targetIdx], changeKey(b.plan.Changes[providerIdx]))
+					b.requireChange(providerIdx, targetIdx)
 				}
 				if includePath {
-					for _, req := range pathReqs {
-						addRequirement(&b.plan.Changes[targetIdx], req)
+					for _, reqIdx := range pathReqIdxs {
+						b.requireChange(reqIdx, targetIdx)
 					}
 				}
 			}
@@ -1195,6 +1346,423 @@ func (b *builder) linkDependencies() {
 			}
 		}
 	}
+
+	liveChildren := map[string][]string{}
+	for slug, t := range b.live.Teams {
+		if t != nil && t.Parent != "" {
+			liveChildren[t.Parent] = append(liveChildren[t.Parent], slug)
+		}
+	}
+
+	isMemberDeparting := func(teamSlug, uk string) (int, bool) {
+		if idx, ok := removeTeamMember[teamSlug+"\x00"+uk]; ok {
+			return idx, true
+		}
+		if idx, ok := removeMember[uk]; ok {
+			return idx, true
+		}
+		if idx, ok := convertMember[uk]; ok {
+			return idx, true
+		}
+		return -1, false
+	}
+
+	hasSurvivingSubtreeMember := func(root string) bool {
+		seen := map[string]bool{root: true}
+		for queue := []string{root}; len(queue) > 0; queue = queue[1:] {
+			cur := queue[0]
+			t := b.live.Teams[cur]
+			if t == nil {
+				continue
+			}
+			for uk := range t.Members {
+				if _, departing := isMemberDeparting(cur, uk); !departing {
+					return true
+				}
+			}
+			for _, child := range liveChildren[cur] {
+				if seen[child] {
+					continue
+				}
+				if _, del := deleteTeam[child]; del {
+					continue
+				}
+				if _, ok := updateTeam[child]; ok && !slices.Contains(b.targetAncestors(child), root) {
+					continue
+				}
+				seen[child] = true
+				queue = append(queue, child)
+			}
+		}
+		return false
+	}
+
+	requireTeamReductions := func(teamSlug string, targetIdx int) {
+		seenLive := map[string]bool{teamSlug: true}
+		for cur := teamSlug; cur != ""; {
+			t := b.live.Teams[cur]
+			if t == nil || t.Parent == "" {
+				break
+			}
+			if updIdx, ok := updateTeam[cur]; ok && b.losesTeamParent(t.Parent, b.targetParent(cur)) {
+				b.requireChange(updIdx, targetIdx)
+				break
+			}
+			if delIdx, ok := deleteTeam[t.Parent]; ok {
+				b.requireChange(delIdx, targetIdx)
+				break
+			}
+			if seenLive[t.Parent] {
+				break
+			}
+			seenLive[t.Parent] = true
+			cur = t.Parent
+		}
+		chain := append([]string{teamSlug}, b.targetAncestors(teamSlug)...)
+		for _, anc := range chain {
+			for _, redIdx := range teamReductions[anc] {
+				b.requireChange(redIdx, targetIdx)
+			}
+			if anc != teamSlug {
+				if t := b.live.Teams[anc]; t != nil && t.Parent != "" {
+					if updIdx, ok := updateTeam[anc]; ok && b.losesTeamParent(t.Parent, b.targetParent(anc)) {
+						b.requireChange(updIdx, targetIdx)
+					}
+				}
+			}
+		}
+	}
+
+	requireDepartingBeforeExpansion := func(root string, targetIdx int) {
+		seen := map[string]bool{root: true}
+		for queue := []string{root}; len(queue) > 0; queue = queue[1:] {
+			cur := queue[0]
+			t := b.live.Teams[cur]
+			if t == nil {
+				continue
+			}
+			for uk := range t.Members {
+				if depIdx, departing := isMemberDeparting(cur, uk); departing {
+					b.requireChange(depIdx, targetIdx)
+				}
+			}
+			for _, child := range liveChildren[cur] {
+				if seen[child] {
+					continue
+				}
+				if updIdx, ok := updateTeam[child]; ok && !slices.Contains(b.targetAncestors(child), root) {
+					if hasSubtreeMembers(b.live, liveChildren, child) {
+						b.requireChange(updIdx, targetIdx)
+					}
+					continue
+				}
+				seen[child] = true
+				queue = append(queue, child)
+			}
+		}
+	}
+
+	for i, c := range b.plan.Changes {
+		switch c.Op {
+		case SetTeamMember:
+			if !b.isLiveTeamMember(c.Team, config.Key(c.User)) {
+				requireTeamReductions(c.Team, i)
+			}
+		case Invite:
+			for _, slug := range c.Teams {
+				requireTeamReductions(slug, i)
+			}
+		case UpdateTeam:
+			liveTeam := b.live.Teams[c.Team]
+			if liveTeam == nil {
+				continue
+			}
+			targetParent := b.targetParent(c.Team)
+			if targetParent == "" || targetParent == liveTeam.Parent {
+				continue
+			}
+			liveAncs := b.liveAncestors(c.Team)
+			var gained []string
+			for _, anc := range b.targetAncestors(c.Team) {
+				if !liveAncs[anc] {
+					gained = append(gained, anc)
+				}
+			}
+			if len(gained) == 0 {
+				continue
+			}
+			requireDepartingBeforeExpansion(c.Team, i)
+			if hasSurvivingSubtreeMember(c.Team) {
+				for _, anc := range gained {
+					for _, redIdx := range teamReductions[anc] {
+						b.requireChange(redIdx, i)
+					}
+					if t := b.live.Teams[anc]; t != nil && t.Parent != "" {
+						if updIdx, ok := updateTeam[anc]; ok && b.losesTeamParent(t.Parent, b.targetParent(anc)) {
+							b.requireChange(updIdx, i)
+						}
+					}
+				}
+			}
+		case SetTeamRepo:
+			if !permCovers(b.liveTeamEffective(c.Team, config.Key(c.Repo)), c.Permission) {
+				requireDepartingBeforeExpansion(c.Team, i)
+			}
+		case AddTeamRole:
+			requireDepartingBeforeExpansion(c.Team, i)
+		}
+	}
+
+	b.checkMaskedJoinHazards(setTeamRepo, removeTeamRepo, updateTeam, deleteTeam, liveChildren, hasSurvivingSubtreeMember)
+}
+
+func hasSubtreeMembers(live *github.Live, liveChildren map[string][]string, root string) bool {
+	seen := map[string]bool{root: true}
+	for queue := []string{root}; len(queue) > 0; queue = queue[1:] {
+		cur := queue[0]
+		if t := live.Teams[cur]; t != nil && len(t.Members) > 0 {
+			return true
+		}
+		for _, child := range liveChildren[cur] {
+			if !seen[child] {
+				seen[child] = true
+				queue = append(queue, child)
+			}
+		}
+	}
+	return false
+}
+
+func (b *builder) checkMaskedJoinHazards(
+	setTeamRepo, removeTeamRepo map[string]int,
+	updateTeam, deleteTeam map[string]int,
+	liveChildren map[string][]string,
+	hasSurvivingSubtreeMember func(string) bool,
+) {
+	type maskedHazard struct {
+		child    string
+		ancestor string
+		repoName string
+		perm     string
+	}
+	hazardsByTeam := map[string][]maskedHazard{}
+	addMaskedDescendants := func(ancestor, repoKey, repoName string) {
+		liveRepo := b.live.Repos[repoKey]
+		headRepo := b.managedRepos[repoKey]
+		seen := map[string]bool{ancestor: true}
+		for queue := append([]string(nil), liveChildren[ancestor]...); len(queue) > 0; queue = queue[1:] {
+			child := queue[0]
+			if seen[child] {
+				continue
+			}
+			seen[child] = true
+			queue = append(queue, liveChildren[child]...)
+			if _, deleted := deleteTeam[child]; deleted {
+				continue
+			}
+			liveChild := b.live.Teams[child]
+			if liveChild == nil {
+				continue
+			}
+			have := liveChild.Repos[repoKey]
+			liveInh := b.liveInherited(child, repoKey)
+			if have == "" || have != liveInh {
+				continue
+			}
+			if _, explicit := setTeamRepo[child+"\x00"+repoKey]; explicit {
+				continue
+			}
+			if liveRepo != nil && permCovers(b.targetInherited(child, repoKey, liveRepo, headRepo), have) {
+				continue
+			}
+			hazardsByTeam[child] = append(hazardsByTeam[child], maskedHazard{
+				child:    child,
+				ancestor: ancestor,
+				repoName: repoName,
+				perm:     have,
+			})
+		}
+	}
+	for _, c := range b.plan.Changes {
+		switch {
+		case c.Op == RemoveTeamRepo || (c.Op == SetTeamRepo && c.Removal):
+			addMaskedDescendants(c.Team, config.Key(c.Repo), c.Repo)
+		case c.Op == DeleteTeam:
+			if t := b.live.Teams[c.Team]; t != nil {
+				for _, repoKey := range slices.Sorted(maps.Keys(t.Repos)) {
+					if headRepo, managed := b.managedRepos[repoKey]; managed {
+						addMaskedDescendants(c.Team, repoKey, firstNonEmpty(b.live.Repos[repoKey].Name, headRepo.Name))
+					}
+				}
+			}
+		}
+	}
+	if len(hazardsByTeam) == 0 {
+		return
+	}
+
+	findHazards := func(slug string) []maskedHazard {
+		var out []maskedHazard
+		for _, cur := range append([]string{slug}, b.targetAncestors(slug)...) {
+			out = append(out, hazardsByTeam[cur]...)
+		}
+		return out
+	}
+
+	inLiveSubtree := func(userKey, root string) bool {
+		seen := map[string]bool{root: true}
+		for queue := []string{root}; len(queue) > 0; queue = queue[1:] {
+			cur := queue[0]
+			if t := b.live.Teams[cur]; t != nil {
+				if _, ok := t.Members[userKey]; ok {
+					return true
+				}
+			}
+			for _, ch := range liveChildren[cur] {
+				if !seen[ch] {
+					seen[ch] = true
+					queue = append(queue, ch)
+				}
+			}
+		}
+		return false
+	}
+
+	reported := map[string]bool{}
+	emit := func(key, format string, args ...any) {
+		if reported[key] {
+			return
+		}
+		reported[key] = true
+		b.blocked(format, args...)
+	}
+
+	for _, c := range b.plan.Changes {
+		switch c.Op {
+		case SetTeamMember:
+			uk := config.Key(c.User)
+			if b.isLiveTeamMember(c.Team, uk) || b.live.Members[uk].Admin {
+				continue
+			}
+			for _, h := range findHazards(c.Team) {
+				if inLiveSubtree(uk, h.child) {
+					continue
+				}
+				emit("member:"+uk+":"+c.Team+":"+h.child+":"+h.repoName,
+					"cannot add %s to team %s while reducing ancestor %s on %s: team %s may retain a hidden direct %s grant; reduce %s first, then re-run to verify and add %s",
+					c.User, c.Team, h.ancestor, h.repoName, h.child, h.perm, h.ancestor, c.User)
+			}
+		case Invite:
+			if c.Permission == "admin" {
+				continue
+			}
+			for _, slug := range c.Teams {
+				for _, h := range findHazards(slug) {
+					emit("invite:"+config.Key(c.User)+":"+slug+":"+h.child+":"+h.repoName,
+						"cannot invite %s to team %s while reducing ancestor %s on %s: team %s may retain a hidden direct %s grant; reduce %s first, then re-run to verify and invite %s",
+						c.User, slug, h.ancestor, h.repoName, h.child, h.perm, h.ancestor, c.User)
+				}
+			}
+		case UpdateTeam:
+			liveTeam := b.live.Teams[c.Team]
+			if liveTeam == nil {
+				continue
+			}
+			targetParent := b.targetParent(c.Team)
+			if targetParent == "" || targetParent == liveTeam.Parent || !hasSurvivingSubtreeMember(c.Team) {
+				continue
+			}
+			liveAncs := b.liveAncestors(c.Team)
+			for _, anc := range b.targetAncestors(c.Team) {
+				if liveAncs[anc] {
+					continue
+				}
+				for _, h := range hazardsByTeam[anc] {
+					emit("reparent:"+c.Team+":"+h.child+":"+h.repoName,
+						"cannot reparent team %s under %s while reducing ancestor %s on %s: team %s may retain a hidden direct %s grant; reduce %s first, then re-run to verify and reparent %s",
+						c.Team, targetParent, h.ancestor, h.repoName, h.child, h.perm, h.ancestor, c.Team)
+				}
+			}
+		}
+	}
+}
+
+func compareChanges(x, y Change) int {
+	if c := cmp.Compare(changeOrder(x), changeOrder(y)); c != 0 {
+		return c
+	}
+	if x.Op == SetTeamRepo && x.preserve {
+		if c := cmp.Compare(y.depth, x.depth); c != 0 {
+			return c
+		}
+	}
+	return cmp.Or(cmp.Compare(x.Settings.Depth, y.Settings.Depth), strings.Compare(x.Text, y.Text))
+}
+
+func (b *builder) orderChanges() {
+	n := len(b.plan.Changes)
+	if n <= 1 {
+		return
+	}
+	if len(b.orderEdges) == 0 {
+		slices.SortStableFunc(b.plan.Changes, compareChanges)
+		return
+	}
+	adj := make([][]int, n)
+	inDegree := make([]int, n)
+	seenEdge := make(map[[2]int]bool, len(b.orderEdges))
+	for _, e := range b.orderEdges {
+		if seenEdge[e] {
+			continue
+		}
+		seenEdge[e] = true
+		adj[e[0]] = append(adj[e[0]], e[1])
+		inDegree[e[1]]++
+	}
+	ready := make([]int, 0, n)
+	for i := range n {
+		if inDegree[i] == 0 {
+			ready = append(ready, i)
+		}
+	}
+	ordered := make([]Change, 0, n)
+	for len(ready) > 0 {
+		bestPos := 0
+		for pos := 1; pos < len(ready); pos++ {
+			c := compareChanges(b.plan.Changes[ready[pos]], b.plan.Changes[ready[bestPos]])
+			if c < 0 || (c == 0 && ready[pos] < ready[bestPos]) {
+				bestPos = pos
+			}
+		}
+		u := ready[bestPos]
+		ready[bestPos] = ready[len(ready)-1]
+		ready = ready[:len(ready)-1]
+		ordered = append(ordered, b.plan.Changes[u])
+		for _, v := range adj[u] {
+			inDegree[v]--
+			if inDegree[v] == 0 {
+				ready = append(ready, v)
+			}
+		}
+	}
+	if len(ordered) < n {
+		remaining := make([]int, 0, n-len(ordered))
+		for i := range n {
+			if inDegree[i] > 0 {
+				remaining = append(remaining, i)
+			}
+		}
+		slices.SortFunc(remaining, func(i, j int) int {
+			return cmp.Or(compareChanges(b.plan.Changes[i], b.plan.Changes[j]), cmp.Compare(i, j))
+		})
+		texts := make([]string, len(remaining))
+		for k, idx := range remaining {
+			texts[k] = b.plan.Changes[idx].Text
+			ordered = append(ordered, b.plan.Changes[idx])
+		}
+		b.blocked("cannot safely sequence changes without intermediate privilege exposure or access loss: %s", strings.Join(texts, "; "))
+	}
+	b.plan.Changes = ordered
 }
 
 func changeOrder(c Change) int {

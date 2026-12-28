@@ -899,3 +899,261 @@ func TestPartialExternalParent(t *testing.T) {
 		}
 	}
 }
+
+func TestTransientPrivilegeEscalationSafeguards(t *testing.T) {
+	runWithFail := func(t *testing.T, plan *Plan, live *github.Live, fail func(r *http.Request) bool) ([]string, error) {
+		t.Helper()
+		var calls []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/rate_limit" {
+				io.WriteString(w, `{"resources":{"core":{"remaining":100}}}`)
+				return
+			}
+			body, _ := io.ReadAll(r.Body)
+			calls = append(calls, r.Method+" "+r.URL.Path+" "+string(body))
+			if fail != nil && fail(r) {
+				w.WriteHeader(http.StatusForbidden)
+				io.WriteString(w, `{"message":"forbidden"}`)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		t.Cleanup(server.Close)
+		client := github.NewClient("token", time.Minute, io.Discard)
+		client.BaseURL = server.URL
+		err := Apply(context.Background(), client, plan, live, Limits{Changes: 25, Removals: 10}, io.Discard)
+		return calls, err
+	}
+
+	t.Run("downgrade precedes team join and invite, 403 skips both while unrelated write succeeds", func(t *testing.T) {
+		head, live := declared(), matching()
+		live.Members["lee"] = github.Member{Login: "lee", ID: 20}
+		live.UserIDs["newbie"] = 21
+		live.Repos["api"] = &github.Repo{Name: "api", Direct: map[string]github.DirectAccess{}}
+		live.Teams["ops"] = &github.Team{
+			ID: 30, Slug: "ops", Name: "Ops", Closed: true, Notifications: "notifications_enabled",
+			Members: map[string]github.TeamMember{},
+			Repos:   map[string]string{"api": "admin"},
+		}
+		live.Teams["docs"] = &github.Team{
+			ID: 31, Slug: "docs", Name: "Docs", Closed: true, Notifications: "notifications_enabled",
+			Members: map[string]github.TeamMember{},
+			Repos:   map[string]string{},
+		}
+		head.Members["lee"] = config.Member{Login: "lee", ID: 20}
+		head.Members["newbie"] = config.Member{Login: "newbie", ID: 21}
+		head.Teams["ops"] = config.Team{Name: "Ops", Members: []string{"lee", "newbie"}}
+		head.Teams["docs"] = config.Team{Name: "Docs", Members: []string{"ann"}}
+		head.Repos["api"] = config.Repo{Name: "api", Teams: map[string]string{"ops": "pull"}}
+
+		plan := Build(head, live)
+		if len(plan.Blocked) != 0 {
+			t.Fatalf("unexpected blockers: %v", plan.Blocked)
+		}
+		assertRequirementsOrdered(t, plan)
+		downgrade := slices.IndexFunc(plan.Changes, func(c Change) bool {
+			return c.Op == SetTeamRepo && c.Team == "ops" && c.Repo == "api" && c.Permission == "pull"
+		})
+		join := slices.IndexFunc(plan.Changes, func(c Change) bool { return c.Op == SetTeamMember && c.Team == "ops" && c.User == "lee" })
+		invite := slices.IndexFunc(plan.Changes, func(c Change) bool { return c.Op == Invite && c.User == "newbie" })
+		if downgrade < 0 || join < 0 || invite < 0 || downgrade > join || downgrade > invite {
+			t.Fatalf("expected downgrade before join and invite, got %v", lines(plan))
+		}
+
+		calls, err := runWithFail(t, plan, live, func(r *http.Request) bool {
+			return r.Method == http.MethodPut && r.URL.Path == "/orgs/acme/teams/ops/repos/acme/api"
+		})
+		if err == nil {
+			t.Fatal("expected apply error when downgrade returns 403")
+		}
+		for _, call := range calls {
+			if strings.Contains(call, "/teams/ops/memberships/lee") || strings.Contains(call, "/orgs/acme/invitations") {
+				t.Fatalf("join or invite ran after failed downgrade: %v", calls)
+			}
+		}
+		if !slices.ContainsFunc(calls, func(s string) bool { return strings.Contains(s, "/teams/docs/memberships/ann") }) {
+			t.Fatalf("unrelated docs join should still succeed: %v", calls)
+		}
+	})
+
+	t.Run("failed parent detachment skips child join and failed parent downgrade skips reparenting", func(t *testing.T) {
+		head, live := declared(), matching()
+		live.Members["lee"] = github.Member{Login: "lee", ID: 20}
+		live.Repos["api"] = &github.Repo{Name: "api", Direct: map[string]github.DirectAccess{}}
+		live.Teams["parent"] = &github.Team{
+			ID: 30, Slug: "parent", Name: "Parent", Closed: true, Notifications: "notifications_enabled",
+			Members: map[string]github.TeamMember{},
+			Repos:   map[string]string{"api": "admin"},
+		}
+		live.Teams["child"] = &github.Team{
+			ID: 31, Slug: "child", Name: "Child", Parent: "parent", Closed: true, Notifications: "notifications_enabled",
+			Members: map[string]github.TeamMember{},
+			Repos:   map[string]string{"api": "admin"},
+		}
+		head.Management.Repositories = config.Unmanaged
+		head.Repos = nil
+		head.Members["lee"] = config.Member{Login: "lee", ID: 20}
+		head.Teams["parent"] = config.Team{Name: "Parent"}
+		head.Teams["child"] = config.Team{Name: "Child", Members: []string{"lee"}}
+
+		detachPlan := Build(head, live)
+		assertRequirementsOrdered(t, detachPlan)
+		calls, err := runWithFail(t, detachPlan, live, func(r *http.Request) bool {
+			return r.Method == http.MethodPatch && r.URL.Path == "/orgs/acme/teams/child"
+		})
+		if err == nil || slices.ContainsFunc(calls, func(s string) bool { return strings.Contains(s, "/teams/child/memberships/lee") }) {
+			t.Fatalf("child join ran after failed detachment: err=%v calls=%v", err, calls)
+		}
+
+		headRep, liveRep := declared(), matching()
+		liveRep.Repos["api"] = &github.Repo{Name: "api", Direct: map[string]github.DirectAccess{}}
+		liveRep.Teams["admin-parent"] = &github.Team{
+			ID: 32, Slug: "admin-parent", Name: "Admin Parent", Closed: true, Notifications: "notifications_enabled",
+			Members: map[string]github.TeamMember{},
+			Repos:   map[string]string{"api": "admin"},
+		}
+		liveRep.Teams["squad"] = &github.Team{
+			ID: 33, Slug: "squad", Name: "Squad", Closed: true, Notifications: "notifications_enabled",
+			Members: map[string]github.TeamMember{"ann": {Login: "ann"}},
+			Repos:   map[string]string{},
+		}
+		headRep.Teams["admin-parent"] = config.Team{Name: "Admin Parent"}
+		headRep.Teams["squad"] = config.Team{Name: "Squad", Parent: "admin-parent", Depth: 1, Members: []string{"ann"}}
+		headRep.Repos["api"] = config.Repo{Name: "api", Teams: map[string]string{"admin-parent": "pull"}}
+
+		repPlan := Build(headRep, liveRep)
+		if len(repPlan.Blocked) != 0 {
+			t.Fatalf("unexpected blockers: %v", repPlan.Blocked)
+		}
+		assertRequirementsOrdered(t, repPlan)
+		calls, err = runWithFail(t, repPlan, liveRep, func(r *http.Request) bool {
+			return r.Method == http.MethodPut && r.URL.Path == "/orgs/acme/teams/admin-parent/repos/acme/api"
+		})
+		if err == nil || slices.ContainsFunc(calls, func(s string) bool { return strings.Contains(s, "PATCH /orgs/acme/teams/squad") }) {
+			t.Fatalf("reparent ran after failed parent downgrade: err=%v calls=%v", err, calls)
+		}
+	})
+
+	t.Run("blocks hazardous join to masked child while reducing ancestor", func(t *testing.T) {
+		head, live := declared(), matching()
+		live.Members["lee"] = github.Member{Login: "lee", ID: 20}
+		live.Repos["api"] = &github.Repo{Name: "api", Direct: map[string]github.DirectAccess{}}
+		live.Teams["parent"] = &github.Team{
+			ID: 30, Slug: "parent", Name: "Parent", Closed: true, Notifications: "notifications_enabled",
+			Members: map[string]github.TeamMember{},
+			Repos:   map[string]string{"api": "admin"},
+		}
+		live.Teams["child"] = &github.Team{
+			ID: 31, Slug: "child", Name: "Child", Parent: "parent", Closed: true, Notifications: "notifications_enabled",
+			Members: map[string]github.TeamMember{},
+			Repos:   map[string]string{"api": "admin"},
+		}
+		head.Members["lee"] = config.Member{Login: "lee", ID: 20}
+		head.Teams["parent"] = config.Team{Name: "Parent"}
+		head.Teams["child"] = config.Team{Name: "Child", Parent: "parent", Depth: 1, Members: []string{"lee"}}
+		head.Repos["api"] = config.Repo{Name: "api", Teams: map[string]string{"parent": "pull"}}
+
+		plan := Build(head, live)
+		if len(plan.Blocked) == 0 || !strings.Contains(plan.Blocked[0], "hidden direct admin grant") {
+			t.Fatalf("expected masked child join blocker, got %v", lines(plan))
+		}
+		calls, err := runWithFail(t, plan, live, nil)
+		if err == nil || len(calls) != 0 {
+			t.Fatalf("blocked plan must not write: err=%v calls=%v", err, calls)
+		}
+	})
+
+	t.Run("failed member removal skips team grant increase and admin-parent reparent while unrelated grant succeeds", func(t *testing.T) {
+		head, live := declared(), matching()
+		live.Members["lee"] = github.Member{Login: "lee", ID: 20}
+		live.Repos["api"] = &github.Repo{Name: "api", Direct: map[string]github.DirectAccess{}}
+		live.Repos["docs"] = &github.Repo{Name: "docs", Direct: map[string]github.DirectAccess{}}
+		live.Teams["ops"] = &github.Team{
+			ID: 30, Slug: "ops", Name: "Ops", Closed: true, Notifications: "notifications_enabled",
+			Members: map[string]github.TeamMember{"lee": {Login: "lee"}},
+			Repos:   map[string]string{"api": "pull"},
+		}
+		live.Teams["admin-parent"] = &github.Team{
+			ID: 31, Slug: "admin-parent", Name: "Admin Parent", Closed: true, Notifications: "notifications_enabled",
+			Members: map[string]github.TeamMember{},
+			Repos:   map[string]string{"api": "admin"},
+		}
+		live.Teams["writers"] = &github.Team{
+			ID: 32, Slug: "writers", Name: "Writers", Closed: true, Notifications: "notifications_enabled",
+			Members: map[string]github.TeamMember{"ann": {Login: "ann"}},
+			Repos:   map[string]string{},
+		}
+		head.Members["lee"] = config.Member{Login: "lee", ID: 20}
+		head.Teams["ops"] = config.Team{Name: "Ops", Parent: "admin-parent", Depth: 1}
+		head.Teams["admin-parent"] = config.Team{Name: "Admin Parent"}
+		head.Teams["writers"] = config.Team{Name: "Writers", Members: []string{"ann"}}
+		head.Repos["api"] = config.Repo{Name: "api", Teams: map[string]string{"ops": "admin", "admin-parent": "admin"}}
+		head.Repos["docs"] = config.Repo{Name: "docs", Teams: map[string]string{"writers": "push"}}
+
+		plan := Build(head, live)
+		if len(plan.Blocked) != 0 {
+			t.Fatalf("unexpected blockers: %v", plan.Blocked)
+		}
+		assertRequirementsOrdered(t, plan)
+
+		calls, err := runWithFail(t, plan, live, func(r *http.Request) bool {
+			return r.Method == http.MethodDelete && r.URL.Path == "/orgs/acme/teams/ops/memberships/lee"
+		})
+		if err == nil {
+			t.Fatal("expected error on failed RemoveTeamMember")
+		}
+		for _, call := range calls {
+			if strings.Contains(call, "/teams/ops/repos/acme/api") || strings.Contains(call, "PATCH /orgs/acme/teams/ops") {
+				t.Fatalf("ops expansion ran after failed RemoveTeamMember: %v", calls)
+			}
+		}
+		if !slices.ContainsFunc(calls, func(s string) bool { return strings.Contains(s, "/teams/writers/repos/acme/docs") }) {
+			t.Fatalf("unrelated docs grant should still succeed: %v", calls)
+		}
+	})
+
+	t.Run("fails closed on unsequenceable cyclic preserve and anti-escalation combination", func(t *testing.T) {
+		head, live := declared(), matching()
+		live.Repos["r1"] = &github.Repo{Name: "r1", Direct: map[string]github.DirectAccess{}}
+		live.Repos["r2"] = &github.Repo{Name: "r2", Direct: map[string]github.DirectAccess{}}
+		live.Teams = map[string]*github.Team{
+			"p1": {ID: 1, Slug: "p1", Name: "P1", Closed: true, Notifications: "notifications_enabled", Members: map[string]github.TeamMember{}, Repos: map[string]string{"r1": "admin"}},
+			"p2": {ID: 2, Slug: "p2", Name: "P2", Closed: true, Notifications: "notifications_enabled", Members: map[string]github.TeamMember{}, Repos: map[string]string{"r2": "admin"}},
+			"c1": {ID: 3, Slug: "c1", Name: "C1", Parent: "p1", Closed: true, Notifications: "notifications_enabled", Members: map[string]github.TeamMember{"ann": {Login: "ann"}}, Repos: map[string]string{"r1": "admin"}},
+			"c2": {ID: 4, Slug: "c2", Name: "C2", Parent: "p2", Closed: true, Notifications: "notifications_enabled", Members: map[string]github.TeamMember{"boss": {Login: "boss"}}, Repos: map[string]string{"r2": "admin"}},
+		}
+		head.Teams = map[string]config.Team{
+			"p1": {Name: "P1"},
+			"p2": {Name: "P2"},
+			"c1": {Name: "C1", Parent: "p2", Depth: 1, Members: []string{"ann"}},
+			"c2": {Name: "C2", Parent: "p1", Depth: 1, Members: []string{"boss"}},
+		}
+		head.Repos = map[string]config.Repo{
+			"r1": {Name: "r1", Teams: map[string]string{"p1": "pull", "p2": "push"}},
+			"r2": {Name: "r2", Teams: map[string]string{"p2": "pull", "p1": "push"}},
+		}
+
+		plan := Build(head, live)
+		if len(plan.Blocked) == 0 || !strings.Contains(plan.Blocked[0], "cannot safely sequence changes") {
+			t.Fatalf("expected cycle blocker, got %v", lines(plan))
+		}
+		calls, err := runWithFail(t, plan, live, nil)
+		if err == nil || len(calls) != 0 {
+			t.Fatalf("cyclic plan must fail closed with 0 writes: err=%v calls=%v", err, calls)
+		}
+	})
+
+	t.Run("applier preflight rejects misordered prerequisites", func(t *testing.T) {
+		plan := &Plan{
+			Org: "acme",
+			Changes: []Change{
+				{Op: SetTeamMember, Team: "ops", User: "lee", Permission: "member", Text: "add lee to team ops", requires: []string{"set_team_repo:ops:api"}},
+				{Op: SetTeamRepo, Team: "ops", Repo: "api", Permission: "pull", Removal: true, Text: "give team ops pull on api (was admin)"},
+			},
+		}
+		calls, err := runWithFail(t, plan, matching(), nil)
+		if err == nil || !strings.Contains(err.Error(), "not ordered earlier") || len(calls) != 0 {
+			t.Fatalf("expected misordered preflight refusal with 0 writes: err=%v calls=%v", err, calls)
+		}
+	})
+}

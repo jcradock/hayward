@@ -33,6 +33,9 @@ func Apply(ctx context.Context, client *github.Client, plan *Plan, live *github.
 	if err := checkOwnerSafety(plan, live); err != nil {
 		return fmt.Errorf("refusing to apply: %w", err)
 	}
+	if err := checkDependencyOrder(plan); err != nil {
+		return fmt.Errorf("refusing to apply: %w", err)
+	}
 	if err := client.CheckBudget(ctx, len(plan.Changes)); err != nil {
 		return err
 	}
@@ -248,6 +251,26 @@ func checkOwnerSafety(plan *Plan, live *github.Live) error {
 			return fmt.Errorf("cannot %s: would leave no active organisation owner", changeLabel(change))
 		}
 		state.applySuccess(change)
+	}
+	return nil
+}
+
+func checkDependencyOrder(plan *Plan) error {
+	if plan == nil {
+		return nil
+	}
+	index := make(map[string]int, len(plan.Changes))
+	for i, c := range plan.Changes {
+		if k := changeKey(c); k != "" {
+			index[k] = i
+		}
+	}
+	for i, c := range plan.Changes {
+		for _, req := range c.requires {
+			if prereqIdx, ok := index[req]; ok && prereqIdx >= i {
+				return fmt.Errorf("cannot %s: prerequisite %s is not ordered earlier", changeLabel(c), changeLabel(plan.Changes[prereqIdx]))
+			}
+		}
 	}
 	return nil
 }
