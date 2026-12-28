@@ -2003,3 +2003,41 @@ repositories:
 		t.Fatalf("expected only a rename after apply: %+v", report)
 	}
 }
+
+func TestCLIRepositoryOverrides(t *testing.T) {
+	sim := newSimGitHub(t, "acme")
+	sim.oauthScopes = "admin:org, repo"
+	sim.addMember("alice", 1, true)
+	sim.addTeam("ops", "Ops", "", true, "")
+	for _, repo := range []string{"api", "web", "legacy", "other"} {
+		sim.addRepo(repo, false)
+		sim.setTeamGrant("ops", repo, "admin")
+		sim.setCollaborator(repo, "guest", "pull")
+	}
+	cfg := `version: 1
+organization: acme
+management: {repositories: partial}
+defaults:
+  repositories:
+    teams: {ops: read}
+repositories:
+  api: {management: authoritative}
+  web: {teams: {ops: none}}
+  legacy: {management: unmanaged, collaborators: {ghost: read}}
+`
+	if err := os.WriteFile("hayward.yaml", []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "--apply")
+	_, _, writes, _, _, _ := sim.snapshotLogs()
+	slices.Sort(writes)
+	want := []string{
+		"DELETE /orgs/acme/teams/ops/repos/acme/web",
+		"DELETE /repos/acme/api/collaborators/guest",
+		"PUT /orgs/acme/teams/ops/repos/acme/api",
+	}
+	if !slices.Equal(writes, want) || sim.effectiveTeamRepo("ops", "api") != "pull" {
+		t.Fatalf("unexpected writes or grant: %v", writes)
+	}
+	runCLI(t, "--strict")
+}

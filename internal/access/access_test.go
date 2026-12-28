@@ -153,6 +153,12 @@ func TestBuild(t *testing.T) {
 			"- take direct access to drop from guest, retained from team access (admin)",
 			"! keep: guest would retain admin after conversion",
 		}},
+		"unmanaged override protects grants after repository rename": {func(head *config.Org, live *github.Live) {
+			head.Repos["old"] = config.Repo{Name: "old", Management: config.Unmanaged}
+			live.RepoAliases["old"] = "new"
+			live.Repos["new"] = &github.Repo{Name: "new"}
+			live.Teams["core"].Repos["new"] = "admin"
+		}, []string{"> repository old is now new"}},
 		"unlisted team member is removed": {func(_ *config.Org, live *github.Live) {
 			live.Teams["core"].Members["boss"] = github.TeamMember{Login: "boss", Maintainer: true}
 		}, []string{"- remove boss from team core"}},
@@ -197,13 +203,15 @@ func TestBuild(t *testing.T) {
 
 func TestPartialInheritedGrant(t *testing.T) {
 	head, live := declared(), matching()
-	head.Management.Teams, head.Management.Repositories = config.Partial, config.Partial
+	head.Management.Teams = config.Partial
 	head.Teams = nil
+	app := head.Repos["app"]
+	app.Management = config.Partial
+	head.Repos["app"] = app
 	live.Teams["engineering"].Repos["app"] = "push"
 	if plan := Build(head, live); len(plan.Changes)+len(plan.Blocked) != 0 {
 		t.Fatalf("preserved parent already covers core: %v", lines(plan))
 	}
-	app := head.Repos["app"]
 	app.RevokedTeams = map[string]bool{"engineering": true}
 	head.Repos["app"] = app
 	plan := Build(head, live)

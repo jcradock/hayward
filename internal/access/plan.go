@@ -622,6 +622,10 @@ func (b *builder) repos() {
 			b.blocked("repository %s does not exist", repo.Name)
 			continue
 		}
+		if previous, duplicate := head[current]; duplicate {
+			b.blocked("repositories %s and %s both refer to %s", previous.Name, repo.Name, live.Name)
+			continue
+		}
 		if current != key {
 			if _, both := b.head.Repos[current]; both {
 				b.blocked("repository %s was renamed to %s, which is also declared", repo.Name, live.Name)
@@ -634,6 +638,9 @@ func (b *builder) repos() {
 	for _, key := range slices.Sorted(maps.Keys(b.live.Repos)) {
 		live := b.live.Repos[key]
 		repo, wanted := head[key]
+		if wanted && b.head.RepoManagement(repo) == config.Unmanaged {
+			continue
+		}
 		if wanted && !live.Archived {
 			b.managedRepos[key] = repo
 		}
@@ -690,7 +697,7 @@ func (b *builder) repoTeams(key string, live *github.Repo, head config.Repo, man
 		if !declared && b.head.Management.Teams == config.Authoritative {
 			continue
 		}
-		if b.head.Management.Repositories == config.Partial {
+		if b.head.RepoManagement(head) == config.Partial {
 			if !managed {
 				b.undeclared("team access on undeclared repositories", "%s: team %s has %s", live.Name, slug, have)
 				continue
@@ -788,7 +795,7 @@ func (b *builder) targetTeamDirect(slug, repoKey string, live *github.Repo, head
 		}
 		return want
 	}
-	if live.Archived || (b.head.Management.Repositories == config.Partial && !head.RevokedTeams[slug]) {
+	if live.Archived || (b.head.RepoManagement(head) == config.Partial && !head.RevokedTeams[slug]) {
 		have, inh := b.teamAccess(slug, repoKey)
 		if have != inh {
 			return have
@@ -898,7 +905,7 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 		}
 		invited[config.Key(invitation.Login)] = invitation
 	}
-	partial := b.head.Management.Repositories == config.Partial
+	partial := b.head.RepoManagement(head) == config.Partial
 	if managed && (len(b.users) > 0 || len(b.conflicted) > 0) && !b.resolveRepoCollaborators(&head) {
 		return
 	}

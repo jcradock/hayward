@@ -63,6 +63,8 @@ func TestRejects(t *testing.T) {
 		"management: {members: partial}\nmembers: {alice: {role: admin}}",
 		"management: {teams: partial}", "management: {repositories: partial}",
 		"management: {repositories: partial}\nrepositories: {app: {collaborators: {Bob: read, bob: none}}}",
+		"management: {repositories: unmanaged}\nrepositories: {app: {management: authoritative}}",
+		"repositories: {app: {management: typo}}",
 		"management: {teams: additive}", "management: {repositories: typo}", "teams: {a: {name: A, parent: b}, b: {name: B, parent: a}}",
 		"management: {teams: partial}\nteams: {a: {name: A, parent: b, privacy: secret}}",
 		"teams: {a: {name: A, parent: b}}", "teams: {a: {name: A, members: [bob], maintainers: [Bob]}}",

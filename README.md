@@ -30,7 +30,7 @@ hayward --apply              # Apply changes to GitHub
 
 Import writes to `hayward.yaml` by default (use `--output path/to/file.yaml` to choose another path, or `--output -` for stdout) and refuses to overwrite an existing file.
 
-**Review the preview before applying.** Declared sections are authoritative by default. To [adopt Hayward incrementally](docs/configuration.md#management-modes-and-removals), set `management.teams: partial` to manage selected teams or `management.repositories: partial` to manage selected grants. Hayward still enforces the full roster of each declared team.
+**Review the preview before applying.** Declared sections are authoritative by default. To [adopt Hayward incrementally](docs/configuration.md#management-modes-and-removals), set `management.teams: partial` to manage selected teams, set `management.repositories: partial` to manage selected grants, or override individual repositories with `repositories.<name>.management`. Hayward still enforces the full roster of each declared team.
 
 Runs stop before writing if changes exceed `--max-changes` (25) or `--max-removals` (10), or if any change is blocked.
 
