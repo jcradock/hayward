@@ -61,12 +61,13 @@ type Finding struct {
 }
 
 type Plan struct {
-	Org        string
-	Changes    []Change
-	Waiting    []string
-	Undeclared []Finding
-	Renamed    []string
-	Blocked    []string
+	Org             string
+	Changes         []Change
+	EffectiveAccess EffectiveAccess
+	Waiting         []string
+	Undeclared      []Finding
+	Renamed         []string
+	Blocked         []string
 }
 
 func (p *Plan) Removals() int {
@@ -146,6 +147,7 @@ func BuildWithOptions(head *config.Org, live *github.Live, opts BuildOptions) *P
 	slices.SortFunc(b.plan.Undeclared, func(x, y Finding) int {
 		return cmp.Or(strings.Compare(x.Kind, y.Kind), strings.Compare(x.Text, y.Text))
 	})
+	b.plan.EffectiveAccess = projectEffectiveAccess(b.live, b.plan.Changes)
 	return b.plan
 }
 

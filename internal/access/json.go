@@ -21,22 +21,60 @@ type JSONOptions struct {
 
 // JSONReport is the stable machine-readable output for preview and apply runs.
 type JSONReport struct {
-	SchemaVersion int           `json:"schema_version"`
-	Mode          string        `json:"mode"`
-	Organization  string        `json:"organization"`
-	OK            bool          `json:"ok"`
-	Error         string        `json:"error,omitempty"`
-	DryRun        bool          `json:"dry_run"`
-	Strict        bool          `json:"strict"`
-	OnlyInvites   bool          `json:"only_invites"`
-	Limits        JSONLimits    `json:"limits"`
-	Summary       JSONSummary   `json:"summary"`
-	Changes       []JSONChange  `json:"changes"`
-	Blocked       []string      `json:"blocked"`
-	Renamed       []string      `json:"renamed"`
-	Waiting       []string      `json:"waiting"`
-	Undeclared    []JSONFinding `json:"undeclared"`
-	Apply         *JSONApply    `json:"apply,omitempty"`
+	SchemaVersion   int                 `json:"schema_version"`
+	Mode            string              `json:"mode"`
+	Organization    string              `json:"organization"`
+	OK              bool                `json:"ok"`
+	Error           string              `json:"error,omitempty"`
+	DryRun          bool                `json:"dry_run"`
+	Strict          bool                `json:"strict"`
+	OnlyInvites     bool                `json:"only_invites"`
+	Limits          JSONLimits          `json:"limits"`
+	Summary         JSONSummary         `json:"summary"`
+	Changes         []JSONChange        `json:"changes"`
+	EffectiveAccess JSONEffectiveAccess `json:"effective_access"`
+	Blocked         []string            `json:"blocked"`
+	Renamed         []string            `json:"renamed"`
+	Waiting         []string            `json:"waiting"`
+	Undeclared      []JSONFinding       `json:"undeclared"`
+	Apply           *JSONApply          `json:"apply,omitempty"`
+}
+
+type JSONEffectiveAccess struct {
+	Summary JSONEffectiveAccessSummary  `json:"summary"`
+	Changes []JSONEffectiveAccessChange `json:"changes"`
+	Notes   []string                    `json:"notes"`
+}
+
+type JSONEffectiveAccessSummary struct {
+	People                   int `json:"people"`
+	Repositories             int `json:"repositories"`
+	Total                    int `json:"total"`
+	Gains                    int `json:"gains"`
+	Upgrades                 int `json:"upgrades"`
+	Downgrades               int `json:"downgrades"`
+	Losses                   int `json:"losses"`
+	Retained                 int `json:"retained"`
+	Changes                  int `json:"changes"`
+	Pending                  int `json:"pending"`
+	AdminExposures           int `json:"admin_exposures"`
+	DefiniteAdminEscalations int `json:"definite_admin_escalations"`
+	KnownAdminPaths          int `json:"known_admin_paths"`
+	PendingAdminPaths        int `json:"pending_admin_paths"`
+}
+
+type JSONEffectiveAccessChange struct {
+	User          string          `json:"user"`
+	Repo          string          `json:"repo"`
+	Direction     AccessDirection `json:"direction"`
+	Before        string          `json:"before,omitempty"`
+	After         string          `json:"after,omitempty"`
+	Pending       bool            `json:"pending"`
+	AdminExposure bool            `json:"admin_exposure"`
+	Certainty     AccessCertainty `json:"certainty"`
+	BeforeSources []AccessSource  `json:"before_sources"`
+	AfterSources  []AccessSource  `json:"after_sources"`
+	Uncertainties []string        `json:"uncertainties"`
 }
 
 // JSONLimits records configured limits and whether the plan exceeds them.
@@ -161,6 +199,32 @@ func BuildJSONReport(plan *Plan, opts JSONOptions, apply *JSONApply, runErr erro
 		})
 	}
 
+	effectiveChanges := make([]JSONEffectiveAccessChange, 0, len(plan.EffectiveAccess.Changes))
+	for _, change := range plan.EffectiveAccess.Changes {
+		beforeSources := make([]AccessSource, len(change.BeforeSources))
+		copy(beforeSources, change.BeforeSources)
+		afterSources := make([]AccessSource, len(change.AfterSources))
+		copy(afterSources, change.AfterSources)
+		uncertainties := make([]string, len(change.Uncertainties))
+		copy(uncertainties, change.Uncertainties)
+		effectiveChanges = append(effectiveChanges, JSONEffectiveAccessChange{
+			User:          change.User,
+			Repo:          change.Repo,
+			Direction:     change.Direction,
+			Before:        change.Before,
+			After:         change.After,
+			Pending:       change.Pending,
+			AdminExposure: change.AdminExposure,
+			Certainty:     change.Certainty,
+			BeforeSources: beforeSources,
+			AfterSources:  afterSources,
+			Uncertainties: uncertainties,
+		})
+	}
+	effectiveNotes := make([]string, len(plan.EffectiveAccess.Notes))
+	copy(effectiveNotes, plan.EffectiveAccess.Notes)
+	eaSummary := plan.EffectiveAccess.Summary
+
 	report := JSONReport{
 		SchemaVersion: JSONSchemaVersion,
 		Mode:          mode,
@@ -182,7 +246,27 @@ func BuildJSONReport(plan *Plan, opts JSONOptions, apply *JSONApply, runErr erro
 			Undeclared:    summary.Undeclared,
 			InSync:        summary.InSync,
 		},
-		Changes:    changes,
+		Changes: changes,
+		EffectiveAccess: JSONEffectiveAccess{
+			Summary: JSONEffectiveAccessSummary{
+				People:                   eaSummary.People,
+				Repositories:             eaSummary.Repositories,
+				Total:                    eaSummary.Total,
+				Gains:                    eaSummary.Gains,
+				Upgrades:                 eaSummary.Upgrades,
+				Downgrades:               eaSummary.Downgrades,
+				Losses:                   eaSummary.Losses,
+				Retained:                 eaSummary.Retained,
+				Changes:                  eaSummary.Changes,
+				Pending:                  eaSummary.Pending,
+				AdminExposures:           eaSummary.AdminExposures,
+				DefiniteAdminEscalations: eaSummary.DefiniteAdminEscalations,
+				KnownAdminPaths:          eaSummary.KnownAdminPaths,
+				PendingAdminPaths:        eaSummary.PendingAdminPaths,
+			},
+			Changes: effectiveChanges,
+			Notes:   effectiveNotes,
+		},
 		Blocked:    blocked,
 		Renamed:    renamed,
 		Waiting:    waiting,

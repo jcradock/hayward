@@ -102,7 +102,7 @@ jobs:
 
 - [Configuration and permissions](docs/configuration.md): YAML reference, split files, management modes, token scopes, and limits.
 - [Worked multi-file example](examples/worked/README.md): split configuration and staged adoption walkthrough.
-- [CLI reference](docs/cli.md): flags, `--json` output, and terminal formatting.
+- [CLI reference](docs/cli.md): flags, effective access previews, `--json` output, and terminal formatting.
 - [Safety guarantees](docs/safety.md): owner protection, removal limits, and dependency handling.
 - [Visibility and auth diagnostics](docs/visibility.md): partial-visibility checks and permission error fixes.
 - [Releasing and development](docs/releasing.md): local checks, signed releases, and verification.

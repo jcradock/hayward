@@ -1,0 +1,200 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/jcradock/hayward/internal/access"
+)
+
+func decodeJSONCLIReport(t *testing.T, raw string) access.JSONReport {
+	t.Helper()
+	var rep access.JSONReport
+	if err := json.Unmarshal([]byte(raw), &rep); err != nil {
+		t.Fatalf("invalid JSON output: %v\n%s", err, raw)
+	}
+	return rep
+}
+
+func TestCLIEffectiveAccessTeamsOnlyAdminExposure(t *testing.T) {
+	runScenario := func(t *testing.T, repoCount int) (string, string, access.JSONReport, access.JSONReport, []string) {
+		t.Helper()
+		sim := newSimGitHub(t, "acme")
+		sim.addMember("alice", 1, true)
+		sim.addMember("lee", 2, false)
+		sim.addTeam("ops", "Ops", "", true, "notifications_enabled")
+		for i := 1; i <= repoCount; i++ {
+			name := fmt.Sprintf("repo-%02d", i)
+			sim.addRepo(name, false)
+			sim.setTeamGrant("ops", name, "admin")
+		}
+
+		cfg := "version: 1\norganization: acme\nteams:\n  ops:\n    name: Ops\n    members: [lee]\n"
+		if err := os.WriteFile("hayward.yaml", []byte(cfg), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		compactText := runCLI(t, "--no-color")
+		fullText := runCLI(t, "--no-color", "--all")
+		previewJSON := runCLI(t, "--json")
+		preview := decodeJSONCLIReport(t, previewJSON)
+
+		if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
+			t.Fatalf("preview made writes: %v", writes)
+		}
+
+		sim.resetLog()
+		applyJSON := runCLI(t, "--json", "--apply")
+		applied := decodeJSONCLIReport(t, applyJSON)
+		_, _, appliedWrites, roleReads, _, _ := sim.snapshotLogs()
+		if roleReads != 0 {
+			t.Fatalf("unexpected org role reads: %d", roleReads)
+		}
+		return compactText, fullText, preview, applied, appliedWrites
+	}
+
+	_, _, preview0, _, _ := runScenario(t, 0)
+	compact12, full12, preview12, applied12, writes12 := runScenario(t, 12)
+
+	if preview0.EffectiveAccess.Summary.Total != 0 || preview0.EffectiveAccess.Summary.AdminExposures != 0 {
+		t.Fatalf("0-repo preview expected no effective access impact: %+v", preview0.EffectiveAccess.Summary)
+	}
+
+	s := preview12.EffectiveAccess.Summary
+	if s.People != 1 || s.Repositories != 12 || s.Total != 12 || s.Gains != 12 ||
+		s.AdminExposures != 12 || s.KnownAdminPaths != 12 || s.DefiniteAdminEscalations != 0 {
+		t.Fatalf("unexpected 12-repo preview effective_access summary: %+v", s)
+	}
+	if preview12.Summary.TotalChanges != 1 || preview12.Summary.Additions != 1 || preview12.Summary.Risky != 0 {
+		t.Fatalf("existing change summary semantics changed: %+v", preview12.Summary)
+	}
+	if len(preview12.EffectiveAccess.Changes) != 12 {
+		t.Fatalf("expected 12 JSON effective_access entries, got %d", len(preview12.EffectiveAccess.Changes))
+	}
+	if !applied12.OK || applied12.Apply == nil || applied12.Apply.Applied != 1 {
+		t.Fatalf("unexpected apply report: %+v", applied12)
+	}
+	if applied12.EffectiveAccess.Summary != preview12.EffectiveAccess.Summary || len(applied12.EffectiveAccess.Changes) != 12 {
+		t.Fatalf("apply JSON effective_access mismatch: got %+v, want %+v", applied12.EffectiveAccess.Summary, preview12.EffectiveAccess.Summary)
+	}
+	if len(writes12) != 1 {
+		t.Fatalf("expected exactly 1 write, got %v", writes12)
+	}
+
+	for _, want := range []string{
+		"EFFECTIVE ACCESS (1 person, 12 repositories; 12 known admin paths)",
+		"lee: gains admin on 12 repositories (repo-01, repo-02, repo-03, +9 more) via team:ops [known admin path]",
+		"Run with --all to list all affected people and repositories.",
+		"Effective access: 1 person, 12 repositories (12 known admin paths)",
+		"Review the 12 known admin paths in EFFECTIVE ACCESS before applying.",
+	} {
+		if !strings.Contains(compact12, want) {
+			t.Errorf("compact CLI output missing %q:\n%s", want, compact12)
+		}
+	}
+	for i := 1; i <= 12; i++ {
+		if !strings.Contains(full12, fmt.Sprintf("repo-%02d", i)) {
+			t.Errorf("--all CLI output missing repo-%02d:\n%s", i, full12)
+		}
+	}
+}
+
+func TestCLIEffectiveAccessNestedTeamsConversionAndEscalation(t *testing.T) {
+	sim := newSimGitHub(t, "acme")
+	sim.oauthScopes = "admin:org, repo"
+	sim.addMember("alice", 1, true)
+	sim.addMember("lee", 2, false)
+	sim.addMember("sam", 3, false)
+	sim.addExternalUser("guest", 4)
+
+	sim.addTeam("eng-a", "Eng A", "", true, "notifications_enabled")
+	sim.addTeam("eng-b", "Eng B", "", true, "notifications_enabled")
+	sim.addTeam("child", "Child", "eng-a", true, "notifications_enabled")
+	sim.addTeam("ops", "Ops", "", true, "notifications_enabled")
+
+	sim.setTeamMember("child", "sam", false)
+	sim.setTeamMember("ops", "lee", false)
+
+	sim.addRepo("app", false)
+	sim.addRepo("infra", false)
+	sim.addRepo("other", false)
+	sim.addRepo("shared", false)
+
+	sim.setTeamGrant("eng-a", "app", "push")
+	sim.setTeamGrant("eng-a", "shared", "maintain")
+	sim.setTeamGrant("eng-b", "infra", "admin")
+	sim.setTeamGrant("eng-b", "shared", "maintain")
+	sim.setTeamGrant("ops", "app", "push")
+	sim.setTeamGrant("ops", "other", "admin")
+	sim.setCollaborator("app", "guest", "pull")
+
+	cfg := `version: 1
+organization: acme
+members:
+  alice: {role: admin, id: 1}
+  sam: {id: 3}
+teams:
+  eng-a: {name: Eng A}
+  eng-b: {name: Eng B}
+  child:
+    name: Child
+    parent: eng-b
+    members: [sam]
+  ops:
+    name: Ops
+repositories:
+  app:
+    teams:
+      eng-a: write
+      ops: write
+    collaborators:
+      guest: admin
+      lee: read
+  infra:
+    teams:
+      eng-b: admin
+  shared:
+    teams:
+      eng-a: maintain
+      eng-b: maintain
+`
+	if err := os.WriteFile("hayward.yaml", []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	previewOut := runCLI(t, "--no-color", "--all")
+	previewJSON := runCLI(t, "--json")
+	rep := decodeJSONCLIReport(t, previewJSON)
+
+	if rep.EffectiveAccess.Summary.DefiniteAdminEscalations != 1 || rep.EffectiveAccess.Summary.KnownAdminPaths != 1 {
+		t.Fatalf("unexpected admin escalation counts: %+v\nchanges=%+v", rep.EffectiveAccess.Summary, rep.EffectiveAccess.Changes)
+	}
+
+	for _, want := range []string{
+		"guest: upgrades pull -> admin on app via direct [definite admin escalation]",
+		"sam: gains admin on infra via team:child (inherited from eng-b) [known admin path]",
+		"sam: loses known push on app (was team:child (inherited from eng-a))",
+		"sam: retains maintain on shared via team:child (inherited from eng-b) (was team:child (inherited from eng-a))",
+		"lee: downgrades push -> pull on app via direct (was team:ops)",
+		"lee: retains admin on other via direct (retained on conversion) (was team:ops)",
+	} {
+		if !strings.Contains(previewOut, want) {
+			t.Errorf("missing %q in:\n%s", want, previewOut)
+		}
+	}
+
+	applyJSON := runCLI(t, "--json", "--apply")
+	applied := decodeJSONCLIReport(t, applyJSON)
+	if !applied.OK || applied.Apply == nil || applied.Apply.Failed != 0 {
+		t.Fatalf("expected clean apply, got %+v", applied)
+	}
+
+	rerunJSON := runCLI(t, "--json", "--strict")
+	rerun := decodeJSONCLIReport(t, rerunJSON)
+	if !rerun.OK || rerun.EffectiveAccess.Summary.Total != 0 {
+		t.Fatalf("expected clean rerun with zero effective access changes, got %+v", rerun)
+	}
+}
