@@ -25,14 +25,14 @@ examples/worked/
 ### 1. Validate offline
 
 ```sh
-hayward --validate --config examples/worked/hayward.yaml
+hayward validate --config examples/worked/hayward.yaml
 # Valid configuration for acme
 ```
 
 ### 2. Preview drift (read-only)
 
 ```sh
-hayward --config examples/worked/hayward.yaml
+hayward plan --config examples/worked/hayward.yaml
 ```
 
 Sample output when onboarding `priya`, raising `product` on `web-app` from `write` (`push` in GitHub's API) to `maintain`, and removing `platform` from `audit-logs`:
@@ -53,7 +53,7 @@ SUMMARY
   Changes: 3 total (1 addition, 1 modification, 1 removal)
   Other: 1 undeclared
 
-Dry run. Use --apply to make changes.
+Dry run. Run hayward apply to make changes.
 ```
 
 Add `--all` to list undeclared items, and `--check-invitations` to inspect pending invitations across all active repositories.
@@ -63,19 +63,19 @@ Add `--all` to list undeclared items, and `--check-invitations` to inspect pendi
 Send only missing organisation invitations (checked against actual free seats and existing teams):
 
 ```sh
-hayward --config examples/worked/hayward.yaml --only-invites --apply
+hayward apply --config examples/worked/hayward.yaml --only-invites
 ```
 
 Change limits are an all-or-nothing guardrail, not a filter. Passing `--max-removals 0` refuses the whole apply above (without making any writes) because it includes one removal:
 
 ```sh
-hayward --config examples/worked/hayward.yaml --apply --max-changes 5 --max-removals 0
+hayward apply --config examples/worked/hayward.yaml --max-changes 5 --max-removals 0
 ```
 
 Once reviewed, apply with an explicit removal cap:
 
 ```sh
-hayward --config examples/worked/hayward.yaml --apply --max-changes 5 --max-removals 1
+hayward apply --config examples/worked/hayward.yaml --max-changes 5 --max-removals 1
 ```
 
 Until `priya` accepts their invitation, subsequent previews report them under `WAITING`:
@@ -90,13 +90,13 @@ WAITING (1)
 On pull requests, validate offline without secrets:
 
 ```sh
-hayward --validate --config examples/worked/hayward.yaml
+hayward validate --config examples/worked/hayward.yaml
 ```
 
-In trusted scheduled or default-branch workflows, run `--strict` with an organisation token so manual drift fails the job:
+In trusted scheduled or default-branch workflows, run `hayward plan --strict` with an organisation token so manual drift fails the job:
 
 ```sh
-hayward --config examples/worked/hayward.yaml --strict
+hayward plan --config examples/worked/hayward.yaml --strict
 ```
 
 ## Notes

@@ -15,7 +15,7 @@ Hayward stops with a visibility error when it observes:
 - **Unreadable collaborators:** `collaborators: null` (including missing or `null` responses while paginating repositories with more than 100 direct collaborators).
 - **Invalid pagination or wrong account type:** empty/repeated GraphQL cursors, repeated or cross-origin REST `Link: rel="next"` URLs, or a non-`Organization` response from `GET /orgs/{org}`.
 
-When GraphQL `permissionSources` is unavailable, ambiguous direct collaborator grants are kept as overall permissions: `--import` refuses to write YAML and previews block managed repositories.
+When GraphQL `permissionSources` is unavailable, ambiguous direct collaborator grants are kept as overall permissions: `hayward import` refuses to write YAML and previews block managed repositories.
 
 ## Known limitations
 
@@ -41,4 +41,4 @@ Hayward does not retry auth or permission failures. Common fixes:
 | `403` / `404` on `GET /orgs/{org}/invitations` | Not an org owner or missing org membership read | Classic: org owner + `read:org`. App/fine-grained: Org **Members: Read** |
 | `403` / `404` on `GET /orgs/{org}/organization-roles*` | Cannot read org roles (only called when opted in) | Classic: `admin:org`. App/fine-grained: Org **Custom organization roles: Read** |
 | `collaborators: null` or `403` on repo invitations | Missing repo collaborator/admin visibility | Classic: `repo` + repo admin or org owner. App/fine-grained: **All repositories** with **Metadata: Read** and **Administration: Read** |
-| `403` on `--apply` write endpoints | Token is read-only or missing write scope | Classic: `admin:org` and `repo`. App/fine-grained: **Read and write** on Org **Members** and/or Repo **Administration** |
+| `403` on `hayward apply` write endpoints | Token is read-only or missing write scope | Classic: `admin:org` and `repo`. App/fine-grained: **Read and write** on Org **Members** and/or Repo **Administration** |

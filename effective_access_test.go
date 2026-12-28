@@ -37,9 +37,9 @@ func TestCLIEffectiveAccessTeamsOnlyAdminExposure(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		compactText := runCLI(t, "--no-color")
-		fullText := runCLI(t, "--no-color", "--all")
-		previewJSON := runCLI(t, "--json")
+		compactText := runCLI(t, "plan", "--no-color")
+		fullText := runCLI(t, "plan", "--no-color", "--all")
+		previewJSON := runCLI(t, "plan", "--json")
 		preview := decodeJSONCLIReport(t, previewJSON)
 
 		if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
@@ -47,7 +47,7 @@ func TestCLIEffectiveAccessTeamsOnlyAdminExposure(t *testing.T) {
 		}
 
 		sim.resetLog()
-		applyJSON := runCLI(t, "--json", "--apply")
+		applyJSON := runCLI(t, "apply", "--json")
 		applied := decodeJSONCLIReport(t, applyJSON)
 		_, _, appliedWrites, roleReads, _, _ := sim.snapshotLogs()
 		if roleReads != 0 {
@@ -165,8 +165,8 @@ repositories:
 		t.Fatal(err)
 	}
 
-	previewOut := runCLI(t, "--no-color", "--all")
-	previewJSON := runCLI(t, "--json")
+	previewOut := runCLI(t, "plan", "--no-color", "--all")
+	previewJSON := runCLI(t, "plan", "--json")
 	rep := decodeJSONCLIReport(t, previewJSON)
 
 	if rep.EffectiveAccess.Summary.DefiniteAdminEscalations != 1 || rep.EffectiveAccess.Summary.KnownAdminPaths != 1 {
@@ -186,13 +186,13 @@ repositories:
 		}
 	}
 
-	applyJSON := runCLI(t, "--json", "--apply")
+	applyJSON := runCLI(t, "apply", "--json")
 	applied := decodeJSONCLIReport(t, applyJSON)
 	if !applied.OK || applied.Apply == nil || applied.Apply.Failed != 0 {
 		t.Fatalf("expected clean apply, got %+v", applied)
 	}
 
-	rerunJSON := runCLI(t, "--json", "--strict")
+	rerunJSON := runCLI(t, "plan", "--json", "--strict")
 	rerun := decodeJSONCLIReport(t, rerunJSON)
 	if !rerun.OK || rerun.EffectiveAccess.Summary.Total != 0 {
 		t.Fatalf("expected clean rerun with zero effective access changes, got %+v", rerun)
@@ -232,7 +232,7 @@ func TestCLIEffectiveAccessJoinWhileDetachingMaskedAdmin(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			textOut, _ := runCLIErr(t, "--no-color")
+			textOut, _ := runCLIErr(t, "plan", "--no-color")
 			if strings.Contains(textOut, "uncertain  ->") {
 				t.Fatalf("broken empty text in preview:\n%s", textOut)
 			}
@@ -246,7 +246,7 @@ func TestCLIEffectiveAccessJoinWhileDetachingMaskedAdmin(t *testing.T) {
 				}
 			}
 
-			raw, _ := runCLIErr(t, "--json", "--apply")
+			raw, _ := runCLIErr(t, "apply", "--json")
 			rep := decodeJSONCLIReport(t, raw)
 			if len(rep.Blocked) == 0 || rep.Apply.Attempted {
 				t.Fatal(raw)
@@ -276,18 +276,18 @@ func TestCLIReviewIDBindingAndMaxAdminExposures(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	preview := decodeJSONCLIReport(t, runCLI(t, "--json"))
+	preview := decodeJSONCLIReport(t, runCLI(t, "plan", "--json"))
 	sim.setTeamGrant("ops", "api", "admin")
-	raw, err := runCLIErr(t, "--json", "--apply", "--expect-review-id", preview.ReviewID)
+	raw, err := runCLIErr(t, "apply", "--json", "--expect-review-id", preview.ReviewID)
 	if !strings.Contains(err.Error(), "does not match expected") || decodeJSONCLIReport(t, raw).Apply.Attempted {
 		t.Fatalf("expected stale review refusal: %v\n%s", err, raw)
 	}
-	raw, _ = runCLIErr(t, "--json", "--apply", "--max-admin-exposures", "0")
+	raw, _ = runCLIErr(t, "apply", "--json", "--max-admin-exposures", "0")
 	if _, attempts, _, _, _, _ := sim.snapshotLogs(); len(attempts) != 0 || !decodeJSONCLIReport(t, raw).Limits.Exceeded {
 		t.Fatalf("expected both checks to stop before writes: %v\n%s", attempts, raw)
 	}
 	sim.setTeamGrant("ops", "api", "pull")
-	runCLI(t, "--apply", "--expect-review-id", preview.ReviewID, "--max-admin-exposures", "0")
+	runCLI(t, "apply", "--expect-review-id", preview.ReviewID, "--max-admin-exposures", "0")
 }
 
 func TestFailedDowngradeStopsJoinAndInvitation(t *testing.T) {
@@ -312,7 +312,7 @@ repositories: {api: {teams: {ops: read}}}
 	sim.failOnce(func(m, p string, _ []byte) bool {
 		return m == "PUT" && p == "/orgs/acme/teams/ops/repos/acme/api"
 	}, 403, nil, `{"message":"forbidden"}`)
-	runCLIErr(t, "--apply")
+	runCLIErr(t, "apply")
 	_, attempts, writes, _, _, _ := sim.snapshotLogs()
 	if len(attempts) != 2 || len(writes) != 1 || writes[0] != "PUT /orgs/acme/teams/other/memberships/alice" {
 		t.Fatalf("expected only the downgrade and independent join: %v", attempts)

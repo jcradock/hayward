@@ -33,11 +33,11 @@ func TestCLIVerifyDriftAndScope(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if out, err := runCLIErr(t, "--verify"); !strings.Contains(err.Error(), "--verify requires --apply") || out != "" {
-		t.Fatalf("--verify without --apply: err=%v out=%q", err, out)
+	if out, err := runCLIErr(t, "plan", "--verify"); !strings.Contains(err.Error(), "not defined: -verify") || out != "" {
+		t.Fatalf("plan --verify: err=%v out=%q", err, out)
 	}
 
-	raw, err := runCLIErr(t, "--apply", "--verify", "--json")
+	raw, err := runCLIErr(t, "apply", "--verify", "--json")
 	if !strings.Contains(err.Error(), "post-apply verification found 1 remaining change") {
 		t.Fatalf("unexpected verification error: %v\n%s", err, raw)
 	}
@@ -58,7 +58,7 @@ func TestCLIVerifyDriftAndScope(t *testing.T) {
 		}
 		return false
 	}, http.StatusForbidden, nil, `{"message":"forbidden"}`)
-	rawErr, err := runCLIErr(t, "--apply", "--verify", "--json")
+	rawErr, err := runCLIErr(t, "apply", "--verify", "--json")
 	if !strings.Contains(err.Error(), "post-apply verification failed") {
 		t.Fatalf("expected verification read failure, got %v", err)
 	}
@@ -71,7 +71,7 @@ func TestCLIVerifyDriftAndScope(t *testing.T) {
 	if err := os.WriteFile("hayward.yaml", []byte(partialCfg), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if text := runCLI(t, "--apply", "--verify", "--no-color"); !strings.Contains(text, "2 undeclared") {
+	if text := runCLI(t, "apply", "--verify", "--no-color"); !strings.Contains(text, "2 undeclared") {
 		t.Fatalf("expected preserved partial grants to pass verification:\n%s", text)
 	}
 
@@ -79,7 +79,7 @@ func TestCLIVerifyDriftAndScope(t *testing.T) {
 	if err := os.WriteFile("hayward.yaml", []byte(onlyInvCfg), 0600); err != nil {
 		t.Fatal(err)
 	}
-	rep = decodeJSONCLIReport(t, runCLI(t, "--apply", "--verify", "--only-invites", "--json"))
+	rep = decodeJSONCLIReport(t, runCLI(t, "apply", "--verify", "--only-invites", "--json"))
 	if !rep.OK || rep.Verification == nil || !rep.Verification.OK || len(rep.Verification.Waiting) != 1 || len(rep.Verification.Changes) != 0 {
 		t.Fatalf("expected waiting invite under --only-invites to pass: %+v", rep.Verification)
 	}
@@ -98,7 +98,7 @@ func TestVerifyRechecksCancelledInvitations(t *testing.T) {
 	if err := os.WriteFile("hayward.yaml", []byte(cfg), 0600); err != nil {
 		t.Fatal(err)
 	}
-	raw, _ := runCLIErr(t, "--apply", "--verify", "--json")
+	raw, _ := runCLIErr(t, "apply", "--verify", "--json")
 	v := decodeJSONCLIReport(t, raw).Verification
 	if v == nil || len(v.Changes) != 1 || v.Changes[0].Op != "cancel_repo_invitation" {
 		t.Fatal(raw)
@@ -131,7 +131,7 @@ func TestCLIVerifyOffboardingAndAudit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rep := decodeJSONCLIReport(t, runCLI(t, "--apply", "--verify", "--check-invitations", "--json"))
+	rep := decodeJSONCLIReport(t, runCLI(t, "apply", "--verify", "--check-invitations", "--json"))
 	if !rep.OK || rep.Verification == nil || !rep.Verification.OK || len(rep.Verification.Offboarding) != 2 {
 		t.Fatalf("expected clean offboarding verification: %+v", rep)
 	}
@@ -188,7 +188,7 @@ func TestCLIEnforceOffboarding(t *testing.T) {
 				t.Fatal(err)
 			}
 			var out strings.Builder
-			err := run(t.Context(), []string{"--apply", "--verify", "--enforce-offboarding", "--json"}, &out)
+			err := run(t.Context(), []string{"apply", "--verify", "--enforce-offboarding", "--json"}, &out)
 			rep := decodeJSONCLIReport(t, out.String())
 			lee := rep.Verification.Offboarding[0]
 			_, _, writes, _, _, _ := sim.snapshotLogs()

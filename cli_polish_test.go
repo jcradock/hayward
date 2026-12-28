@@ -59,15 +59,21 @@ func TestCLIVersionOfflineAndLdflags(t *testing.T) {
 	})
 
 	var out strings.Builder
-	if err := run(context.Background(), []string{"--version"}, &out); err != nil {
-		t.Fatalf("--version failed: %v", err)
-	}
-	if !strings.HasPrefix(out.String(), "hayward ") || !strings.Contains(out.String(), "commit ") {
-		t.Fatalf("unexpected --version output: %q", out.String())
+	for _, args := range [][]string{{"version"}, {"--version"}} {
+		out.Reset()
+		if err := run(context.Background(), args, &out); err != nil {
+			t.Fatalf("%v failed: %v", args, err)
+		}
+		if !strings.HasPrefix(out.String(), "hayward ") || !strings.Contains(out.String(), "commit ") {
+			t.Fatalf("unexpected %v output: %q", args, out.String())
+		}
 	}
 
 	for _, args := range [][]string{
+		{"version", "--json"},
+		{"version", "extra"},
 		{"--version", "--json"},
+		{"--version", "plan"},
 		{"--version", "--apply"},
 		{"--version", "--validate"},
 		{"--version", "--output", "out.yaml"},
@@ -75,7 +81,7 @@ func TestCLIVersionOfflineAndLdflags(t *testing.T) {
 	} {
 		out.Reset()
 		err := run(context.Background(), args, &out)
-		if err == nil || !strings.Contains(err.Error(), "--version cannot be combined with") || out.Len() != 0 {
+		if err == nil || out.Len() != 0 {
 			t.Fatalf("%v: err=%v, out=%q", args, err, out.String())
 		}
 	}
@@ -87,13 +93,15 @@ func TestVersionLdflagsBuild(t *testing.T) {
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build failed: %v\n%s", err, output)
 	}
-	out, err := exec.Command(bin, "--version").CombinedOutput()
-	if err != nil {
-		t.Fatalf("hayward --version failed: %v\n%s", err, out)
-	}
-	text := string(out)
-	if !strings.Contains(text, "hayward v9.8.7 (commit cafe1234,") {
-		t.Fatalf("expected ldflags version/commit in %q", text)
+	for _, arg := range []string{"version", "--version"} {
+		out, err := exec.Command(bin, arg).CombinedOutput()
+		if err != nil {
+			t.Fatalf("hayward %s failed: %v\n%s", arg, err, out)
+		}
+		text := string(out)
+		if !strings.Contains(text, "hayward v9.8.7 (commit cafe1234,") {
+			t.Fatalf("expected ldflags version/commit in %q", text)
+		}
 	}
 }
 
@@ -164,28 +172,24 @@ func TestCLIJSONPreviewApplyAndErrors(t *testing.T) {
 		return rep
 	}
 
-	// Incompatible flags with --json fail cleanly with empty stdout.
-	for _, tc := range []struct {
-		args []string
-		want string
-	}{
-		{[]string{"--json", "--validate"}, "--json cannot be combined with --validate"},
-		{[]string{"--json", "--import", "--org", "acme"}, "--import cannot be combined with --json"},
-		{[]string{"--json", "--import"}, "--import cannot be combined with --json"},
-		{[]string{"--json", "--version"}, "--version cannot be combined with --json"},
-		{[]string{"--json", "--apply", "--strict"}, "incompatible flags"},
+	for _, args := range [][]string{
+		{"validate", "--json"},
+		{"import", "--json", "--org", "acme"},
+		{"import", "--json"},
+		{"version", "--json"},
+		{"apply", "--json", "--strict"},
+		{"--json"},
 	} {
 		var out strings.Builder
-		err := run(context.Background(), tc.args, &out)
-		if err == nil || !strings.Contains(err.Error(), tc.want) || out.Len() != 0 {
-			t.Fatalf("%v: err=%v, out=%q", tc.args, err, out.String())
+		err := run(context.Background(), args, &out)
+		if err == nil || out.Len() != 0 {
+			t.Fatalf("%v: err=%v, out=%q", args, err, out.String())
 		}
 	}
 
-	// Preview --json succeeds with clean stdout and zero writes.
 	var out strings.Builder
-	if err := run(context.Background(), []string{"--json", "--no-color"}, &out); err != nil {
-		t.Fatalf("preview --json failed: %v\n%s", err, out.String())
+	if err := run(context.Background(), []string{"plan", "--json", "--no-color"}, &out); err != nil {
+		t.Fatalf("plan --json failed: %v\n%s", err, out.String())
 	}
 	if writes != 0 {
 		t.Fatalf("preview wrote %d times", writes)
@@ -198,19 +202,17 @@ func TestCLIJSONPreviewApplyAndErrors(t *testing.T) {
 		t.Fatalf("unexpected preview changes: %+v", rep)
 	}
 
-	// Strict preview --json returns error AND writes valid JSON with ok:false.
 	out.Reset()
-	if err := run(context.Background(), []string{"--json", "--strict"}, &out); err == nil {
-		t.Fatal("expected --strict --json to fail on drift")
+	if err := run(context.Background(), []string{"plan", "--json", "--strict"}, &out); err == nil {
+		t.Fatal("expected plan --strict --json to fail on drift")
 	}
 	rep = decode(t, out.String())
 	if rep.OK || !rep.Strict || rep.Error == "" || writes != 0 {
 		t.Fatalf("unexpected strict preview report: %+v, writes=%d", rep, writes)
 	}
 
-	// Exceeded limits on --apply --json makes zero writes and reports skipped apply.
 	out.Reset()
-	if err := run(context.Background(), []string{"--json", "--apply", "--max-changes", "0"}, &out); err == nil {
+	if err := run(context.Background(), []string{"apply", "--json", "--max-changes", "0"}, &out); err == nil {
 		t.Fatal("expected limit failure")
 	}
 	if writes != 0 {
@@ -221,10 +223,9 @@ func TestCLIJSONPreviewApplyAndErrors(t *testing.T) {
 		t.Fatalf("unexpected limit-exceeded apply report: %+v", rep)
 	}
 
-	// Failed apply --json reports failed change cleanly.
 	failCreate = true
 	out.Reset()
-	if err := run(context.Background(), []string{"--json", "--apply"}, &out); err == nil {
+	if err := run(context.Background(), []string{"apply", "--json"}, &out); err == nil {
 		t.Fatal("expected apply failure")
 	}
 	rep = decode(t, out.String())
@@ -233,9 +234,8 @@ func TestCLIJSONPreviewApplyAndErrors(t *testing.T) {
 	}
 	failCreate = false
 
-	// Successful apply --json performs write and emits clean JSON.
 	out.Reset()
-	if err := run(context.Background(), []string{"--json", "--apply"}, &out); err != nil {
+	if err := run(context.Background(), []string{"apply", "--json"}, &out); err != nil {
 		t.Fatalf("apply --json failed: %v\n%s", err, out.String())
 	}
 	rep = decode(t, out.String())
@@ -243,10 +243,9 @@ func TestCLIJSONPreviewApplyAndErrors(t *testing.T) {
 		t.Fatalf("unexpected apply report: %+v", rep)
 	}
 
-	// Second apply --json is in sync and makes no further writes.
 	beforeWrites := writes
 	out.Reset()
-	if err := run(context.Background(), []string{"--json", "--apply"}, &out); err != nil {
+	if err := run(context.Background(), []string{"apply", "--json"}, &out); err != nil {
 		t.Fatalf("in-sync apply --json failed: %v\n%s", err, out.String())
 	}
 	if writes != beforeWrites {
@@ -257,13 +256,12 @@ func TestCLIJSONPreviewApplyAndErrors(t *testing.T) {
 		t.Fatalf("unexpected in-sync apply report: %+v", rep)
 	}
 
-	// Blocked plan on --apply --json makes zero writes and reports blocked findings.
 	if err := os.WriteFile("blocked.yaml", []byte("version: 1\norganization: acme\nmembers:\n  alice: {role: admin}\nteams:\n  core: {name: Core}\n  extra: {name: Extra}\nrepositories:\n  missing-repo: {}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	beforeWrites = writes
 	out.Reset()
-	if err := run(context.Background(), []string{"--config", "blocked.yaml", "--json", "--apply"}, &out); err == nil {
+	if err := run(context.Background(), []string{"apply", "--config", "blocked.yaml", "--json"}, &out); err == nil {
 		t.Fatal("expected blocked apply --json to fail")
 	}
 	if writes != beforeWrites {
@@ -305,7 +303,7 @@ func TestCLINoColorAndSummary(t *testing.T) {
 	})
 
 	var out strings.Builder
-	if err := run(context.Background(), []string{"--no-color"}, &out); err != nil {
+	if err := run(context.Background(), []string{"plan", "--no-color"}, &out); err != nil {
 		t.Fatalf("preview failed: %v", err)
 	}
 	text := out.String()
@@ -317,7 +315,7 @@ func TestCLINoColorAndSummary(t *testing.T) {
 		"SUMMARY",
 		"Changes: 1 total (0 additions, 0 modifications, 1 removal; 1 risky)",
 		"Review the 1 risky change marked [risky: ...] before applying.",
-		"Dry run. Use --apply to make changes.",
+		"Dry run. Run hayward apply to make changes.",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("missing %q in:\n%s", want, text)
