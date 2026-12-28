@@ -45,7 +45,7 @@ git fetch origin main --tags
 ./script/verify-release v0.1.0-rc.3
 ```
 
-The verifier checks GitHub's tag signature, confirms the commit is on `origin/main`, downloads the five archives and `checksums.txt`, checks SHA-256 digests, rebuilds independently in a temporary clone, compares all five archives, and smoke-tests `--version` and the offline examples. Review the notes in GitHub and publish the draft only after verification passes.
+The verifier checks GitHub's tag signature, confirms the commit is on `origin/main`, downloads the five archives and `checksums.txt`, checks SHA-256 digests, rebuilds independently in a temporary clone, compares all five archives, and smoke-tests `version`, `--version`, and `validate` on the offline examples. Review the notes in GitHub and publish the draft only after verification passes.
 
 ## Recovery
 

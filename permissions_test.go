@@ -27,7 +27,7 @@ func TestLeastPrivilegeCLI(t *testing.T) {
 	var paginated bool
 	http.DefaultTransport = checkedTransport(t, func(r *http.Request) (*http.Response, error) {
 		deny := func(reason string) (*http.Response, error) {
-			t.Errorf("%s permission regression: %s (%s %s). Keep default reads within read:org + repo and gate writes behind --apply.", mode, reason, r.Method, r.URL.Path)
+			t.Errorf("%s permission regression: %s (%s %s). Keep default reads within read:org + repo and gate writes behind hayward apply.", mode, reason, r.Method, r.URL.Path)
 			return &http.Response{StatusCode: 403, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{}"))}, nil
 		}
 		if mode == "validate" {
@@ -77,7 +77,7 @@ func TestLeastPrivilegeCLI(t *testing.T) {
 	})
 	mode = "import"
 	var importOut strings.Builder
-	if err := run(t.Context(), []string{"--import", "--org", "acme"}, &importOut); err != nil {
+	if err := run(t.Context(), []string{"import", "--org", "acme"}, &importOut); err != nil {
 		t.Fatal(err)
 	}
 	export, err := os.ReadFile("hayward.yaml")
@@ -88,17 +88,17 @@ func TestLeastPrivilegeCLI(t *testing.T) {
 		t.Fatalf("incomplete import: %s", string(export))
 	}
 	mode = "validate"
-	if err := run(t.Context(), []string{"--validate"}, io.Discard); err != nil {
+	if err := run(t.Context(), []string{"validate"}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	mode = "strict preview"
-	if err := run(t.Context(), []string{"--strict", "--check-invitations"}, io.Discard); err != nil {
+	if err := run(t.Context(), []string{"plan", "--strict", "--check-invitations"}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	mode = "preview with drift"
 	drift = true
 	var preview strings.Builder
-	if err := run(t.Context(), nil, &preview); err != nil || !strings.Contains(preview.String(), "remove unexpected") || !paginated {
+	if err := run(t.Context(), []string{"plan"}, &preview); err != nil || !strings.Contains(preview.String(), "remove unexpected") || !paginated {
 		t.Fatalf("expected a proposed removal and paginated repo read, got err=%v paginated=%v out=%s", err, paginated, preview.String())
 	}
 	mode = "audit"

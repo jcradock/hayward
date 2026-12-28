@@ -74,7 +74,18 @@ runs:
         echo "report=$report" >> "$GITHUB_OUTPUT"
         go build -C "$ACTION_PATH" -o "$RUNNER_TEMP/hayward" .
 
-        arguments=(--only-invites="$ONLY_INVITES" --config "$CONFIG" --check-invitations="$CHECK_INVITATIONS")
+        if [ "$APPLY" = true ]; then
+          arguments=(apply --verify="$VERIFY")
+          if [ "$ENFORCE_OFFBOARDING" = true ]; then
+            arguments+=(--enforce-offboarding)
+          fi
+          if [ -n "$EXPECT_REVIEW_ID" ]; then
+            arguments+=(--expect-review-id "$EXPECT_REVIEW_ID")
+          fi
+        else
+          arguments=(plan --strict="$STRICT")
+        fi
+        arguments+=(--only-invites="$ONLY_INVITES" --config "$CONFIG" --check-invitations="$CHECK_INVITATIONS")
         if [ -n "$MAX_CHANGES" ]; then
           arguments+=(--max-changes "$MAX_CHANGES")
         fi
@@ -83,17 +94,6 @@ runs:
         fi
         if [ -n "$MAX_ADMIN_EXPOSURES" ]; then
           arguments+=(--max-admin-exposures "$MAX_ADMIN_EXPOSURES")
-        fi
-        if [ "$APPLY" = true ]; then
-          arguments+=(--apply --verify="$VERIFY")
-          if [ "$ENFORCE_OFFBOARDING" = true ]; then
-            arguments+=(--enforce-offboarding)
-          fi
-          if [ -n "$EXPECT_REVIEW_ID" ]; then
-            arguments+=(--expect-review-id "$EXPECT_REVIEW_ID")
-          fi
-        else
-          arguments+=(--strict="$STRICT")
         fi
 
         code=0

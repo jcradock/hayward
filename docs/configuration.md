@@ -6,12 +6,12 @@ Import, preview, and apply all start by reading the organisation's members, team
 
 ### GitHub CLI and classic personal access tokens
 
-Start with an organisation owner's account and the `read:org` and `repo` [OAuth scopes](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps) (check with `gh auth status`). Although `repo` includes write access, Hayward writes to GitHub only with `--apply`.
+Start with an organisation owner's account and the `read:org` and `repo` [OAuth scopes](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps) (check with `gh auth status`). Although `repo` includes write access, Hayward writes to GitHub only when you run `hayward apply`.
 
 Two features can require the broader `admin:org` scope:
 
-- **Organisation role assignments** (opt-in): use `hayward --import --org acme --include-roles` to export them. Preview and apply read roles only when the configuration manages `org_roles` or `org_role`. Ordinary `member` and `admin` membership roles are always managed without it.
-- **Direct collaborator levels:** Hayward uses GraphQL `permissionSources` when available to separate direct grants from inherited team access. If a direct grant cannot be verified, `--import` stops without writing YAML and previews block the managed repository rather than guessing.
+- **Organisation role assignments** (opt-in): use `hayward import --org acme --include-roles` to export them. Plan and apply read roles only when the configuration manages `org_roles` or `org_role`. Ordinary `member` and `admin` membership roles are always managed without it.
+- **Direct collaborator levels:** Hayward uses GraphQL `permissionSources` when available to separate direct grants from inherited team access. If a direct grant cannot be verified, `hayward import` stops without writing YAML and previews block the managed repository rather than guessing.
 
 If you need `admin:org` with the GitHub CLI, run `gh auth refresh --hostname github.com --scopes admin:org` (this persists in your stored CLI credentials).
 
@@ -109,7 +109,7 @@ Omitted repositories still follow the global policy. Under global `authoritative
 
 Global `management.repositories: unmanaged` rejects local `partial` or `authoritative` overrides. Membership and team changes can still affect access on any repository.
 
-Hayward has no separate baseline or allowlist file. Import into a separate file (`hayward --import --org <org> --output export.yaml`) and review the preview before adopting or upgrading.
+Hayward has no separate baseline or allowlist file. Import into a separate file (`hayward import --org <org> --output export.yaml`) and review the preview before adopting or upgrading.
 
 ## Change limits and operational limits
 
@@ -134,4 +134,4 @@ See [action.yml](../action.yml) for all inputs and outputs. The action appends t
 
 - Enable `apply: true` only in trusted workflows running the reviewed default branch. When `apply: true`, the action enables post-apply verification (`--verify`) by default; set `verify: false` to opt out (`verify` is ignored on previews).
 - Keep `concurrency.cancel-in-progress: false` per organisation so overlapping runs do not interrupt an apply mid-flight.
-- Keep privileged tokens out of untrusted pull request workflows (forked PRs or `pull_request_target`). Run `hayward --validate` offline on pull requests instead.
+- Keep privileged tokens out of untrusted pull request workflows (forked PRs or `pull_request_target`). Run `hayward validate` offline on pull requests instead.

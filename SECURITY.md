@@ -29,11 +29,11 @@ vulnerability report.
 Hayward manages privileged GitHub organisation access. The following areas are
 in scope for security reports:
 
-- **Write gating and guardrails:** Any GitHub write occurring without `--apply`
+- **Write gating and guardrails:** Any GitHub write occurring outside `hayward apply`
   (or `apply: true` in `action.yml`), bypassing `--max-changes` or
   `--max-removals`, or proceeding past blocked changes.
 - **Least-privilege API access:** Unexpected network destinations, endpoints or
-  required scopes during offline validation (`--validate`), import or preview.
+  required scopes during offline validation (`hayward validate`), import, plan or audit.
 - **Configuration loading:** Path traversal or file reads outside the main
   configuration directory via `include`, or YAML validation bypasses.
 - **Credential handling:** Token disclosure in CLI output, error messages,

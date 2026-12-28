@@ -1,7 +1,7 @@
 # Hayward
 
 Manage GitHub organisation members, teams, and repository access from YAML.
-Hayward compares your configuration against GitHub, previews changes by default, and writes only when you pass `--apply`.
+Hayward previews changes with `hayward plan` and writes to GitHub only when you run `hayward apply`.
 
 ![Hayward demo](docs/demo.gif)
 
@@ -22,11 +22,11 @@ Export a `GITHUB_TOKEN` with `read:org` and `repo` scopes (start with an organis
 ```sh
 export GITHUB_TOKEN="$(gh auth token --hostname github.com)"
 
-hayward --import --org acme  # Export existing access into hayward.yaml
-hayward --validate           # Check syntax offline (no token needed)
-hayward                      # Preview drift (read-only)
-hayward --apply --verify     # Apply changes and verify managed state
-hayward audit --user alice   # Inspect one user's observed access (read-only)
+hayward import --org acme   # Export existing access into hayward.yaml
+hayward validate            # Check syntax offline (no token needed)
+hayward plan                # Preview drift (read-only)
+hayward apply --verify      # Apply changes and verify managed state
+hayward audit --user alice  # Inspect one user's observed access (read-only)
 ```
 
 Import writes to `hayward.yaml` by default (use `--output path/to/file.yaml` to choose another path, or `--output -` for stdout) and refuses to overwrite an existing file.
@@ -69,7 +69,7 @@ See [examples/hayward.yaml](examples/hayward.yaml) for a minimal starter and [ex
 
 ## GitHub Actions
 
-Use Hayward in a trusted workflow (such as a schedule or default-branch push) to check for access drift. Pass an organisation-authorised token through `token` and pin the action to a reviewed commit SHA. On untrusted pull requests, run `hayward --validate` offline without secrets.
+Use Hayward in a trusted workflow (such as a schedule or default-branch push) to check for access drift. Pass an organisation-authorised token through `token` and pin the action to a reviewed commit SHA. On untrusted pull requests, run `hayward validate` offline without secrets.
 
 ```yaml
 name: Access drift check

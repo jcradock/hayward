@@ -106,11 +106,12 @@ def smoke_test(folder, tag, commit, src, env):
         require(entry.isfile() and entry.mode & 0o111, "Expected executable hayward")
         binary.write_bytes(archive.extractfile(entry).read())
     binary.chmod(0o700)
-    version = output(binary, "--version", env=env)
+    version = output(binary, "version", env=env)
     require(version.startswith(f"hayward {tag[1:]} (commit {commit},"), "Wrong binary version or commit")
+    require(output(binary, "--version", env=env) == version, "Mismatch between version and --version")
     print(version)
     for example in ("examples/hayward.yaml", "examples/worked/hayward.yaml"):
-        output(binary, "--validate", "--config", example, cwd=src, env=env)
+        output(binary, "validate", "--config", example, cwd=src, env=env)
 
 
 def main():
