@@ -23,6 +23,7 @@ type reconcileOptions struct {
 	verify             bool
 	enforceOffboarding bool
 	limits             access.Limits
+	maxAdminExposures  int
 	expectedReviewID   string
 	maxWait            time.Duration
 	all                bool
@@ -30,59 +31,29 @@ type reconcileOptions struct {
 	noColor            bool
 }
 
-type reconcileFlags struct {
-	configPath        *string
-	onlyInvites       *bool
-	checkInvitations  *bool
-	maxChanges        *int
-	maxRemovals       *int
-	maxAdminExposures *int
-	maxWait           *time.Duration
-	all               *bool
-	jsonOut           *bool
-	noColor           *bool
+func (opts *reconcileOptions) registerFlags(flags *flag.FlagSet, jsonHelp string) {
+	flags.StringVar(&opts.configPath, "config", "hayward.yaml", "configuration file")
+	flags.BoolVar(&opts.onlyInvites, "only-invites", false, "limit changes to organisation invitations")
+	flags.BoolVar(&opts.checkInvitations, "check-invitations", false, "check every active repository for pending invitations")
+	flags.IntVar(&opts.limits.Changes, "max-changes", 25, "maximum total changes per run")
+	flags.IntVar(&opts.limits.Removals, "max-removals", 10, "maximum removals per run")
+	flags.IntVar(&opts.maxAdminExposures, "max-admin-exposures", -1, "maximum planned new admin paths including pending and possible (unset by default)")
+	flags.DurationVar(&opts.maxWait, "max-wait", 10*time.Minute, "total rate limit wait")
+	flags.BoolVar(&opts.all, "all", false, "show full details for effective access and undeclared items")
+	flags.BoolVar(&opts.jsonOut, "json", false, jsonHelp)
+	flags.BoolVar(&opts.noColor, "no-color", false, "disable ANSI colour output")
 }
 
-func registerReconcileFlags(flags *flag.FlagSet, jsonHelp string) reconcileFlags {
-	return reconcileFlags{
-		configPath:        flags.String("config", "hayward.yaml", "configuration file"),
-		onlyInvites:       flags.Bool("only-invites", false, "limit changes to organisation invitations"),
-		checkInvitations:  flags.Bool("check-invitations", false, "check every active repository for pending invitations"),
-		maxChanges:        flags.Int("max-changes", 25, "maximum total changes per run"),
-		maxRemovals:       flags.Int("max-removals", 10, "maximum removals per run"),
-		maxAdminExposures: flags.Int("max-admin-exposures", -1, "maximum planned new admin paths including pending and possible (unset by default)"),
-		maxWait:           flags.Duration("max-wait", 10*time.Minute, "total rate limit wait"),
-		all:               flags.Bool("all", false, "show full details for effective access and undeclared items"),
-		jsonOut:           flags.Bool("json", false, jsonHelp),
-		noColor:           flags.Bool("no-color", false, "disable ANSI colour output"),
-	}
-}
-
-func (f reconcileFlags) toOptions(flags *flag.FlagSet) (reconcileOptions, error) {
-	maxAdminSet := false
+func (opts *reconcileOptions) validateLimits(flags *flag.FlagSet) error {
 	flags.Visit(func(fl *flag.Flag) {
 		if fl.Name == "max-admin-exposures" {
-			maxAdminSet = true
+			opts.limits.MaxAdminExposures = &opts.maxAdminExposures
 		}
 	})
-	if *f.maxChanges < 0 || *f.maxRemovals < 0 || *f.maxWait < 0 || (maxAdminSet && *f.maxAdminExposures < 0) {
-		return reconcileOptions{}, errors.New("limits cannot be negative")
+	if opts.limits.Changes < 0 || opts.limits.Removals < 0 || opts.maxWait < 0 || (opts.limits.MaxAdminExposures != nil && opts.maxAdminExposures < 0) {
+		return errors.New("limits cannot be negative")
 	}
-	limits := access.Limits{Changes: *f.maxChanges, Removals: *f.maxRemovals}
-	if maxAdminSet {
-		val := *f.maxAdminExposures
-		limits.MaxAdminExposures = &val
-	}
-	return reconcileOptions{
-		configPath:       *f.configPath,
-		onlyInvites:      *f.onlyInvites,
-		checkInvitations: *f.checkInvitations,
-		limits:           limits,
-		maxWait:          *f.maxWait,
-		all:              *f.all,
-		jsonOut:          *f.jsonOut,
-		noColor:          *f.noColor,
-	}, nil
+	return nil
 }
 
 func runReconcile(ctx context.Context, opts reconcileOptions, out io.Writer) error {

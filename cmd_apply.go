@@ -15,7 +15,8 @@ func runApply(ctx context.Context, args []string, out io.Writer) error {
 		fmt.Fprintln(flags.Output(), "Usage: hayward apply [flags]\n\nApply planned GitHub access changes using GITHUB_TOKEN.\n\nFlags:")
 		flags.PrintDefaults()
 	}
-	common := registerReconcileFlags(flags, "write apply output as JSON")
+	var opts reconcileOptions
+	opts.registerFlags(flags, "write apply output as JSON")
 	verify := flags.Bool("verify", false, "re-read GitHub after applying to verify managed state")
 	enforceOffboarding := flags.Bool("enforce-offboarding", false, "fail verification if a removed or converted user retains unexpected access or unverifiable visibility")
 	expectReviewID := flags.String("expect-review-id", "", "require the fresh plan review_id to match before applying")
@@ -23,8 +24,7 @@ func runApply(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil || help {
 		return err
 	}
-	opts, err := common.toOptions(flags)
-	if err != nil {
+	if err := opts.validateLimits(flags); err != nil {
 		return err
 	}
 	expectReviewSet := false
