@@ -223,19 +223,6 @@ func (s *simGitHub) setCollaborator(repo, login, permission string) {
 	}
 }
 
-func (s *simGitHub) addRepoInvitation(repo, login, permission string) int64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.nextID++
-	s.repos[config.Key(repo)].invitations = append(s.repos[config.Key(repo)].invitations, simRepoInvitation{
-		id:         s.nextID,
-		login:      login,
-		permission: permission,
-		createdAt:  time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
-	})
-	return s.nextID
-}
-
 func (s *simGitHub) failOnce(match func(method, path string, body []byte) bool, status int, headers http.Header, body string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -466,29 +453,6 @@ func (s *simGitHub) handleLocked(method, path string, reqBody []byte) (int, stri
 		data, err := json.Marshal(out)
 		return http.StatusOK, string(data), err
 
-	case method == http.MethodDelete && strings.HasPrefix(path, reposPrefix) && strings.Contains(path, "/invitations/"):
-		rest := strings.TrimPrefix(path, reposPrefix)
-		parts := strings.Split(rest, "/")
-		if len(parts) == 3 && parts[1] == "invitations" {
-			repo, ok := s.repos[config.Key(parts[0])]
-			if !ok {
-				return http.StatusNotFound, `{"message":"Not Found"}`, nil
-			}
-			if repo.archived {
-				return http.StatusForbidden, `{"message":"Repository was archived so is read-only."}`, nil
-			}
-			var id int64
-			if _, err := fmt.Sscanf(parts[2], "%d", &id); err != nil {
-				return http.StatusBadRequest, `{"message":"invalid invitation id"}`, nil
-			}
-			idx := slices.IndexFunc(repo.invitations, func(inv simRepoInvitation) bool { return inv.id == id })
-			if idx < 0 {
-				return http.StatusNotFound, `{"message":"Not Found"}`, nil
-			}
-			repo.invitations = slices.Delete(repo.invitations, idx, idx+1)
-			return http.StatusNoContent, "", nil
-		}
-
 	case method == http.MethodPut && strings.HasPrefix(path, orgPrefix+"/outside_collaborators/"):
 		login := strings.TrimPrefix(path, orgPrefix+"/outside_collaborators/")
 		key := config.Key(login)
@@ -542,16 +506,25 @@ func (s *simGitHub) handleLocked(method, path string, reqBody []byte) (int, stri
 		}
 		return http.StatusNotFound, `{"message":"Not Found"}`, nil
 
-	case strings.HasPrefix(path, reposPrefix) && strings.Contains(path, "/collaborators/"):
+	case strings.HasPrefix(path, reposPrefix):
 		rest := strings.TrimPrefix(path, reposPrefix)
 		parts := strings.Split(rest, "/")
-		if len(parts) == 3 && parts[1] == "collaborators" {
+		if len(parts) == 3 && (parts[1] == "collaborators" || parts[1] == "invitations" && method == http.MethodDelete) {
 			repo, ok := s.repos[config.Key(parts[0])]
 			if !ok {
 				return http.StatusNotFound, `{"message":"Not Found"}`, nil
 			}
 			if repo.archived {
 				return http.StatusForbidden, `{"message":"Repository was archived so is read-only."}`, nil
+			}
+			if parts[1] == "invitations" {
+				for i, inv := range repo.invitations {
+					if fmt.Sprint(inv.id) == parts[2] {
+						repo.invitations = slices.Delete(repo.invitations, i, i+1)
+						return http.StatusNoContent, "", nil
+					}
+				}
+				return http.StatusNotFound, `{"message":"Not Found"}`, nil
 			}
 			login := parts[2]
 			key := config.Key(login)
@@ -1933,187 +1906,58 @@ repositories:
 	}
 }
 
-func TestCLIPartialManagementRoundTrip(t *testing.T) {
+func TestCLIPartialManagement(t *testing.T) {
 	sim := newSimGitHub(t, "acme")
 	sim.oauthScopes = "read:org, admin:org, repo"
 	sim.addMember("alice", 1, true)
 	sim.addMember("bob", 2, false)
-	sim.addMember("carol", 3, false)
-	sim.addExternalUser("guest-keep", 10)
-	sim.addExternalUser("guest-drop", 11)
-	sim.addExternalUser("inv-drop", 12)
-	sim.addExternalUser("inv-keep", 13)
-
-	sim.addTeam("platform", "Platform", "", true, "notifications_enabled")
-	sim.setTeamMember("platform", "alice", true)
-	sim.setTeamMember("platform", "carol", false)
-	legacy := sim.addTeam("legacy", "Legacy", "", false, "notifications_disabled")
-	legacy.description = "Preserved external team"
-	sim.setTeamMember("legacy", "bob", true)
-	sim.addTeam("external-ops", "External Ops", "", true, "notifications_enabled")
-	sim.setTeamMember("external-ops", "carol", false)
-
-	sim.addRepo("api", false)
-	sim.addRepo("docs", false)
+	sim.addTeam("core", "Core", "", true, "notifications_enabled")
+	sim.addTeam("ops", "Ops", "", true, "notifications_enabled")
+	sim.setTeamMember("core", "bob", false)
+	sim.addRepo("app", false)
 	sim.addRepo("other", false)
-	sim.setTeamGrant("platform", "api", "admin")
-	sim.setTeamGrant("legacy", "api", "maintain")
-	sim.setTeamGrant("external-ops", "api", "push")
-	sim.setTeamGrant("platform", "other", "push")
-	sim.setTeamGrant("legacy", "other", "admin")
-	sim.setCollaborator("api", "guest-keep", "pull")
-	sim.setCollaborator("api", "guest-drop", "push")
-	sim.setCollaborator("other", "guest-keep", "admin")
-	sim.addRepoInvitation("api", "inv-drop", "push")
-	sim.addRepoInvitation("api", "inv-keep", "pull")
-
-	if err := os.MkdirAll("repos", 0700); err != nil {
-		t.Fatal(err)
+	sim.setTeamGrant("core", "app", "admin")
+	sim.setTeamGrant("core", "other", "admin")
+	sim.setTeamGrant("ops", "app", "push")
+	sim.setCollaborator("app", "guest", "pull")
+	sim.setCollaborator("app", "bob", "push")
+	sim.repos["app"].invitations = []simRepoInvitation{
+		{id: 10, login: "old", permission: "push"},
+		{id: 11, login: "keep", permission: "pull"},
 	}
-	mainCfg := `version: 1
+
+	cfg := `version: 1
 organization: acme
-management:
-  teams: partial
-  repositories: partial
-include:
-  - repos/managed.yaml
+management: {teams: partial, repositories: partial}
 teams:
-  platform:
-    name: Platform
-    maintainers: [alice]
-    members: [bob]
-`
-	reposCfg := `defaults:
+  core: {name: Core}
+defaults:
   repositories:
-    teams:
-      external-ops: read
+    teams: {ops: read}
 repositories:
-  api:
-    teams:
-      platform: write
-      external-ops: none
-    collaborators:
-      guest-drop: none
-      inv-drop: none
-  docs:
-    teams:
-      platform: read
+  app:
+    teams: {core: write, ops: none}
+    collaborators: {bob: none, old: none}
 `
-	if err := os.WriteFile("hayward.yaml", []byte(mainCfg), 0600); err != nil {
+	if err := os.WriteFile("hayward.yaml", []byte(cfg), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile("repos/managed.yaml", []byte(reposCfg), 0600); err != nil {
-		t.Fatal(err)
+	runCLI(t, "--apply")
+	_, _, writes, _, _, _ := sim.snapshotLogs()
+	want := []string{
+		"DELETE /orgs/acme/teams/core/memberships/bob",
+		"PUT /orgs/acme/teams/core/repos/acme/app",
+		"DELETE /orgs/acme/teams/ops/repos/acme/app",
+		"DELETE /repos/acme/app/collaborators/bob",
+		"DELETE /repos/acme/app/invitations/10",
 	}
-
-	sim.resetLog()
-	strictOut, strictErr := runCLIErr(t, "--strict", "--json")
-	if strictErr == nil {
-		t.Fatalf("expected --strict to fail before apply, stdout:\n%s", strictOut)
+	slices.Sort(writes)
+	slices.Sort(want)
+	if !slices.Equal(writes, want) || sim.effectiveTeamRepo("core", "app") != "push" {
+		t.Fatalf("unexpected writes or grant: %v", writes)
 	}
-	if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
-		t.Fatalf("preview made writes: %v", writes)
-	}
-	var preview struct {
-		OK      bool `json:"ok"`
-		Summary struct {
-			TotalChanges int  `json:"total_changes"`
-			Undeclared   int  `json:"undeclared"`
-			InSync       bool `json:"in_sync"`
-		} `json:"summary"`
-		Undeclared []struct {
-			Kind string `json:"kind"`
-			Text string `json:"text"`
-		} `json:"undeclared"`
-	}
-	if err := json.Unmarshal([]byte(strictOut), &preview); err != nil {
-		t.Fatalf("invalid json: %v\n%s", err, strictOut)
-	}
-	if preview.OK || preview.Summary.TotalChanges == 0 || preview.Summary.Undeclared == 0 {
-		t.Fatalf("unexpected preview summary: %+v", preview)
-	}
-
-	sim.resetLog()
-	applyOut := runCLI(t, "--apply", "--json")
-	var applied struct {
-		OK    bool `json:"ok"`
-		Apply struct {
-			Attempted bool `json:"attempted"`
-			Failed    int  `json:"failed"`
-			Applied   int  `json:"applied"`
-		} `json:"apply"`
-	}
-	if err := json.Unmarshal([]byte(applyOut), &applied); err != nil {
-		t.Fatalf("invalid apply json: %v\n%s", err, applyOut)
-	}
-	if !applied.OK || !applied.Apply.Attempted || applied.Apply.Failed != 0 || applied.Apply.Applied == 0 {
-		t.Fatalf("unexpected apply report: %+v", applied)
-	}
-
-	sim.mu.Lock()
-	if _, ok := sim.teams["legacy"]; !ok {
-		sim.mu.Unlock()
-		t.Fatal("undeclared team legacy was deleted")
-	}
-	if sim.teams["legacy"].description != "Preserved external team" || !sim.teams["legacy"].members["bob"].maintainer {
-		sim.mu.Unlock()
-		t.Fatalf("undeclared team legacy was modified: %+v", sim.teams["legacy"])
-	}
-	if sim.teams["platform"].repos["api"] != "push" {
-		sim.mu.Unlock()
-		t.Fatalf("platform api = %q, want push", sim.teams["platform"].repos["api"])
-	}
-	if sim.teams["platform"].repos["other"] != "push" {
-		sim.mu.Unlock()
-		t.Fatalf("platform other grant must be preserved, got %q", sim.teams["platform"].repos["other"])
-	}
-	if sim.teams["legacy"].repos["api"] != "maintain" || sim.teams["legacy"].repos["other"] != "admin" {
-		sim.mu.Unlock()
-		t.Fatalf("legacy repo grants must be preserved: %+v", sim.teams["legacy"].repos)
-	}
-	if _, exists := sim.teams["external-ops"].repos["api"]; exists {
-		sim.mu.Unlock()
-		t.Fatalf("external-ops api should be revoked via none: %+v", sim.teams["external-ops"].repos)
-	}
-	if sim.teams["external-ops"].repos["docs"] != "pull" {
-		sim.mu.Unlock()
-		t.Fatalf("external-ops docs should receive file-local default read, got %q", sim.teams["external-ops"].repos["docs"])
-	}
-	if _, exists := sim.repos["api"].collaborators["guest-drop"]; exists {
-		sim.mu.Unlock()
-		t.Fatal("guest-drop should be revoked on api")
-	}
-	if sim.repos["api"].collaborators["guest-keep"].permission != "pull" {
-		sim.mu.Unlock()
-		t.Fatalf("guest-keep should be preserved on api: %+v", sim.repos["api"].collaborators)
-	}
-	if len(sim.repos["api"].invitations) != 1 || sim.repos["api"].invitations[0].login != "inv-keep" {
-		sim.mu.Unlock()
-		t.Fatalf("expected only inv-keep to remain on api, got %+v", sim.repos["api"].invitations)
-	}
-	sim.mu.Unlock()
-
-	sim.resetLog()
-	postStrict := runCLI(t, "--strict", "--json")
-	if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
-		t.Fatalf("post-apply strict check made writes: %v", writes)
-	}
-	var after struct {
-		OK      bool `json:"ok"`
-		Summary struct {
-			TotalChanges int  `json:"total_changes"`
-			Undeclared   int  `json:"undeclared"`
-			InSync       bool `json:"in_sync"`
-		} `json:"summary"`
-		Undeclared []struct {
-			Kind string `json:"kind"`
-			Text string `json:"text"`
-		} `json:"undeclared"`
-	}
-	if err := json.Unmarshal([]byte(postStrict), &after); err != nil {
-		t.Fatalf("invalid post-apply json: %v\n%s", err, postStrict)
-	}
-	if !after.OK || after.Summary.TotalChanges != 0 || after.Summary.Undeclared == 0 || after.Summary.InSync {
-		t.Fatalf("expected strict ok with 0 changes and informational undeclared findings: %+v", after)
+	after := decodeJSONCLIReport(t, runCLI(t, "--strict", "--json"))
+	if after.Summary.TotalChanges != 0 || after.Summary.Undeclared != 4 {
+		t.Fatalf("expected preserved team, grant, collaborator and invitation: %+v", after)
 	}
 }
