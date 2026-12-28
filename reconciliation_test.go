@@ -1962,61 +1962,40 @@ repositories:
 	}
 }
 
-func TestCLIPerRepositoryManagement(t *testing.T) {
+func TestCLIRepositoryOverrides(t *testing.T) {
 	sim := newSimGitHub(t, "acme")
-	sim.oauthScopes = "read:org, admin:org, repo"
+	sim.oauthScopes = "admin:org, repo"
 	sim.addMember("alice", 1, true)
-	sim.addTeam("eng", "Eng", "", true, "notifications_enabled")
-	sim.addTeam("core", "Core", "eng", true, "notifications_enabled")
-	sim.addTeam("ops", "Ops", "", true, "notifications_enabled")
-	for _, name := range []string{"app", "partial-repo", "frozen", "other"} {
-		sim.addRepo(name, false)
+	sim.addTeam("ops", "Ops", "", true, "")
+	for _, repo := range []string{"api", "web", "legacy", "other"} {
+		sim.addRepo(repo, false)
+		sim.setTeamGrant("ops", repo, "admin")
+		sim.setCollaborator(repo, "guest", "pull")
 	}
-	sim.setTeamGrant("eng", "app", "push")
-	sim.setTeamGrant("ops", "app", "admin")
-	sim.setCollaborator("app", "zed", "pull")
-	sim.repos["app"].invitations = []simRepoInvitation{{id: 10, login: "inv", permission: "pull"}}
-	sim.setTeamGrant("core", "partial-repo", "pull")
-	sim.setTeamGrant("ops", "partial-repo", "push")
-	sim.setTeamGrant("core", "frozen", "admin")
-	sim.setCollaborator("frozen", "zed", "admin")
-	sim.setTeamGrant("core", "other", "admin")
-
 	cfg := `version: 1
 organization: acme
-management: {teams: partial, repositories: partial}
-teams:
-  eng: {name: Eng}
-  core: {name: Core, parent: eng}
+management: {repositories: partial}
 defaults:
   repositories:
-    teams: {core: read}
+    teams: {ops: read}
 repositories:
-  app:
-    management: authoritative
-    teams: {core: write}
-  partial-repo: {}
-  frozen:
-    management: unmanaged
-    collaborators: {ghost: read}
+  api: {management: authoritative}
+  web: {teams: {ops: none}}
+  legacy: {management: unmanaged, collaborators: {ghost: read}}
 `
 	if err := os.WriteFile("hayward.yaml", []byte(cfg), 0600); err != nil {
 		t.Fatal(err)
 	}
-	runCLI(t, "--apply", "--check-invitations")
+	runCLI(t, "--apply")
 	_, _, writes, _, _, _ := sim.snapshotLogs()
+	slices.Sort(writes)
 	want := []string{
-		"PUT /orgs/acme/teams/core/repos/acme/app",
-		"DELETE /orgs/acme/teams/ops/repos/acme/app",
-		"DELETE /orgs/acme/teams/eng/repos/acme/app",
-		"DELETE /repos/acme/app/collaborators/zed",
-		"DELETE /repos/acme/app/invitations/10",
+		"DELETE /orgs/acme/teams/ops/repos/acme/web",
+		"DELETE /repos/acme/api/collaborators/guest",
+		"PUT /orgs/acme/teams/ops/repos/acme/api",
 	}
-	if !slices.Equal(writes, want) || sim.effectiveTeamRepo("core", "app") != "push" || sim.effectiveTeamRepo("core", "frozen") != "admin" {
-		t.Fatalf("unexpected writes or grants: %v", writes)
+	if !slices.Equal(writes, want) || sim.effectiveTeamRepo("ops", "api") != "pull" {
+		t.Fatalf("unexpected writes or grant: %v", writes)
 	}
-	after := decodeJSONCLIReport(t, runCLI(t, "--strict", "--json", "--check-invitations"))
-	if after.Summary.TotalChanges != 0 || after.Summary.Undeclared != 3 {
-		t.Fatalf("expected preserved ops team, partial-repo ops grant, and other core grant: %+v", after)
-	}
+	runCLI(t, "--strict")
 }

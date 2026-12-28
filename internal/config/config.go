@@ -285,37 +285,11 @@ func (o *Org) merge(f fragment) error {
 		if o.Management.Repositories == Unmanaged && (g.Management == Authoritative || g.Management == Partial) {
 			return fmt.Errorf("%s: cannot set management to %s when management.repositories is unmanaged", name, g.Management)
 		}
-		mode := g.Management
-		if mode == "" {
-			mode = o.Management.Repositories
-			if mode == "" {
-				mode = Authoritative
-			}
+		r := Repo{Name: name, Management: g.Management, Teams: map[string]string{}, Collaborators: map[string]Collaborator{}}
+		mode := o.RepoManagement(r)
+		if mode != Unmanaged {
+			maps.Copy(r.Teams, defaults)
 		}
-		if mode == Unmanaged {
-			for slug, v := range g.Teams {
-				if !identifier.MatchString(slug) {
-					return fmt.Errorf("%s: invalid team slug %s", name, slug)
-				}
-				if v != "none" && permissions[v] == "" {
-					return fmt.Errorf("%s: invalid permission for team %s: %s", name, slug, v)
-				}
-			}
-			if len(g.Collaborators) > 0 {
-				seen := make(map[string]bool, len(g.Collaborators))
-				for login, v := range g.Collaborators {
-					key := Key(login)
-					if seen[key] || !identifier.MatchString(login) || (v != "none" && permissions[v] == "") {
-						return fmt.Errorf("%s: invalid or duplicate collaborator %s", name, login)
-					}
-					seen[key] = true
-				}
-			}
-			o.Repos[Key(name)] = Repo{Name: name, Management: Unmanaged}
-			continue
-		}
-		r := Repo{Name: name, Management: mode, Teams: map[string]string{}, Collaborators: map[string]Collaborator{}}
-		maps.Copy(r.Teams, defaults)
 		maps.Copy(r.Teams, g.Teams)
 		for slug, v := range r.Teams {
 			if !identifier.MatchString(slug) || (mode == Partial && slug != Key(slug)) {
@@ -349,6 +323,9 @@ func (o *Org) merge(f fragment) error {
 				continue
 			}
 			r.Collaborators[key] = Collaborator{login, permissions[v]}
+		}
+		if mode == Unmanaged {
+			r = Repo{Name: name, Management: Unmanaged}
 		}
 		o.Repos[Key(name)] = r
 	}
@@ -410,9 +387,6 @@ func (o *Org) validate() error {
 		o.Teams[slug] = t
 	}
 	for _, r := range o.Repos {
-		if o.RepoManagement(r) == Unmanaged {
-			continue
-		}
 		for slug := range r.Teams {
 			if _, ok := o.Teams[slug]; !ok && o.Management.Teams == Authoritative && o.Management.Repositories != Unmanaged {
 				return fmt.Errorf("%s: undeclared team %s", r.Name, slug)

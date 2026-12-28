@@ -215,11 +215,8 @@ func (b *builder) members() {
 	pending := map[string]github.Invitation{}
 	protectOwners := false
 	guests := map[string]bool{}
-	if !b.onlyInvites && b.head.Management.Repositories != config.Unmanaged {
+	if !b.onlyInvites {
 		for _, repo := range b.head.Repos {
-			if b.head.RepoManagement(repo) == config.Unmanaged {
-				continue
-			}
 			for key := range repo.Collaborators {
 				b.known[key] = true
 				guests[key] = true
@@ -558,6 +555,10 @@ func (b *builder) repos() {
 		live, exists := b.live.Repos[current]
 		if !exists {
 			b.blocked("repository %s does not exist", repo.Name)
+			continue
+		}
+		if previous, duplicate := head[current]; duplicate {
+			b.blocked("repositories %s and %s both refer to %s", previous.Name, repo.Name, live.Name)
 			continue
 		}
 		if current != key {

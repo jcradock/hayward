@@ -184,62 +184,6 @@ func TestResolveChecksInvitations(t *testing.T) {
 			t.Errorf("invitations = %v", found)
 		}
 	}
-
-	var paths []string
-	client, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
-		paths = append(paths, r.URL.Path)
-		switch r.URL.Path {
-		case "/repos/acme/old-free":
-			fmt.Fprint(w, `{"name":"free","owner":{"login":"acme"}}`)
-		case "/users/newmember":
-			fmt.Fprint(w, `{"id":42}`)
-		default:
-			fmt.Fprint(w, `[]`)
-		}
-	})
-	live := &Live{
-		Members:         map[string]Member{},
-		Repos:           map[string]*Repo{"app": {Name: "app"}, "free": {Name: "free"}},
-		RepoAliases:     map[string]string{},
-		UserIDs:         map[string]int64{},
-		MissingUsers:    map[string]bool{},
-		RepoInvitations: map[string][]RepoInvitation{},
-	}
-	org := &config.Org{
-		Name:       "acme",
-		Management: config.Management{Repositories: config.Authoritative},
-		Repos: map[string]config.Repo{
-			"old-free": {
-				Name:                 "old-free",
-				Management:           config.Unmanaged,
-				Collaborators:        map[string]config.Collaborator{"ignored": {Login: "ignored", Permission: "pull"}},
-				RevokedCollaborators: map[string]bool{"ignored": true},
-			},
-			"app": {Name: "app", Management: config.Partial, RevokedCollaborators: map[string]bool{"zed": true}},
-		},
-	}
-	if err := client.Resolve(context.Background(), live, org, true); err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.Join(paths, " "); got != "/repos/acme/old-free /repos/acme/app/invitations" || live.RepoAliases["old-free"] != "free" {
-		t.Errorf("local unmanaged resolve: paths=%q aliases=%v", got, live.RepoAliases)
-	}
-
-	paths = nil
-	globalOff := &config.Org{
-		Name:       "acme",
-		Management: config.Management{Members: config.Authoritative, Repositories: config.Unmanaged},
-		Members:    map[string]config.Member{"newmember": {Login: "newmember"}},
-		Repos: map[string]config.Repo{
-			"missing": {Name: "missing", Management: config.Authoritative, Collaborators: map[string]config.Collaborator{"ignored": {Login: "ignored", Permission: "pull"}}},
-		},
-	}
-	if err := client.Resolve(context.Background(), live, globalOff, true); err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.Join(paths, " "); got != "/users/newmember" {
-		t.Errorf("global unmanaged resolve: paths=%q", got)
-	}
 }
 
 func TestDirectAccessWithoutSourcesIsOverall(t *testing.T) {

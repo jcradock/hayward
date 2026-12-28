@@ -772,11 +772,9 @@ func validateVisibility(org string, live *Live, counts orgRepoCounts) error {
 }
 
 func (c *Client) Resolve(ctx context.Context, live *Live, org *config.Org, allInvitations bool) error {
-	if org.Management.Repositories != config.Unmanaged {
-		for _, key := range slices.Sorted(maps.Keys(org.Repos)) {
-			if err := c.resolveRepo(ctx, live, org.Name, key, org.Repos[key].Name); err != nil {
-				return withOrg(org.Name, err)
-			}
+	for _, key := range slices.Sorted(maps.Keys(org.Repos)) {
+		if err := c.resolveRepo(ctx, live, org.Name, key, org.Repos[key].Name); err != nil {
+			return withOrg(org.Name, err)
 		}
 	}
 
@@ -798,45 +796,30 @@ func (c *Client) Resolve(ctx context.Context, live *Live, org *config.Org, allIn
 			}
 		}
 	}
-	if org.Management.Repositories == config.Unmanaged {
-		return nil
-	}
 	check := map[string]bool{}
-	var unmanaged map[string]bool
 	for key, declared := range org.Repos {
-		liveKey := key
 		if alias := live.RepoAliases[key]; alias != "" {
-			if _, both := org.Repos[alias]; both {
-				continue
-			}
-			liveKey = alias
+			key = alias
 		}
-		if org.RepoManagement(declared) == config.Unmanaged {
-			if unmanaged == nil {
-				unmanaged = map[string]bool{}
-			}
-			unmanaged[liveKey] = true
-			continue
-		}
-		repo, exists := live.Repos[liveKey]
+		repo, exists := live.Repos[key]
 		if !exists {
 			continue
 		}
 		for login, collaborator := range declared.Collaborators {
 			if _, has := repo.Direct[login]; !has {
-				check[liveKey] = true
+				check[key] = true
 				if err := c.resolveUser(ctx, live, collaborator.Login); err != nil {
 					return withOrg(org.Name, err)
 				}
 			}
 		}
 		if len(declared.RevokedCollaborators) > 0 {
-			check[liveKey] = true
+			check[key] = true
 		}
 	}
 	if allInvitations {
 		for key, repo := range live.Repos {
-			if !repo.Archived && !unmanaged[key] {
+			if !repo.Archived {
 				check[key] = true
 			}
 		}

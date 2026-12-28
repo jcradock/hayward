@@ -84,36 +84,30 @@ To manage just one repository grant, omit both the `teams` section and `manageme
 
 In partial repository mode, removing an entry from YAML stops managing that grant. Set the permission to `none` to remove it explicitly. A team entry of `none` also cancels a file-local default. A collaborator entry of `none` never triggers conversion to an outside collaborator. Other access paths, including inherited team grants, can still give someone access.
 
+Hayward reports preserved entries it observes under `UNDECLARED`. These alone do not fail `--strict`. Use `--check-invitations` to inspect invitations on all active repositories. A matching invitation with a different requested permission blocks the run.
+
 ### Per-repository management overrides
 
-Set `repositories.<name>.management` to `authoritative`, `partial`, or `unmanaged` to override `management.repositories` on that repository while keeping global omitted-repository behaviour and independent organisation and team lifecycles.
-
-For example, keep most repositories in `partial` mode while managing one critical repository authoritatively:
+Use `repositories.<name>.management` to migrate one repository at a time. Here Hayward manages all grants on `api`, just Engineering's grant on `web`, and no grants on `legacy`.
 
 ```yaml
 version: 1
 organization: acme
 management:
-  teams: partial
   repositories: partial
-teams:
-  engineering:
-    name: Engineering
-    members: [lee]
 repositories:
   api:
     management: authoritative
     teams: {engineering: write}
-  legacy:
+  web:
     teams: {engineering: read}
+  legacy:
+    management: unmanaged
 ```
 
-- `authoritative` reconciles all team grants, direct collaborators, retained conversion access, and checked invitations on that repository, including external teams when `management.teams` is not `authoritative`, without changing how omitted repositories are handled.
-- `partial` applies partial repository rules to that repository alone, including explicit `none` revocations, same-fragment `defaults.repositories.teams`, external teams, invitation checks, and preserved grants.
-- `unmanaged` leaves that repository untouched and suppresses `UNDECLARED` findings for it. Unlike omitting a repository under global `authoritative`, a repository marked `management: unmanaged` is not stripped of grants held by declared teams. Any grants or same-fragment defaults on an unmanaged repository are ignored for planning, outside-collaborator conversion, user lookups, invitation checks, and direct-access verification, while renamed repositories are still resolved so renames cannot silently turn an unmanaged repository into an omitted one.
-- Global `management.repositories: unmanaged` is a hard off switch: per-repository `authoritative` or `partial` overrides are rejected and no repository writes, lookups, or guest conversions occur.
+Omitted repositories still follow the global policy. Under global `authoritative`, omitting a repository can remove declared teams' grants. Mark it `unmanaged` to preserve them instead. Hayward ignores grants and defaults on that repository, including for outside collaborator conversions. It still resolves renames, and `--check-invitations` still reads all active repositories.
 
-Hayward reports preserved entries it observes under `UNDECLARED`. These alone do not fail `--strict`. Use `--check-invitations` to inspect invitations on all active repositories. A matching invitation with a different requested permission blocks the run.
+Global `management.repositories: unmanaged` rejects local `partial` or `authoritative` overrides. Membership and team changes can still affect access on any repository.
 
 Hayward has no separate baseline or allowlist file. Import into a separate file (`hayward --import --org <org> --output export.yaml`) and review the preview before adopting or upgrading.
 

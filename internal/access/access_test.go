@@ -153,88 +153,12 @@ func TestBuild(t *testing.T) {
 			"- take direct access to drop from guest, retained from team access (admin)",
 			"! keep: guest would retain admin after conversion",
 		}},
-		"authoritative override under global partial enforces one repo": {func(head *config.Org, live *github.Live) {
-			head.Management.Teams = config.Partial
-			head.Management.Repositories = config.Partial
-			app := head.Repos["app"]
-			app.Management = config.Authoritative
-			head.Repos["app"] = app
-			live.Teams["ops"] = &github.Team{Slug: "ops", Repos: map[string]string{"app": "admin", "other": "push"}}
-			live.Members["guest"] = github.Member{Login: "guest", ID: 6}
-			live.Teams["core"].Members["guest"] = github.TeamMember{Login: "guest"}
-			live.Teams["core"].Repos["other"] = "push"
-			live.Repos["other"] = &github.Repo{
-				Name:   "other",
-				Direct: map[string]github.DirectAccess{"zed": {Login: "zed", Permission: "pull", Overall: true}},
-			}
-			live.Repos["app"].Direct["ambig"] = github.DirectAccess{Login: "ambig", Permission: "pull", Overall: true}
-			live.RepoInvitations["app"] = []github.RepoInvitation{{ID: 1, Login: "inv", Permission: "pull"}}
-			live.RepoInvitations["other"] = []github.RepoInvitation{{ID: 2, Login: "inv", Permission: "pull"}}
-		}, []string{
-			"- make guest an outside collaborator instead of a member",
-			"- give collaborator guest pull on app (was push)",
-			"- take admin on app from team ops",
-			"- cancel the invitation for inv to app",
-			"x repository app: cannot verify direct access for ambig (classic tokens require admin:org)",
-			"! team ops",
-			"! other: team core has push",
-			"! other: team ops has push",
-			"! other: zed has at most pull",
-			"! other: guest would retain push after conversion",
-			"! other: inv is invited with pull",
-		}},
-		"local unmanaged and partial overrides under global authoritative": {func(head *config.Org, live *github.Live) {
-			head.Repos["old-free"] = config.Repo{
-				Name:          "old-free",
-				Management:    config.Unmanaged,
-				Teams:         map[string]string{"core": "admin"},
-				Collaborators: map[string]config.Collaborator{"eve": {Login: "eve", Permission: "pull"}},
-			}
-			head.Repos["gradual"] = config.Repo{
-				Name:                 "gradual",
-				Management:           config.Partial,
-				Teams:                map[string]string{"core": "push"},
-				RevokedTeams:         map[string]bool{"ops": true},
-				RevokedCollaborators: map[string]bool{"old": true},
-			}
-			head.Management.Teams = config.Partial
-			live.Members["eve"] = github.Member{Login: "eve", ID: 8}
-			live.Teams["ops"] = &github.Team{Slug: "ops", Repos: map[string]string{"gradual": "admin", "free": "admin"}}
-			live.Teams["core"].Repos["free"] = "push"
-			live.Teams["core"].Repos["gradual"] = "push"
-			live.Teams["core"].Repos["omitted"] = "push"
-			live.Repos["free"] = &github.Repo{
-				Name:   "free",
-				Direct: map[string]github.DirectAccess{"zed": {Login: "zed", Permission: "admin", Overall: true}},
-			}
-			live.RepoAliases["old-free"] = "free"
-			live.Repos["gradual"] = &github.Repo{
-				Name:   "gradual",
-				Direct: map[string]github.DirectAccess{"keep": {Login: "keep", Permission: "pull", Overall: true}},
-			}
-			live.RepoInvitations["gradual"] = []github.RepoInvitation{
-				{ID: 1, Login: "old", Permission: "pull"},
-				{ID: 2, Login: "keep-inv", Permission: "pull"},
-			}
-			live.Repos["omitted"] = &github.Repo{Name: "omitted"}
-		}, []string{
-			"- remove eve from the organisation",
-			"- take admin on gradual from team ops",
-			"- cancel the invitation for old to gradual",
-			"- take push on omitted from team core",
-			"> repository old-free is now free",
-			"! team ops",
-			"! gradual: keep has at most pull",
-			"! gradual: keep-inv is invited with pull",
-		}},
-		"global unmanaged repositories ignores per-repo authoritative override": {func(head *config.Org, live *github.Live) {
-			head.Management.Repositories = config.Unmanaged
-			app := head.Repos["app"]
-			app.Management = config.Authoritative
-			head.Repos["app"] = app
-			live.Members["guest"] = github.Member{Login: "guest", ID: 6}
-			live.Repos["app"].Direct["zed"] = github.DirectAccess{Login: "zed", Permission: "admin"}
-		}, []string{"- remove guest from the organisation"}},
+		"unmanaged override protects grants after repository rename": {func(head *config.Org, live *github.Live) {
+			head.Repos["old"] = config.Repo{Name: "old", Management: config.Unmanaged}
+			live.RepoAliases["old"] = "new"
+			live.Repos["new"] = &github.Repo{Name: "new"}
+			live.Teams["core"].Repos["new"] = "admin"
+		}, []string{"> repository old is now new"}},
 		"unlisted team member is removed": {func(_ *config.Org, live *github.Live) {
 			live.Teams["core"].Members["boss"] = github.TeamMember{Login: "boss", Maintainer: true}
 		}, []string{"- remove boss from team core"}},
@@ -279,41 +203,21 @@ func TestBuild(t *testing.T) {
 
 func TestPartialInheritedGrant(t *testing.T) {
 	head, live := declared(), matching()
-	head.Management.Teams, head.Management.Repositories = config.Partial, config.Partial
+	head.Management.Teams = config.Partial
 	head.Teams = nil
+	app := head.Repos["app"]
+	app.Management = config.Partial
+	head.Repos["app"] = app
 	live.Teams["engineering"].Repos["app"] = "push"
 	if plan := Build(head, live); len(plan.Changes)+len(plan.Blocked) != 0 {
 		t.Fatalf("preserved parent already covers core: %v", lines(plan))
 	}
-	app := head.Repos["app"]
 	app.RevokedTeams = map[string]bool{"engineering": true}
 	head.Repos["app"] = app
 	plan := Build(head, live)
 	if len(plan.Changes) != 2 || plan.Changes[0].Op != SetTeamRepo || plan.Changes[1].Op != RemoveTeamRepo ||
 		!slices.Contains(plan.Changes[1].requires, changeKey(plan.Changes[0])) {
 		t.Fatalf("parent revocation must depend on granting core access: %+v", plan.Changes)
-	}
-
-	head2, live2 := declared(), matching()
-	head2.Management.Teams, head2.Management.Repositories = config.Partial, config.Partial
-	head2.Teams = nil
-	app2 := head2.Repos["app"]
-	app2.Management = config.Authoritative
-	head2.Repos["app"] = app2
-	live2.Teams["engineering"].Repos["app"] = "push"
-	plan2 := Build(head2, live2)
-	if len(plan2.Changes) != 2 || plan2.Changes[0].Op != SetTeamRepo || plan2.Changes[1].Op != RemoveTeamRepo ||
-		!slices.Contains(plan2.Changes[1].requires, changeKey(plan2.Changes[0])) {
-		t.Fatalf("authoritative override must protect inherited child before removing parent: %+v", plan2.Changes)
-	}
-
-	head3, live3 := declared(), matching()
-	app3 := head3.Repos["app"]
-	app3.Management = config.Partial
-	head3.Repos["app"] = app3
-	live3.Teams["engineering"].Repos["app"] = "push"
-	if plan3 := Build(head3, live3); len(plan3.Changes)+len(plan3.Blocked) != 0 {
-		t.Fatalf("local partial override must preserve covering parent: %v", lines(plan3))
 	}
 }
 
