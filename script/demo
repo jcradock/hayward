@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 
 
-FINAL_HOLD = 10
+FINAL_HOLD = 7
 
 
 def record(folder):
@@ -35,14 +35,14 @@ def render(scenes, cast):
         print(json.dumps([round(elapsed, 2), "o", text]), file=cast)
         elapsed += delay
 
-    for scene, hold in zip(scenes, [2, 3.5, 1.5, 2.5, 9, FINAL_HOLD], strict=True):
+    for scene, hold in zip(scenes, [1, 2, 0.5, 1.8, 6, FINAL_HOLD], strict=True):
         command, _, output = scene.partition("\r\n")
         if command in ("hayward plan", "hayward apply --verify"):
             emit("\033[2J\033[H", 0.1)
-        emit("\033[1;34m$\033[0m ", 0.25)
-        for char in command:
-            emit(char, 0.055)
-        emit("\r\n", 0.35)
+        emit("\033[1;34m$\033[0m ", 0.1)
+        for i in range(0, len(command), 2):
+            emit(command[i:i + 2], 0.06)
+        emit("\r\n", 0.2)
         emit(output + "\r\n", hold)
 
 
