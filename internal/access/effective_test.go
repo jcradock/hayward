@@ -338,12 +338,15 @@ func TestEffectiveAccessInheritanceMovementCreationDeletion(t *testing.T) {
 
 		plan := Build(head, live)
 
-		loss, ok := findEffective(plan.EffectiveAccess.Changes, "lee", "repo-a", false)
-		if !ok || loss.Direction != AccessLoss || loss.Before != "push" {
-			t.Fatalf("expected repo-a loss: %+v", loss)
+		uncertain, ok := findEffective(plan.EffectiveAccess.Changes, "lee", "repo-a", false)
+		if !ok || uncertain.Direction != AccessChange || uncertain.Before != "push" || uncertain.After != "" || !slices.Contains(uncertain.Uncertainties, "masked_team_grant") {
+			t.Fatalf("expected repo-a uncertain masked team grant: %+v", uncertain)
 		}
-		if len(loss.BeforeSources) != 1 || loss.BeforeSources[0].Label != "team:child (inherited from eng-a)" {
-			t.Fatalf("unexpected repo-a before source: %+v", loss.BeforeSources)
+		if len(uncertain.BeforeSources) != 1 || uncertain.BeforeSources[0].Label != "team:child (inherited from eng-a)" {
+			t.Fatalf("unexpected repo-a before source: %+v", uncertain.BeforeSources)
+		}
+		if len(uncertain.AfterSources) != 1 || uncertain.AfterSources[0].Kind != "masked_team" || uncertain.AfterSources[0].Label != "team:child (at most push)" {
+			t.Fatalf("unexpected repo-a after source: %+v", uncertain.AfterSources)
 		}
 
 		retained, ok := findEffective(plan.EffectiveAccess.Changes, "lee", "shared", false)
@@ -749,6 +752,154 @@ func TestEffectiveAccessUncertaintiesAmbiguousCustomAndOrgRoles(t *testing.T) {
 		}
 		if plan.EffectiveAccess.Summary.Total != 0 || len(plan.EffectiveAccess.Notes) != 0 {
 			t.Fatalf("expected zero effective access impact, got %+v", plan.EffectiveAccess)
+		}
+	})
+}
+
+func TestEffectiveAccessMaskedChildTeamGrants(t *testing.T) {
+	setupParentLeaf := func() *github.Live {
+		live := baseEffectiveLive()
+		live.Repos["app"] = &github.Repo{Name: "app", Direct: map[string]github.DirectAccess{}}
+		live.Teams["parent"] = &github.Team{
+			ID: 10, Slug: "parent", Name: "Parent", Closed: true, Notifications: "notifications_enabled",
+			Members: map[string]github.TeamMember{"sam": {Login: "sam"}},
+			Repos:   map[string]string{"app": "admin"},
+		}
+		live.Teams["leaf"] = &github.Team{
+			ID: 11, Slug: "leaf", Name: "Leaf", Parent: "parent", Closed: true, Notifications: "notifications_enabled",
+			Members: map[string]github.TeamMember{"lee": {Login: "lee"}},
+			Repos:   map[string]string{"app": "admin"},
+		}
+		return live
+	}
+
+	t.Run("disconnecting leaf surfaces possible masked grant instead of confirmed loss", func(t *testing.T) {
+		head := &config.Org{
+			Name:       "acme",
+			Management: config.Management{Members: config.Unmanaged, Teams: config.Authoritative, Repositories: config.Unmanaged},
+			Teams: map[string]config.Team{
+				"parent": {Name: "Parent", Members: []string{"sam"}},
+				"leaf":   {Name: "Leaf", Members: []string{"lee"}},
+			},
+		}
+		plan := Build(head, setupParentLeaf())
+		ch, ok := findEffective(plan.EffectiveAccess.Changes, "lee", "app", false)
+		if !ok || ch.Direction != AccessChange || ch.Before != "admin" || ch.After != "" || ch.Certainty != CertaintyKnownPath {
+			t.Fatalf("unexpected disconnect entry: %+v", ch)
+		}
+		if !slices.Contains(ch.Uncertainties, "masked_team_grant") {
+			t.Fatalf("missing masked_team_grant uncertainty: %+v", ch.Uncertainties)
+		}
+		var out strings.Builder
+		plan.Render(&out, false, Limits{Changes: 25, Removals: 10})
+		if strings.Contains(out.String(), "loses known admin") {
+			t.Fatalf("must not claim confirmed loss when child survives:\n%s", out.String())
+		}
+		for _, want := range []string{
+			"lee: uncertain admin -> team:leaf (at most admin) on app (was team:leaf (inherited from parent)) [possible masked team grant]",
+			"Surviving child teams without an explicit repository update may retain direct grants",
+		} {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("missing %q in:\n%s", want, out.String())
+			}
+		}
+	})
+
+	t.Run("reparenting leaf to lower parent surfaces possible masked grant instead of downgrade", func(t *testing.T) {
+		head := &config.Org{
+			Name:       "acme",
+			Management: config.Management{Members: config.Unmanaged, Teams: config.Authoritative, Repositories: config.Unmanaged},
+			Teams: map[string]config.Team{
+				"parent": {Name: "Parent", Members: []string{"sam"}},
+				"other":  {Name: "Other"},
+				"leaf":   {Name: "Leaf", Parent: "other", Members: []string{"lee"}},
+			},
+		}
+		live := setupParentLeaf()
+		live.Teams["other"] = &github.Team{
+			ID: 12, Slug: "other", Name: "Other", Closed: true, Notifications: "notifications_enabled",
+			Members: map[string]github.TeamMember{},
+			Repos:   map[string]string{"app": "push"},
+		}
+		plan := Build(head, live)
+		ch, ok := findEffective(plan.EffectiveAccess.Changes, "lee", "app", false)
+		if !ok || ch.Direction != AccessChange || ch.Before != "admin" || ch.After != "push" || !slices.Contains(ch.Uncertainties, "masked_team_grant") {
+			t.Fatalf("unexpected reparent entry: %+v", ch)
+		}
+		var out strings.Builder
+		plan.Render(&out, false, Limits{Changes: 25, Removals: 10})
+		if strings.Contains(out.String(), "downgrades admin -> push") {
+			t.Fatalf("must not claim confirmed downgrade when child survives:\n%s", out.String())
+		}
+		if !strings.Contains(out.String(), "lee: uncertain admin -> at least push on app via team:leaf (inherited from other), team:leaf (at most admin) (was team:leaf (inherited from parent)) [possible masked team grant]") {
+			t.Fatalf("unexpected reparent text:\n%s", out.String())
+		}
+	})
+
+	t.Run("parent grant reduction marks surviving child uncertain while parent member downgrades cleanly", func(t *testing.T) {
+		head := &config.Org{
+			Name:       "acme",
+			Management: config.Management{Members: config.Unmanaged, Teams: config.Unmanaged, Repositories: config.Authoritative},
+			Repos: map[string]config.Repo{
+				"app": {Name: "app", Teams: map[string]string{"parent": "push"}},
+			},
+		}
+		plan := Build(head, setupParentLeaf())
+		leeCh, ok := findEffective(plan.EffectiveAccess.Changes, "lee", "app", false)
+		if !ok || leeCh.Direction != AccessChange || leeCh.Before != "admin" || leeCh.After != "push" || !slices.Contains(leeCh.Uncertainties, "masked_team_grant") {
+			t.Fatalf("expected lee masked_team_grant uncertainty on parent reduction: %+v", leeCh)
+		}
+		samCh, ok := findEffective(plan.EffectiveAccess.Changes, "sam", "app", false)
+		if !ok || samCh.Direction != AccessDowngrade || samCh.Before != "admin" || samCh.After != "push" || slices.Contains(samCh.Uncertainties, "masked_team_grant") {
+			t.Fatalf("expected sam direct parent member to downgrade cleanly without masked_team_grant: %+v", samCh)
+		}
+	})
+
+	t.Run("explicit replacement grant on child clears masked uncertainty", func(t *testing.T) {
+		head := &config.Org{
+			Name:       "acme",
+			Management: config.Management{Members: config.Unmanaged, Teams: config.Authoritative, Repositories: config.Authoritative},
+			Teams: map[string]config.Team{
+				"parent": {Name: "Parent", Members: []string{"sam"}},
+				"leaf":   {Name: "Leaf", Members: []string{"lee"}},
+			},
+			Repos: map[string]config.Repo{
+				"app": {Name: "app", Teams: map[string]string{"parent": "admin", "leaf": "push"}},
+			},
+		}
+		plan := Build(head, setupParentLeaf())
+		leeCh, ok := findEffective(plan.EffectiveAccess.Changes, "lee", "app", false)
+		if !ok || leeCh.Direction != AccessDowngrade || leeCh.Before != "admin" || leeCh.After != "push" || slices.Contains(leeCh.Uncertainties, "masked_team_grant") {
+			t.Fatalf("explicit SetTeamRepo on leaf should clear masked_team_grant: %+v", leeCh)
+		}
+	})
+
+	t.Run("removing member from leaf or deleting leaf is not masked", func(t *testing.T) {
+		headRemoveMember := &config.Org{
+			Name:       "acme",
+			Management: config.Management{Members: config.Unmanaged, Teams: config.Authoritative, Repositories: config.Unmanaged},
+			Teams: map[string]config.Team{
+				"parent": {Name: "Parent", Members: []string{"sam"}},
+				"leaf":   {Name: "Leaf", Parent: "parent"},
+			},
+		}
+		planMember := Build(headRemoveMember, setupParentLeaf())
+		ch1, ok := findEffective(planMember.EffectiveAccess.Changes, "lee", "app", false)
+		if !ok || ch1.Direction != AccessLoss || slices.Contains(ch1.Uncertainties, "masked_team_grant") {
+			t.Fatalf("removing lee from leaf must report loss without masked_team_grant: %+v", ch1)
+		}
+
+		headDeleteLeaf := &config.Org{
+			Name:       "acme",
+			Management: config.Management{Members: config.Unmanaged, Teams: config.Authoritative, Repositories: config.Unmanaged},
+			Teams: map[string]config.Team{
+				"parent": {Name: "Parent", Members: []string{"sam"}},
+			},
+		}
+		planDelete := Build(headDeleteLeaf, setupParentLeaf())
+		ch2, ok := findEffective(planDelete.EffectiveAccess.Changes, "lee", "app", false)
+		if !ok || ch2.Direction != AccessLoss || slices.Contains(ch2.Uncertainties, "masked_team_grant") {
+			t.Fatalf("deleting leaf must report loss without masked_team_grant: %+v", ch2)
 		}
 	})
 }

@@ -49,7 +49,7 @@ Setting `--max-removals 0` enforces an additive-only run. Every operation that r
 Caveats:
 
 - **No overlap discounting:** each access-reducing operation counts independently, even if the user retains equivalent access elsewhere.
-- **Blast radius:** a single `DeleteTeam`, `RemoveMember`, `ConvertMember`, or parent detachment counts as `1` removal even if it affects many users or repositories. Pair `--max-removals` with `--max-changes` and inspect the `EFFECTIVE ACCESS` section (and `effective_access` in `--json`) to review projected per-person repository impact, including unmanaged repositories and admin exposure.
+- **Blast radius:** a single `DeleteTeam`, `RemoveMember`, `ConvertMember`, or parent detachment counts as `1` removal even if it affects many users or repositories. Pair `--max-removals` with `--max-changes` and inspect the `EFFECTIVE ACCESS` section (and `effective_access` in `--json`) to review projected final per-person repository impact (assuming all planned writes succeed), including unmanaged repositories and admin exposure.
 - **`--only-invites`:** counts only new organisation invitations towards `--max-changes` (zero removals), uses current free seats when available, and blocks if an invitee needs a team that does not yet exist on GitHub.
 
 ## Reconciliation dependencies

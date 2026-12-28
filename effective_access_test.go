@@ -176,10 +176,10 @@ repositories:
 	for _, want := range []string{
 		"guest: upgrades pull -> admin on app via direct [definite admin escalation]",
 		"sam: gains admin on infra via team:child (inherited from eng-b) [known admin path]",
-		"sam: loses known push on app (was team:child (inherited from eng-a))",
-		"sam: retains maintain on shared via team:child (inherited from eng-b) (was team:child (inherited from eng-a))",
+		"sam: uncertain push -> team:child (at most push) on app (was team:child (inherited from eng-a)) [possible masked team grant]",
 		"lee: downgrades push -> pull on app via direct (was team:ops)",
 		"lee: retains admin on other via direct (retained on conversion) (was team:ops)",
+		"sam: retains maintain on shared via team:child (inherited from eng-b) (was team:child (inherited from eng-a))",
 	} {
 		if !strings.Contains(previewOut, want) {
 			t.Errorf("missing %q in:\n%s", want, previewOut)

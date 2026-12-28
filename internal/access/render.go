@@ -393,6 +393,11 @@ func formatEffectiveGroupLine(g effectiveAccessGroup, all, color bool) string {
 			if g.BeforeSource != "" {
 				action += fmt.Sprintf(" (was %s)", g.BeforeSource)
 			}
+		} else if strings.Contains(g.Uncertainties, "masked_team_grant") || strings.Contains(g.Uncertainties, "ambiguous_direct_access") {
+			action = fmt.Sprintf("uncertain %s -> at least %s on %s via %s", g.Before, g.After, repoText, g.AfterSource)
+			if g.BeforeSource != "" && g.BeforeSource != g.AfterSource {
+				action += fmt.Sprintf(" (was %s)", g.BeforeSource)
+			}
 		} else {
 			action = fmt.Sprintf("changes %s -> %s on %s", g.Before, g.After, repoText)
 			if g.AfterSource != "" {
@@ -424,8 +429,15 @@ func effectiveTag(g effectiveAccessGroup) (string, string) {
 		return "[pending acceptance]", ansiYellow
 	}
 	if g.Direction == AccessChange {
+		var reasons []string
 		if strings.Contains(g.Uncertainties, "ambiguous_direct_access") {
-			return "[ambiguous direct access]", ansiYellow
+			reasons = append(reasons, "ambiguous direct access")
+		}
+		if strings.Contains(g.Uncertainties, "masked_team_grant") {
+			reasons = append(reasons, "possible masked team grant")
+		}
+		if len(reasons) > 0 {
+			return "[" + strings.Join(reasons, ", ") + "]", ansiYellow
 		}
 		return "[uncertain rank]", ansiYellow
 	}

@@ -39,73 +39,71 @@ type AccessSource struct {
 }
 
 type EffectiveAccessChange struct {
-	User          string
-	Repo          string
-	Direction     AccessDirection
-	Before        string
-	After         string
-	Pending       bool
-	AdminExposure bool
-	Certainty     AccessCertainty
-	BeforeSources []AccessSource
-	AfterSources  []AccessSource
-	Uncertainties []string
+	User          string          `json:"user"`
+	Repo          string          `json:"repo"`
+	Direction     AccessDirection `json:"direction"`
+	Before        string          `json:"before,omitempty"`
+	After         string          `json:"after,omitempty"`
+	Pending       bool            `json:"pending"`
+	AdminExposure bool            `json:"admin_exposure"`
+	Certainty     AccessCertainty `json:"certainty"`
+	BeforeSources []AccessSource  `json:"before_sources"`
+	AfterSources  []AccessSource  `json:"after_sources"`
+	Uncertainties []string        `json:"uncertainties"`
 }
 
 type EffectiveAccessSummary struct {
-	People                   int
-	Repositories             int
-	Total                    int
-	Gains                    int
-	Upgrades                 int
-	Downgrades               int
-	Losses                   int
-	Retained                 int
-	Changes                  int
-	Pending                  int
-	AdminExposures           int
-	DefiniteAdminEscalations int
-	KnownAdminPaths          int
-	PendingAdminPaths        int
+	People                   int `json:"people"`
+	Repositories             int `json:"repositories"`
+	Total                    int `json:"total"`
+	Gains                    int `json:"gains"`
+	Upgrades                 int `json:"upgrades"`
+	Downgrades               int `json:"downgrades"`
+	Losses                   int `json:"losses"`
+	Retained                 int `json:"retained"`
+	Changes                  int `json:"changes"`
+	Pending                  int `json:"pending"`
+	AdminExposures           int `json:"admin_exposures"`
+	DefiniteAdminEscalations int `json:"definite_admin_escalations"`
+	KnownAdminPaths          int `json:"known_admin_paths"`
+	PendingAdminPaths        int `json:"pending_admin_paths"`
 }
 
 type EffectiveAccess struct {
-	Summary EffectiveAccessSummary
-	Changes []EffectiveAccessChange
-	Notes   []string
+	Summary EffectiveAccessSummary  `json:"summary"`
+	Changes []EffectiveAccessChange `json:"changes"`
+	Notes   []string                `json:"notes"`
 }
 
-type simDirectGrant struct {
-	login    string
+type simDirect struct {
 	perm     string
 	overall  bool
 	retained bool
 }
 
-type simTeamState struct {
-	slug    string
+type simTeam struct {
 	parent  string
-	members map[string]string
+	members map[string]bool
 	direct  map[string]string
+	masked  map[string]string
 }
 
 type accessState struct {
-	members map[string]github.Member
-	teams   map[string]*simTeamState
-	repos   map[string]string
-	direct  map[string]map[string]simDirectGrant
-	logins  map[string]string
+	members   map[string]github.Member
+	teams     map[string]*simTeam
+	userTeams map[string]map[string]bool
+	repos     map[string]string
+	direct    map[string]map[string]simDirect
+	logins    map[string]string
 }
 
-type userRepoKey struct {
-	user string
-	repo string
-}
+type userRepoKey struct{ user, repo string }
 
 type routeGrant struct {
 	perm    string
 	source  AccessSource
 	overall bool
+	masked  bool
 }
 
 type evaluatedAccess struct {
@@ -113,7 +111,8 @@ type evaluatedAccess struct {
 	sources        []AccessSource
 	hasCustom      bool
 	hasOverall     bool
-	overallBound   string
+	hasMasked      bool
+	uncertainBound string
 	incomparable   bool
 	uncertainAfter bool
 }
@@ -126,116 +125,108 @@ func projectEffectiveAccess(live *github.Live, changes []Change) EffectiveAccess
 	before := newAccessState(live)
 	after := before.clone()
 
+	candidates := map[userRepoKey]bool{}
 	touched := map[userRepoKey]bool{}
-	var pendingInvites []Change
-	var pendingCollabs []Change
+	mark := func(userKey, repoKey string, touch bool) {
+		k := userRepoKey{userKey, repoKey}
+		candidates[k] = true
+		if touch {
+			touched[k] = true
+		}
+	}
+	markMany := func(users []string, repos map[string]bool, touch bool) {
+		for rk := range repos {
+			for _, uk := range users {
+				mark(uk, rk, touch)
+			}
+		}
+	}
+
+	var pendingInvites, pendingCollabs []Change
 	orgRoleSet := map[string]bool{}
 
 	for _, c := range changes {
 		switch c.Op {
 		case CreateTeam:
-			after.teams[c.Team] = &simTeamState{
-				slug:    c.Team,
-				parent:  c.Settings.Parent,
-				members: map[string]string{},
-				direct:  map[string]string{},
-			}
+			after.teams[c.Team] = &simTeam{parent: c.Settings.Parent}
 
 		case UpdateTeam:
 			team := after.teams[c.Team]
-			if team == nil {
+			if team == nil || team.parent == c.Settings.Parent {
 				continue
 			}
-			oldParent := team.parent
-			newParent := c.Settings.Parent
-			if oldParent != newParent {
-				if oldParent != "" {
-					ancRepos := after.ancestorRepos(oldParent)
-					for _, memberKey := range after.subtreeMembers(c.Team) {
-						for repoKey := range ancRepos {
-							touched[userRepoKey{memberKey, repoKey}] = true
-						}
-					}
-				}
-				team.parent = newParent
+			members := after.subtreeMembers(c.Team)
+			if team.parent != "" {
+				markMany(members, after.teamAllRepos(team.parent), true)
+			}
+			team.parent = c.Settings.Parent
+			if team.parent != "" {
+				markMany(members, after.teamAllRepos(team.parent), false)
 			}
 
 		case DeleteTeam:
 			team := after.teams[c.Team]
-			if team != nil {
-				teamRepos := after.teamAllRepos(c.Team)
-				for _, memberKey := range after.subtreeMembers(c.Team) {
-					for repoKey := range teamRepos {
-						touched[userRepoKey{memberKey, repoKey}] = true
-					}
-				}
-				delete(after.teams, c.Team)
-				for _, other := range after.teams {
-					if other.parent == c.Team {
-						other.parent = ""
-					}
+			if team == nil {
+				continue
+			}
+			markMany(after.subtreeMembers(c.Team), after.teamAllRepos(c.Team), true)
+			for mk := range team.members {
+				delete(after.userTeams[mk], c.Team)
+			}
+			delete(after.teams, c.Team)
+			for _, other := range after.teams {
+				if other.parent == c.Team {
+					other.parent = ""
 				}
 			}
 
 		case RemoveMember:
-			userKey := config.Key(c.User)
-			if _, active := after.members[userKey]; !active {
-				continue
-			}
-			for repoKey := range after.repos {
-				if after.hasAnyAccess(userKey, repoKey) {
-					touched[userRepoKey{userKey, repoKey}] = true
-				}
-			}
-			delete(after.members, userKey)
-			for _, team := range after.teams {
-				delete(team.members, userKey)
-			}
-			for _, grants := range after.direct {
-				delete(grants, userKey)
-			}
-
-		case ConvertMember:
-			userKey := config.Key(c.User)
-			member, active := after.members[userKey]
+			uk := config.Key(c.User)
+			member, active := after.members[uk]
 			if !active {
 				continue
 			}
-			after.recordLogin(userKey, member.Login)
-			for repoKey := range after.repos {
-				teamPerm := after.bestTeamPerm(userKey, repoKey)
-				existing, hasDirect := after.direct[repoKey][userKey]
-				if teamPerm != "" || hasDirect || member.Admin {
-					touched[userRepoKey{userKey, repoKey}] = true
+			for rk := range after.userRepos(uk, member.Admin) {
+				mark(uk, rk, true)
+			}
+			delete(after.members, uk)
+			after.dropUserTeams(uk)
+			delete(after.direct, uk)
+
+		case ConvertMember:
+			uk := config.Key(c.User)
+			member, active := after.members[uk]
+			if !active {
+				continue
+			}
+			after.recordLogin(uk, member.Login)
+			for rk := range after.userRepos(uk, member.Admin) {
+				mark(uk, rk, true)
+				teamPerm := after.bestTeamPerm(uk, rk)
+				if teamPerm == "" {
+					continue
 				}
-				if teamPerm != "" {
-					if after.direct[repoKey] == nil {
-						after.direct[repoKey] = map[string]simDirectGrant{}
-					}
-					if !hasDirect || (existing.overall && permCovers(teamPerm, existing.perm)) || (!existing.overall && permOutranks(teamPerm, existing.perm)) {
-						after.direct[repoKey][userKey] = simDirectGrant{
-							login:    member.Login,
-							perm:     teamPerm,
-							retained: true,
-						}
-					}
+				existing, hasDirect := after.direct[uk][rk]
+				if !hasDirect || (existing.overall && permCovers(teamPerm, existing.perm)) || (!existing.overall && permOutranks(teamPerm, existing.perm)) {
+					after.setDirect(uk, rk, simDirect{perm: teamPerm, retained: true})
 				}
 			}
-			delete(after.members, userKey)
-			for _, team := range after.teams {
-				delete(team.members, userKey)
-			}
+			delete(after.members, uk)
+			after.dropUserTeams(uk)
 
 		case SetMemberRole:
-			userKey := config.Key(c.User)
-			if m, ok := after.members[userKey]; ok {
-				if m.Admin && c.Permission != "admin" {
-					for repoKey := range after.repos {
-						touched[userRepoKey{userKey, repoKey}] = true
-					}
+			uk := config.Key(c.User)
+			m, ok := after.members[uk]
+			if !ok {
+				continue
+			}
+			wantAdmin := c.Permission == "admin"
+			if m.Admin != wantAdmin {
+				for rk := range after.repos {
+					mark(uk, rk, m.Admin && !wantAdmin)
 				}
-				m.Admin = c.Permission == "admin"
-				after.members[userKey] = m
+				m.Admin = wantAdmin
+				after.members[uk] = m
 			}
 
 		case Invite:
@@ -247,76 +238,77 @@ func projectEffectiveAccess(live *github.Live, changes []Change) EffectiveAccess
 			if team == nil {
 				continue
 			}
-			userKey := config.Key(c.User)
-			after.recordLogin(userKey, c.User)
-			team.members[userKey] = c.User
+			uk := config.Key(c.User)
+			after.recordLogin(uk, c.User)
+			if team.members[uk] {
+				continue
+			}
+			after.addTeamMember(c.Team, uk)
+			for rk := range after.teamAllRepos(c.Team) {
+				mark(uk, rk, false)
+			}
 
 		case RemoveTeamMember:
 			team := after.teams[c.Team]
 			if team == nil {
 				continue
 			}
-			userKey := config.Key(c.User)
-			for repoKey := range after.teamAllRepos(c.Team) {
-				touched[userRepoKey{userKey, repoKey}] = true
+			uk := config.Key(c.User)
+			for rk := range after.teamAllRepos(c.Team) {
+				mark(uk, rk, true)
 			}
-			delete(team.members, userKey)
+			delete(team.members, uk)
+			delete(after.userTeams[uk], c.Team)
 
 		case SetTeamRepo:
 			team := after.teams[c.Team]
 			if team == nil {
 				continue
 			}
-			repoKey := config.Key(c.Repo)
-			after.ensureRepo(repoKey, c.Repo)
-			oldPerm := team.direct[repoKey]
-			if oldPerm != "" && isPermissionDowngrade(oldPerm, c.Permission) {
-				for _, memberKey := range after.subtreeMembers(c.Team) {
-					touched[userRepoKey{memberKey, repoKey}] = true
-				}
+			rk := config.Key(c.Repo)
+			after.ensureRepo(rk, c.Repo)
+			oldPerm := team.direct[rk]
+			downgrade := oldPerm != "" && isPermissionDowngrade(oldPerm, c.Permission)
+			for _, mk := range after.subtreeMembers(c.Team) {
+				mark(mk, rk, downgrade)
 			}
-			team.direct[repoKey] = c.Permission
+			if team.direct == nil {
+				team.direct = map[string]string{}
+			}
+			team.direct[rk] = c.Permission
+			delete(team.masked, rk)
 
 		case RemoveTeamRepo:
 			team := after.teams[c.Team]
 			if team == nil {
 				continue
 			}
-			repoKey := config.Key(c.Repo)
-			for _, memberKey := range after.subtreeMembers(c.Team) {
-				touched[userRepoKey{memberKey, repoKey}] = true
+			rk := config.Key(c.Repo)
+			for _, mk := range after.subtreeMembers(c.Team) {
+				mark(mk, rk, true)
 			}
-			delete(team.direct, repoKey)
+			delete(team.direct, rk)
+			delete(team.masked, rk)
 
 		case SetCollaborator:
-			repoKey := config.Key(c.Repo)
-			userKey := config.Key(c.User)
-			after.ensureRepo(repoKey, c.Repo)
-			after.recordLogin(userKey, c.User)
-			_, isMember := after.members[userKey]
-			existing, hasDirect := after.direct[repoKey][userKey]
+			rk := config.Key(c.Repo)
+			uk := config.Key(c.User)
+			after.ensureRepo(rk, c.Repo)
+			after.recordLogin(uk, c.User)
+			_, isMember := after.members[uk]
+			existing, hasDirect := after.direct[uk][rk]
 			if isMember || hasDirect {
-				if hasDirect && isPermissionDowngrade(existing.perm, c.Permission) {
-					touched[userRepoKey{userKey, repoKey}] = true
-				}
-				if after.direct[repoKey] == nil {
-					after.direct[repoKey] = map[string]simDirectGrant{}
-				}
-				after.direct[repoKey][userKey] = simDirectGrant{
-					login: c.User,
-					perm:  c.Permission,
-				}
+				mark(uk, rk, hasDirect && isPermissionDowngrade(existing.perm, c.Permission))
+				after.setDirect(uk, rk, simDirect{perm: c.Permission})
 			} else {
 				pendingCollabs = append(pendingCollabs, c)
 			}
 
 		case RemoveCollaborator:
-			repoKey := config.Key(c.Repo)
-			userKey := config.Key(c.User)
-			touched[userRepoKey{userKey, repoKey}] = true
-			if grants := after.direct[repoKey]; grants != nil {
-				delete(grants, userKey)
-			}
+			rk := config.Key(c.Repo)
+			uk := config.Key(c.User)
+			mark(uk, rk, true)
+			delete(after.direct[uk], rk)
 
 		case AddTeamRole, RemoveTeamRole, AddUserRole, RemoveUserRole:
 			if c.Permission != "" {
@@ -325,116 +317,78 @@ func projectEffectiveAccess(live *github.Live, changes []Change) EffectiveAccess
 		}
 	}
 
-	users := map[string]bool{}
-	for u := range before.logins {
-		users[u] = true
-	}
-	for u := range after.logins {
-		users[u] = true
-	}
-	repos := map[string]string{}
-	for k, name := range before.repos {
-		repos[k] = name
-	}
-	for k, name := range after.repos {
-		repos[k] = name
-	}
-
 	var results []EffectiveAccessChange
-
-	for _, userKey := range slices.Sorted(maps.Keys(users)) {
-		login := after.displayLogin(userKey, before)
-		_, memberBefore := before.members[userKey]
-		_, memberAfter := after.members[userKey]
-
-		for _, repoKey := range slices.Sorted(maps.Keys(repos)) {
-			repoName := repos[repoKey]
-			wasTouched := touched[userRepoKey{userKey, repoKey}]
-
-			bEval := before.evaluate(userKey, repoKey, false)
-			aEval := after.evaluate(userKey, repoKey, true)
-
-			if change, ok := compareEffective(login, repoName, bEval, aEval, memberBefore, memberAfter, wasTouched); ok {
-				results = append(results, change)
-			}
+	for pair := range candidates {
+		login := firstNonEmpty(after.logins[pair.user], before.logins[pair.user], pair.user)
+		repo := firstNonEmpty(after.repos[pair.repo], before.repos[pair.repo], pair.repo)
+		_, memberBefore := before.members[pair.user]
+		_, memberAfter := after.members[pair.user]
+		bEval := before.evaluate(pair.user, pair.repo, false)
+		aEval := after.evaluate(pair.user, pair.repo, true)
+		if ch, ok := compareEffective(login, repo, bEval, aEval, memberBefore, memberAfter, touched[pair]); ok {
+			results = append(results, ch)
 		}
 	}
 
-	pendingByPair := map[userRepoKey][]routeGrant{}
-	for _, inv := range pendingInvites {
-		userKey := config.Key(inv.User)
-		if inv.Permission == "admin" {
-			for repoKey := range repos {
-				pendingByPair[userRepoKey{userKey, repoKey}] = append(
-					pendingByPair[userRepoKey{userKey, repoKey}],
-					routeGrant{
+	if len(pendingInvites) > 0 || len(pendingCollabs) > 0 {
+		pendingByPair := map[userRepoKey][]routeGrant{}
+		for _, inv := range pendingInvites {
+			uk := config.Key(inv.User)
+			if inv.Permission == "admin" {
+				for rk := range after.repos {
+					k := userRepoKey{uk, rk}
+					pendingByPair[k] = append(pendingByPair[k], routeGrant{
 						perm:   "admin",
 						source: AccessSource{Kind: "org_owner", Label: "org owner"},
-					},
-				)
+					})
+				}
 			}
-		}
-		for _, slug := range inv.Teams {
-			if after.teams[slug] == nil {
-				continue
-			}
-			for repoKey := range repos {
-				for _, rg := range after.teamRoutesForRepo(slug, repoKey) {
-					pendingByPair[userRepoKey{userKey, repoKey}] = append(pendingByPair[userRepoKey{userKey, repoKey}], rg)
+			for _, slug := range inv.Teams {
+				if after.teams[slug] == nil {
+					continue
+				}
+				for rk := range after.teamAllRepos(slug) {
+					k := userRepoKey{uk, rk}
+					pendingByPair[k] = append(pendingByPair[k], after.teamRoutes(slug, rk, false)...)
 				}
 			}
 		}
-	}
-	for _, col := range pendingCollabs {
-		userKey := config.Key(col.User)
-		repoKey := config.Key(col.Repo)
-		pendingByPair[userRepoKey{userKey, repoKey}] = append(
-			pendingByPair[userRepoKey{userKey, repoKey}],
-			routeGrant{
+		for _, col := range pendingCollabs {
+			k := userRepoKey{config.Key(col.User), config.Key(col.Repo)}
+			pendingByPair[k] = append(pendingByPair[k], routeGrant{
 				perm:   col.Permission,
 				source: AccessSource{Kind: "direct", Label: "direct"},
-			},
-		)
-	}
-
-	pendingKeys := slices.SortedFunc(maps.Keys(pendingByPair), func(a, b userRepoKey) int {
-		return cmp.Or(strings.Compare(a.user, b.user), strings.Compare(a.repo, b.repo))
-	})
-	for _, pair := range pendingKeys {
-		login := after.displayLogin(pair.user, before)
-		repoName := repos[pair.repo]
-		_, memberBefore := before.members[pair.user]
-		activeAfter := after.evaluate(pair.user, pair.repo, false)
-		pendingEval := combineRoutes(pendingByPair[pair], false)
-		if change, ok := comparePending(login, repoName, activeAfter, pendingEval, memberBefore); ok {
-			results = append(results, change)
+			})
+		}
+		for pair, routes := range pendingByPair {
+			login := firstNonEmpty(after.logins[pair.user], before.logins[pair.user], pair.user)
+			repo := firstNonEmpty(after.repos[pair.repo], before.repos[pair.repo], pair.repo)
+			_, memberBefore := before.members[pair.user]
+			if ch, ok := comparePending(login, repo, after.evaluate(pair.user, pair.repo, false), combineRoutes(routes, false), memberBefore); ok {
+				results = append(results, ch)
+			}
 		}
 	}
 
 	sortEffectiveChanges(results)
-	summary := summarizeEffectiveAccess(results)
-	notes := buildEffectiveNotes(results, slices.Sorted(maps.Keys(orgRoleSet)))
-
 	return EffectiveAccess{
-		Summary: summary,
+		Summary: summarizeEffectiveAccess(results),
 		Changes: results,
-		Notes:   notes,
+		Notes:   buildEffectiveNotes(results, slices.Sorted(maps.Keys(orgRoleSet))),
 	}
 }
 
 func newAccessState(live *github.Live) *accessState {
 	s := &accessState{
-		members: map[string]github.Member{},
-		teams:   map[string]*simTeamState{},
-		repos:   map[string]string{},
-		direct:  map[string]map[string]simDirectGrant{},
-		logins:  map[string]string{},
+		members:   make(map[string]github.Member, len(live.Members)),
+		teams:     make(map[string]*simTeam, len(live.Teams)),
+		userTeams: map[string]map[string]bool{},
+		repos:     make(map[string]string, len(live.Repos)),
+		direct:    map[string]map[string]simDirect{},
+		logins:    make(map[string]string, len(live.Members)),
 	}
 	for k, m := range live.Members {
-		key := config.Key(k)
-		if m.Login != "" {
-			key = config.Key(m.Login)
-		}
+		key := config.Key(firstNonEmpty(m.Login, k))
 		s.members[key] = m
 		s.recordLogin(key, m.Login)
 	}
@@ -442,52 +396,25 @@ func newAccessState(live *github.Live) *accessState {
 		if r == nil {
 			continue
 		}
-		repoKey := config.Key(k)
-		name := r.Name
-		if name == "" {
-			name = k
-		}
-		s.repos[repoKey] = name
-		if len(r.Direct) > 0 {
-			s.direct[repoKey] = map[string]simDirectGrant{}
-			for uk, d := range r.Direct {
-				userKey := config.Key(uk)
-				if d.Login != "" {
-					userKey = config.Key(d.Login)
-				}
-				login := d.Login
-				if login == "" {
-					login = uk
-				}
-				s.direct[repoKey][userKey] = simDirectGrant{
-					login:   login,
-					perm:    d.Permission,
-					overall: d.Overall,
-				}
-				s.recordLogin(userKey, login)
-			}
+		rk := config.Key(k)
+		s.repos[rk] = firstNonEmpty(r.Name, k)
+		for uk, d := range r.Direct {
+			login := firstNonEmpty(d.Login, uk)
+			userKey := config.Key(login)
+			s.setDirect(userKey, rk, simDirect{perm: d.Permission, overall: d.Overall})
+			s.recordLogin(userKey, login)
 		}
 	}
 	for slug, team := range live.Teams {
 		if team == nil {
 			continue
 		}
-		st := &simTeamState{
-			slug:    slug,
-			parent:  team.Parent,
-			members: map[string]string{},
-			direct:  map[string]string{},
-		}
+		st := &simTeam{parent: team.Parent}
+		s.teams[slug] = st
 		for uk, tm := range team.Members {
-			userKey := config.Key(uk)
-			if tm.Login != "" {
-				userKey = config.Key(tm.Login)
-			}
-			login := tm.Login
-			if login == "" {
-				login = uk
-			}
-			st.members[userKey] = login
+			login := firstNonEmpty(tm.Login, uk)
+			userKey := config.Key(login)
+			s.addTeamMember(slug, userKey)
 			s.recordLogin(userKey, login)
 		}
 		for rk, perm := range team.Repos {
@@ -496,99 +423,141 @@ func newAccessState(live *github.Live) *accessState {
 			}
 			repoKey := config.Key(rk)
 			s.ensureRepo(repoKey, rk)
-			inh := liveInheritedPerm(live, slug, rk)
-			if perm != inh {
+			if team.Parent == "" {
+				if st.direct == nil {
+					st.direct = map[string]string{}
+				}
 				st.direct[repoKey] = perm
+				continue
+			}
+			inh := liveInherited(live, slug, rk)
+			if perm != inh {
+				if st.direct == nil {
+					st.direct = map[string]string{}
+				}
+				st.direct[repoKey] = perm
+			} else if inh != "" {
+				if st.masked == nil {
+					st.masked = map[string]string{}
+				}
+				st.masked[repoKey] = inh
 			}
 		}
-		s.teams[slug] = st
+	}
+	for slug, team := range live.Teams {
+		if team == nil || team.Parent == "" {
+			continue
+		}
+		st := s.teams[slug]
+		seen := map[string]bool{slug: true}
+		for cur := team.Parent; cur != "" && !seen[cur]; {
+			seen[cur] = true
+			anc := live.Teams[cur]
+			if anc == nil {
+				break
+			}
+			for rk, perm := range anc.Repos {
+				if perm == "" {
+					continue
+				}
+				repoKey := config.Key(rk)
+				if st.direct[repoKey] == "" {
+					if st.masked == nil {
+						st.masked = map[string]string{}
+					}
+					st.masked[repoKey] = maxPerm(st.masked[repoKey], perm)
+				}
+			}
+			cur = anc.Parent
+		}
 	}
 	return s
 }
 
-func liveInheritedPerm(live *github.Live, slug, repo string) string {
-	team, exists := live.Teams[slug]
-	if !exists || team == nil {
-		return ""
-	}
-	best := ""
-	seen := map[string]bool{slug: true}
-	for cur := team.Parent; cur != "" && !seen[cur]; {
-		seen[cur] = true
-		parent, ok := live.Teams[cur]
-		if !ok || parent == nil {
-			break
-		}
-		best = maxPerm(best, parent.Repos[repo])
-		cur = parent.Parent
-	}
-	return best
-}
-
 func (s *accessState) clone() *accessState {
 	c := &accessState{
-		members: maps.Clone(s.members),
-		teams:   make(map[string]*simTeamState, len(s.teams)),
-		repos:   maps.Clone(s.repos),
-		direct:  make(map[string]map[string]simDirectGrant, len(s.direct)),
-		logins:  maps.Clone(s.logins),
+		members:   maps.Clone(s.members),
+		teams:     make(map[string]*simTeam, len(s.teams)),
+		userTeams: make(map[string]map[string]bool, len(s.userTeams)),
+		repos:     maps.Clone(s.repos),
+		direct:    make(map[string]map[string]simDirect, len(s.direct)),
+		logins:    maps.Clone(s.logins),
 	}
 	for slug, t := range s.teams {
-		c.teams[slug] = &simTeamState{
-			slug:    t.slug,
+		c.teams[slug] = &simTeam{
 			parent:  t.parent,
 			members: maps.Clone(t.members),
 			direct:  maps.Clone(t.direct),
+			masked:  maps.Clone(t.masked),
 		}
 	}
-	for rk, grants := range s.direct {
-		c.direct[rk] = maps.Clone(grants)
+	for uk, ts := range s.userTeams {
+		c.userTeams[uk] = maps.Clone(ts)
+	}
+	for uk, grants := range s.direct {
+		c.direct[uk] = maps.Clone(grants)
 	}
 	return c
 }
 
-func (s *accessState) recordLogin(userKey, login string) {
-	if login == "" {
-		if _, exists := s.logins[userKey]; !exists {
-			s.logins[userKey] = userKey
-		}
-		return
+func (s *accessState) addTeamMember(slug, uk string) {
+	t := s.teams[slug]
+	if t.members == nil {
+		t.members = map[string]bool{}
 	}
-	s.logins[userKey] = login
+	t.members[uk] = true
+	if s.userTeams[uk] == nil {
+		s.userTeams[uk] = map[string]bool{}
+	}
+	s.userTeams[uk][slug] = true
 }
 
-func (s *accessState) displayLogin(userKey string, fallback *accessState) string {
-	if login := s.logins[userKey]; login != "" {
-		return login
-	}
-	if fallback != nil {
-		if login := fallback.logins[userKey]; login != "" {
-			return login
+func (s *accessState) dropUserTeams(uk string) {
+	for slug := range s.userTeams[uk] {
+		if t := s.teams[slug]; t != nil {
+			delete(t.members, uk)
 		}
 	}
-	return userKey
+	delete(s.userTeams, uk)
 }
 
-func (s *accessState) ensureRepo(repoKey, name string) {
-	if _, exists := s.repos[repoKey]; !exists {
-		if name == "" {
-			name = repoKey
-		}
-		s.repos[repoKey] = name
+func (s *accessState) setDirect(uk, rk string, d simDirect) {
+	if s.direct[uk] == nil {
+		s.direct[uk] = map[string]simDirect{}
+	}
+	s.direct[uk][rk] = d
+}
+
+func (s *accessState) recordLogin(uk, login string) {
+	if login != "" {
+		s.logins[uk] = login
+	} else if _, exists := s.logins[uk]; !exists {
+		s.logins[uk] = uk
 	}
 }
 
-func (s *accessState) ancestorRepos(startSlug string) map[string]bool {
+func (s *accessState) ensureRepo(rk, name string) {
+	if _, exists := s.repos[rk]; !exists {
+		s.repos[rk] = firstNonEmpty(name, rk)
+	}
+}
+
+func (s *accessState) teamAllRepos(slug string) map[string]bool {
 	repos := map[string]bool{}
 	seen := map[string]bool{}
-	for cur := startSlug; cur != "" && !seen[cur]; {
+	for cur := slug; cur != "" && !seen[cur]; {
 		seen[cur] = true
 		t := s.teams[cur]
 		if t == nil {
 			break
 		}
-		for rk, perm := range t.direct {
-			if perm != "" {
+		for rk, p := range t.direct {
+			if p != "" {
+				repos[rk] = true
+			}
+		}
+		for rk, p := range t.masked {
+			if p != "" {
 				repos[rk] = true
 			}
 		}
@@ -597,8 +566,25 @@ func (s *accessState) ancestorRepos(startSlug string) map[string]bool {
 	return repos
 }
 
-func (s *accessState) teamAllRepos(slug string) map[string]bool {
-	return s.ancestorRepos(slug)
+func (s *accessState) userRepos(uk string, isAdmin bool) map[string]bool {
+	repos := map[string]bool{}
+	if isAdmin {
+		for rk := range s.repos {
+			repos[rk] = true
+		}
+		return repos
+	}
+	for rk, d := range s.direct[uk] {
+		if d.perm != "" {
+			repos[rk] = true
+		}
+	}
+	for slug := range s.userTeams[uk] {
+		for rk := range s.teamAllRepos(slug) {
+			repos[rk] = true
+		}
+	}
+	return repos
 }
 
 func (s *accessState) subtreeMembers(rootSlug string) []string {
@@ -609,38 +595,38 @@ func (s *accessState) subtreeMembers(rootSlug string) []string {
 		}
 	}
 	members := map[string]bool{}
-	seenTeams := map[string]bool{rootSlug: true}
-	queue := []string{rootSlug}
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		t := s.teams[cur]
-		if t != nil {
+	seen := map[string]bool{rootSlug: true}
+	for queue := []string{rootSlug}; len(queue) > 0; queue = queue[1:] {
+		if t := s.teams[queue[0]]; t != nil {
 			for uk := range t.members {
 				members[uk] = true
 			}
 		}
-		for _, ch := range children[cur] {
-			if !seenTeams[ch] {
-				seenTeams[ch] = true
+		for _, ch := range children[queue[0]] {
+			if !seen[ch] {
+				seen[ch] = true
 				queue = append(queue, ch)
 			}
 		}
 	}
-	return slices.Sorted(maps.Keys(members))
+	out := make([]string, 0, len(members))
+	for uk := range members {
+		out = append(out, uk)
+	}
+	return out
 }
 
-func (s *accessState) teamRoutesForRepo(slug, repoKey string) []routeGrant {
+func (s *accessState) teamRoutes(slug, rk string, includeMasked bool) []routeGrant {
 	t := s.teams[slug]
 	if t == nil {
 		return nil
 	}
 	var routes []routeGrant
-	if perm := t.direct[repoKey]; perm != "" {
-		routes = append(routes, routeGrant{
-			perm:   perm,
-			source: AccessSource{Kind: "team", Team: slug, Label: "team:" + slug},
-		})
+	if p := t.direct[rk]; p != "" {
+		routes = append(routes, routeGrant{perm: p, source: AccessSource{Kind: "team", Team: slug, Label: "team:" + slug}})
+	} else if includeMasked && t.masked[rk] != "" {
+		b := t.masked[rk]
+		routes = append(routes, routeGrant{perm: b, source: AccessSource{Kind: "masked_team", Team: slug, Label: fmt.Sprintf("team:%s (at most %s)", slug, b)}, masked: true})
 	}
 	path := []string{slug}
 	seen := map[string]bool{slug: true}
@@ -651,81 +637,58 @@ func (s *accessState) teamRoutesForRepo(slug, repoKey string) []routeGrant {
 			break
 		}
 		path = append(path, cur)
-		if perm := anc.direct[repoKey]; perm != "" {
-			routes = append(routes, routeGrant{
-				perm:   perm,
-				source: inheritedSource(slug, cur, path),
-			})
+		if p := anc.direct[rk]; p != "" {
+			routes = append(routes, routeGrant{perm: p, source: teamChainSource("inherited_team", slug, cur, path, "")})
+		} else if includeMasked && anc.masked[rk] != "" {
+			b := anc.masked[rk]
+			routes = append(routes, routeGrant{perm: b, source: teamChainSource("masked_team", slug, cur, path, b), masked: true})
 		}
 		cur = anc.parent
 	}
 	return routes
 }
 
-func inheritedSource(team, grantTeam string, path []string) AccessSource {
+func teamChainSource(kind, team, grantTeam string, path []string, maskedBound string) AccessSource {
 	p := slices.Clone(path)
-	label := fmt.Sprintf("team:%s (inherited from %s)", team, grantTeam)
-	if len(p) > 2 {
-		label = fmt.Sprintf("team:%s (inherited from %s via %s)", team, grantTeam, strings.Join(p[1:len(p)-1], ", "))
+	var label string
+	if maskedBound == "" {
+		label = fmt.Sprintf("team:%s (inherited from %s)", team, grantTeam)
+		if len(p) > 2 {
+			label = fmt.Sprintf("team:%s (inherited from %s via %s)", team, grantTeam, strings.Join(p[1:len(p)-1], ", "))
+		}
+	} else {
+		label = fmt.Sprintf("team:%s (via %s, at most %s)", team, grantTeam, maskedBound)
+		if len(p) > 2 {
+			label = fmt.Sprintf("team:%s (via %s through %s, at most %s)", team, grantTeam, strings.Join(p[1:len(p)-1], ", "), maskedBound)
+		}
 	}
-	return AccessSource{
-		Kind:      "inherited_team",
-		Team:      team,
-		GrantTeam: grantTeam,
-		Path:      p,
-		Label:     label,
-	}
+	return AccessSource{Kind: kind, Team: team, GrantTeam: grantTeam, Path: p, Label: label}
 }
 
-func (s *accessState) bestTeamPerm(userKey, repoKey string) string {
+func (s *accessState) bestTeamPerm(uk, rk string) string {
 	var routes []routeGrant
-	for _, slug := range slices.Sorted(maps.Keys(s.teams)) {
-		t := s.teams[slug]
-		if _, member := t.members[userKey]; !member {
-			continue
-		}
-		routes = append(routes, s.teamRoutesForRepo(slug, repoKey)...)
+	for slug := range s.userTeams[uk] {
+		routes = append(routes, s.teamRoutes(slug, rk, false)...)
 	}
 	return combineRoutes(routes, false).perm
 }
 
-func (s *accessState) hasAnyAccess(userKey, repoKey string) bool {
-	if m, ok := s.members[userKey]; ok && m.Admin {
-		return true
-	}
-	if d, ok := s.direct[repoKey][userKey]; ok && d.perm != "" {
-		return true
-	}
-	return s.bestTeamPerm(userKey, repoKey) != ""
-}
-
-func (s *accessState) evaluate(userKey, repoKey string, postPlan bool) evaluatedAccess {
+func (s *accessState) evaluate(uk, rk string, postPlan bool) evaluatedAccess {
 	var routes []routeGrant
-	if m, ok := s.members[userKey]; ok && m.Admin {
-		routes = append(routes, routeGrant{
-			perm:   "admin",
-			source: AccessSource{Kind: "org_owner", Label: "org owner"},
-		})
+	if m, ok := s.members[uk]; ok && m.Admin {
+		routes = append(routes, routeGrant{perm: "admin", source: AccessSource{Kind: "org_owner", Label: "org owner"}})
 	}
-	if d, ok := s.direct[repoKey][userKey]; ok && d.perm != "" {
+	if d, ok := s.direct[uk][rk]; ok && d.perm != "" {
 		src := AccessSource{Kind: "direct", Label: "direct"}
 		if d.overall {
 			src = AccessSource{Kind: "direct_overall", Label: "direct (at most " + d.perm + ")"}
 		} else if d.retained {
 			src = AccessSource{Kind: "direct_retained", Label: "direct (retained on conversion)"}
 		}
-		routes = append(routes, routeGrant{
-			perm:    d.perm,
-			source:  src,
-			overall: d.overall,
-		})
+		routes = append(routes, routeGrant{perm: d.perm, source: src, overall: d.overall})
 	}
-	for _, slug := range slices.Sorted(maps.Keys(s.teams)) {
-		t := s.teams[slug]
-		if _, member := t.members[userKey]; !member {
-			continue
-		}
-		routes = append(routes, s.teamRoutesForRepo(slug, repoKey)...)
+	for slug := range s.userTeams[uk] {
+		routes = append(routes, s.teamRoutes(slug, rk, postPlan)...)
 	}
 	return combineRoutes(routes, postPlan)
 }
@@ -734,41 +697,52 @@ func combineRoutes(routes []routeGrant, postPlan bool) evaluatedAccess {
 	if len(routes) == 0 {
 		return evaluatedAccess{}
 	}
-
-	var definite []routeGrant
-	var overallRoutes []routeGrant
+	var definite, overall, masked []routeGrant
 	for _, r := range routes {
-		if r.overall {
-			overallRoutes = append(overallRoutes, r)
-		} else {
+		switch {
+		case r.overall:
+			overall = append(overall, r)
+		case r.masked:
+			masked = append(masked, r)
+		default:
 			definite = append(definite, r)
 		}
 	}
-
-	if postPlan && len(overallRoutes) > 0 {
+	if postPlan && (len(overall) > 0 || len(masked) > 0) {
 		defEval := combineConcrete(definite)
-		ovEval := combineConcrete(overallRoutes)
-		if defEval.perm != "" && permCovers(defEval.perm, ovEval.perm) {
-			defEval.hasOverall = true
+		var uncertain []routeGrant
+		hasOverall, hasMasked := false, false
+		for _, r := range overall {
+			if defEval.perm == "" || !permCovers(defEval.perm, r.perm) {
+				uncertain = append(uncertain, r)
+				hasOverall = true
+			}
+		}
+		for _, r := range masked {
+			if defEval.perm == "" || !permCovers(defEval.perm, r.perm) {
+				uncertain = append(uncertain, r)
+				hasMasked = true
+			}
+		}
+		if len(uncertain) == 0 {
+			defEval.hasOverall = len(overall) > 0
 			return defEval
 		}
-		sources := append([]AccessSource(nil), defEval.sources...)
-		sources = append(sources, ovEval.sources...)
-		sources = dedupeSortSources(sources)
+		uncEval := combineConcrete(uncertain)
 		return evaluatedAccess{
 			perm:           defEval.perm,
-			sources:        sources,
-			hasCustom:      defEval.hasCustom || ovEval.hasCustom,
-			hasOverall:     true,
-			overallBound:   ovEval.perm,
+			sources:        dedupeSortSources(append(slices.Clone(defEval.sources), uncEval.sources...)),
+			hasCustom:      defEval.hasCustom || uncEval.hasCustom,
+			hasOverall:     hasOverall,
+			hasMasked:      hasMasked,
+			uncertainBound: uncEval.perm,
 			uncertainAfter: true,
 		}
 	}
-
 	res := combineConcrete(routes)
-	if len(overallRoutes) > 0 {
+	if len(overall) > 0 {
 		res.hasOverall = true
-		res.overallBound = combineConcrete(overallRoutes).perm
+		res.uncertainBound = combineConcrete(overall).perm
 	}
 	return res
 }
@@ -777,74 +751,40 @@ func combineConcrete(routes []routeGrant) evaluatedAccess {
 	if len(routes) == 0 {
 		return evaluatedAccess{}
 	}
-	hasCustom := false
-	hasAdmin := false
-	allSame := true
+	hasCustom, hasAdmin, allSame := false, false, true
 	firstPerm := routes[0].perm
 	for _, r := range routes {
-		if r.perm != firstPerm {
-			allSame = false
-		}
-		if config.Rank(r.perm) < 0 {
-			hasCustom = true
-		}
-		if r.perm == "admin" {
-			hasAdmin = true
-		}
+		allSame = allSame && r.perm == firstPerm
+		hasCustom = hasCustom || config.Rank(r.perm) < 0
+		hasAdmin = hasAdmin || r.perm == "admin"
 	}
-
+	pickPerm := func(target string, custom bool) evaluatedAccess {
+		var sources []AccessSource
+		for _, r := range routes {
+			if r.perm == target {
+				sources = append(sources, r.source)
+			}
+		}
+		return evaluatedAccess{perm: target, sources: dedupeSortSources(sources), hasCustom: custom}
+	}
 	if !hasCustom {
-		bestRank := -1
 		bestPerm := ""
 		for _, r := range routes {
-			if rank := config.Rank(r.perm); rank > bestRank {
-				bestRank = rank
-				bestPerm = r.perm
-			}
+			bestPerm = maxPerm(bestPerm, r.perm)
 		}
-		var sources []AccessSource
-		for _, r := range routes {
-			if r.perm == bestPerm {
-				sources = append(sources, r.source)
-			}
-		}
-		return evaluatedAccess{
-			perm:    bestPerm,
-			sources: dedupeSortSources(sources),
-		}
+		return pickPerm(bestPerm, false)
 	}
-
 	if allSame {
-		var sources []AccessSource
-		for _, r := range routes {
-			sources = append(sources, r.source)
-		}
-		return evaluatedAccess{
-			perm:      firstPerm,
-			sources:   dedupeSortSources(sources),
-			hasCustom: true,
-		}
+		return pickPerm(firstPerm, true)
 	}
-
 	if hasAdmin {
-		var sources []AccessSource
-		for _, r := range routes {
-			if r.perm == "admin" {
-				sources = append(sources, r.source)
-			}
-		}
-		return evaluatedAccess{
-			perm:      "admin",
-			sources:   dedupeSortSources(sources),
-			hasCustom: true,
-		}
+		return pickPerm("admin", true)
 	}
-
 	perms := map[string]bool{}
-	var sources []AccessSource
-	for _, r := range routes {
+	sources := make([]AccessSource, len(routes))
+	for i, r := range routes {
 		perms[r.perm] = true
-		sources = append(sources, r.source)
+		sources[i] = r.source
 	}
 	return evaluatedAccess{
 		perm:         strings.Join(slices.Sorted(maps.Keys(perms)), "+"),
@@ -858,11 +798,12 @@ func dedupeSortSources(sources []AccessSource) []AccessSource {
 	if len(sources) == 0 {
 		return nil
 	}
+	kindOrder := map[string]int{
+		"org_owner": 0, "direct": 1, "direct_retained": 2, "direct_overall": 3,
+		"team": 4, "inherited_team": 5, "masked_team": 6,
+	}
 	slices.SortFunc(sources, func(a, b AccessSource) int {
-		return cmp.Or(
-			cmp.Compare(sourceKindOrder(a.Kind), sourceKindOrder(b.Kind)),
-			strings.Compare(a.Label, b.Label),
-		)
+		return cmp.Or(cmp.Compare(kindOrder[a.Kind], kindOrder[b.Kind]), strings.Compare(a.Label, b.Label))
 	})
 	out := sources[:0]
 	for _, s := range sources {
@@ -874,25 +815,6 @@ func dedupeSortSources(sources []AccessSource) []AccessSource {
 	return slices.Clone(out)
 }
 
-func sourceKindOrder(kind string) int {
-	switch kind {
-	case "org_owner":
-		return 0
-	case "direct":
-		return 1
-	case "direct_retained":
-		return 2
-	case "direct_overall":
-		return 3
-	case "team":
-		return 4
-	case "inherited_team":
-		return 5
-	default:
-		return 6
-	}
-}
-
 func permOutranks(a, b string) bool {
 	if b == "" {
 		return a != ""
@@ -901,30 +823,47 @@ func permOutranks(a, b string) bool {
 	return ra >= 0 && rb >= 0 && ra > rb
 }
 
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func directionBetween(before, after evaluatedAccess) AccessDirection {
+	switch {
+	case before.perm == "":
+		return AccessGain
+	case after.perm == "":
+		return AccessLoss
+	case before.incomparable || after.incomparable || config.Rank(before.perm) < 0 || config.Rank(after.perm) < 0:
+		return AccessChange
+	case config.Rank(after.perm) > config.Rank(before.perm):
+		return AccessUpgrade
+	default:
+		return AccessDowngrade
+	}
+}
+
 func compareEffective(login, repo string, before, after evaluatedAccess, memberBefore, memberAfter, touched bool) (EffectiveAccessChange, bool) {
 	if after.uncertainAfter {
-		if !touched && before.perm == after.overallBound {
+		if !touched && before.perm == after.uncertainBound {
 			return EffectiveAccessChange{}, false
 		}
-		unc := collectUncertainties(AccessChange, before, after, memberBefore, memberAfter)
 		return EffectiveAccessChange{
-			User:          login,
-			Repo:          repo,
-			Direction:     AccessChange,
-			Before:        before.perm,
-			After:         after.perm,
+			User: login, Repo: repo, Direction: AccessChange,
+			Before: before.perm, After: after.perm,
 			AdminExposure: after.perm == "admin" && before.perm != "admin",
 			Certainty:     CertaintyKnownPath,
-			BeforeSources: before.sources,
-			AfterSources:  after.sources,
-			Uncertainties: unc,
+			BeforeSources: before.sources, AfterSources: after.sources,
+			Uncertainties: collectUncertainties(AccessChange, before, after, memberBefore, memberAfter),
 		}, true
 	}
-
 	if before.perm == "" && after.perm == "" {
 		return EffectiveAccessChange{}, false
 	}
-
 	if before.perm == after.perm {
 		if !touched {
 			return EffectiveAccessChange{}, false
@@ -935,99 +874,43 @@ func compareEffective(login, repo string, before, after evaluatedAccess, memberB
 			certainty = CertaintyKnownPath
 		}
 		return EffectiveAccessChange{
-			User:          login,
-			Repo:          repo,
-			Direction:     AccessRetained,
-			Before:        before.perm,
-			After:         after.perm,
-			Certainty:     certainty,
-			BeforeSources: before.sources,
-			AfterSources:  after.sources,
-			Uncertainties: unc,
+			User: login, Repo: repo, Direction: AccessRetained,
+			Before: before.perm, After: after.perm, Certainty: certainty,
+			BeforeSources: before.sources, AfterSources: after.sources, Uncertainties: unc,
 		}, true
 	}
-
-	var dir AccessDirection
-	switch {
-	case before.perm == "":
-		dir = AccessGain
-	case after.perm == "":
-		dir = AccessLoss
-	case before.incomparable || after.incomparable || config.Rank(before.perm) < 0 || config.Rank(after.perm) < 0:
-		dir = AccessChange
-	case config.Rank(after.perm) > config.Rank(before.perm):
-		dir = AccessUpgrade
-	default:
-		dir = AccessDowngrade
-	}
-
+	dir := directionBetween(before, after)
 	unc := collectUncertainties(dir, before, after, memberBefore, memberAfter)
 	certainty := CertaintyDefinite
 	if dir == AccessChange || len(unc) > 0 {
 		certainty = CertaintyKnownPath
 	}
-
 	return EffectiveAccessChange{
-		User:          login,
-		Repo:          repo,
-		Direction:     dir,
-		Before:        before.perm,
-		After:         after.perm,
+		User: login, Repo: repo, Direction: dir,
+		Before: before.perm, After: after.perm,
 		AdminExposure: after.perm == "admin" && before.perm != "admin",
 		Certainty:     certainty,
-		BeforeSources: before.sources,
-		AfterSources:  after.sources,
-		Uncertainties: unc,
+		BeforeSources: before.sources, AfterSources: after.sources, Uncertainties: unc,
 	}, true
 }
 
 func comparePending(login, repo string, activeAfter, pendingEval evaluatedAccess, memberBefore bool) (EffectiveAccessChange, bool) {
-	if pendingEval.perm == "" {
+	if pendingEval.perm == "" || (activeAfter.perm != "" && permCovers(activeAfter.perm, pendingEval.perm)) {
 		return EffectiveAccessChange{}, false
 	}
-	if activeAfter.perm != "" && permCovers(activeAfter.perm, pendingEval.perm) {
+	dir := directionBetween(activeAfter, pendingEval)
+	if dir == AccessDowngrade || dir == AccessLoss {
 		return EffectiveAccessChange{}, false
 	}
-
-	var dir AccessDirection
-	switch {
-	case activeAfter.perm == "":
-		dir = AccessGain
-	case activeAfter.incomparable || pendingEval.incomparable || config.Rank(activeAfter.perm) < 0 || config.Rank(pendingEval.perm) < 0:
-		dir = AccessChange
-	case config.Rank(pendingEval.perm) > config.Rank(activeAfter.perm):
-		dir = AccessUpgrade
-	default:
-		return EffectiveAccessChange{}, false
-	}
-
-	uncSet := map[string]bool{"pending_invitation": true}
-	if memberBefore {
-		uncSet["org_base_permission"] = true
-		uncSet["org_roles"] = true
-	}
-	if activeAfter.perm == "" && pendingEval.perm == "pull" {
-		uncSet["repo_visibility"] = true
-	}
-	if activeAfter.hasOverall || pendingEval.hasOverall {
-		uncSet["ambiguous_direct_access"] = true
-	}
-	if activeAfter.hasCustom || pendingEval.hasCustom || config.Rank(pendingEval.perm) < 0 || (activeAfter.perm != "" && config.Rank(activeAfter.perm) < 0) {
-		uncSet["custom_role"] = true
-	}
-
+	unc := collectUncertainties(dir, activeAfter, pendingEval, memberBefore, false)
+	unc = append(unc, "pending_invitation")
+	slices.Sort(unc)
 	return EffectiveAccessChange{
-		User:          login,
-		Repo:          repo,
-		Direction:     dir,
-		Before:        activeAfter.perm,
-		After:         pendingEval.perm,
-		Pending:       true,
+		User: login, Repo: repo, Direction: dir,
+		Before: activeAfter.perm, After: pendingEval.perm, Pending: true,
 		AdminExposure: pendingEval.perm == "admin" && activeAfter.perm != "admin",
 		Certainty:     CertaintyPending,
-		BeforeSources: activeAfter.sources,
-		AfterSources:  pendingEval.sources,
-		Uncertainties: slices.Sorted(maps.Keys(uncSet)),
+		BeforeSources: activeAfter.sources, AfterSources: pendingEval.sources, Uncertainties: unc,
 	}, true
 }
 
@@ -1062,6 +945,9 @@ func collectUncertainties(dir AccessDirection, before, after evaluatedAccess, me
 	if before.hasOverall || after.hasOverall {
 		unc["ambiguous_direct_access"] = true
 	}
+	if after.hasMasked {
+		unc["masked_team_grant"] = true
+	}
 	if before.hasCustom || after.hasCustom || (before.perm != "" && config.Rank(before.perm) < 0) || (after.perm != "" && config.Rank(after.perm) < 0) {
 		unc["custom_role"] = true
 	}
@@ -1073,6 +959,13 @@ func collectUncertainties(dir AccessDirection, before, after evaluatedAccess, me
 
 func sortEffectiveChanges(changes []EffectiveAccessChange) {
 	slices.SortFunc(changes, func(a, b EffectiveAccessChange) int {
+		pA, pB := 0, 0
+		if a.Pending {
+			pA = 1
+		}
+		if b.Pending {
+			pB = 1
+		}
 		return cmp.Or(
 			cmp.Compare(effectivePriority(a), effectivePriority(b)),
 			cmp.Compare(config.Rank(b.After), config.Rank(a.After)),
@@ -1081,7 +974,7 @@ func sortEffectiveChanges(changes []EffectiveAccessChange) {
 			strings.Compare(a.User, b.User),
 			strings.Compare(config.Key(a.Repo), config.Key(b.Repo)),
 			strings.Compare(a.Repo, b.Repo),
-			cmp.Compare(boolRank(a.Pending), boolRank(b.Pending)),
+			cmp.Compare(pA, pB),
 		)
 	})
 }
@@ -1114,17 +1007,9 @@ func effectivePriority(c EffectiveAccessChange) int {
 	}
 }
 
-func boolRank(b bool) int {
-	if b {
-		return 1
-	}
-	return 0
-}
-
 func summarizeEffectiveAccess(changes []EffectiveAccessChange) EffectiveAccessSummary {
 	s := EffectiveAccessSummary{Total: len(changes)}
-	people := map[string]bool{}
-	repos := map[string]bool{}
+	people, repos := map[string]bool{}, map[string]bool{}
 	for _, c := range changes {
 		people[config.Key(c.User)] = true
 		repos[config.Key(c.Repo)] = true
@@ -1157,52 +1042,37 @@ func summarizeEffectiveAccess(changes []EffectiveAccessChange) EffectiveAccessSu
 			}
 		}
 	}
-	s.People = len(people)
-	s.Repositories = len(repos)
+	s.People, s.Repositories = len(people), len(repos)
 	return s
 }
 
 func buildEffectiveNotes(changes []EffectiveAccessChange, orgRoles []string) []string {
-	hasOrgBase := false
-	hasOrgRoles := false
-	hasVisibility := false
-	hasAmbiguous := false
-	hasCustom := false
+	seen := map[string]bool{}
 	for _, c := range changes {
 		for _, u := range c.Uncertainties {
-			switch u {
-			case "org_base_permission":
-				hasOrgBase = true
-			case "org_roles":
-				hasOrgRoles = true
-			case "repo_visibility":
-				hasVisibility = true
-			case "ambiguous_direct_access":
-				hasAmbiguous = true
-			case "custom_role":
-				hasCustom = true
-			}
+			seen[u] = true
 		}
 	}
-
-	var notes []string
-	var unobserved []string
-	if hasOrgBase {
+	var notes, unobserved []string
+	if seen["org_base_permission"] {
 		unobserved = append(unobserved, "organisation base permissions")
 	}
-	if hasOrgRoles {
+	if seen["org_roles"] {
 		unobserved = append(unobserved, "organisation roles")
 	}
-	if hasVisibility {
+	if seen["repo_visibility"] {
 		unobserved = append(unobserved, "repository visibility")
 	}
 	if len(unobserved) > 0 {
 		notes = append(notes, fmt.Sprintf("Projected from observed direct, team, and owner grants; %s are not observed.", joinList(unobserved)))
 	}
-	if hasAmbiguous {
+	if seen["masked_team_grant"] {
+		notes = append(notes, "Surviving child teams without an explicit repository update may retain direct grants that were previously masked by an ancestor's permission.")
+	}
+	if seen["ambiguous_direct_access"] {
 		notes = append(notes, "Some repositories only report overall collaborator permissions (permissionSources unavailable), so exact direct access levels could not be verified.")
 	}
-	if hasCustom {
+	if seen["custom_role"] {
 		notes = append(notes, "Custom repository roles cannot be ranked against standard roles, so net privilege direction is uncertain.")
 	}
 	if len(orgRoles) > 0 {

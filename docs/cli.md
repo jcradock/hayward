@@ -72,8 +72,8 @@ hayward --json --apply
   - `changes`: deterministic list of person-repository projections (`user`, `repo`, `direction`, optional `before`, optional `after`, `pending`, `admin_exposure`, `certainty`, `before_sources`, `after_sources`, `uncertainties`).
     - `direction`: `"gain"`, `"upgrade"`, `"downgrade"`, `"loss"`, `"retained"`, or `"change"` (when rank cannot be compared or direct access is ambiguous).
     - `certainty`: `"definite"`, `"known_path"`, or `"pending"`.
-    - `before_sources` / `after_sources`: source objects with `kind` (`"org_owner"`, `"direct"`, `"direct_retained"`, `"direct_overall"`, `"team"`, `"inherited_team"`), optional `team`, `grant_team`, `path`, and human-readable `label`.
-    - `uncertainties`: applicable caveat keys (`"org_base_permission"`, `"org_roles"`, `"repo_visibility"`, `"ambiguous_direct_access"`, `"custom_role"`, `"pending_invitation"`).
+    - `before_sources` / `after_sources`: source objects with `kind` (`"org_owner"`, `"direct"`, `"direct_retained"`, `"direct_overall"`, `"team"`, `"inherited_team"`, `"masked_team"`), optional `team`, `grant_team`, `path`, and human-readable `label`.
+    - `uncertainties`: applicable caveat keys (`"org_base_permission"`, `"org_roles"`, `"repo_visibility"`, `"ambiguous_direct_access"`, `"masked_team_grant"`, `"custom_role"`, `"pending_invitation"`).
   - `notes`: human-readable caveats about unobserved permissions, ambiguous direct grants, custom roles, or planned organisation role changes.
 - `blocked`, `renamed`, `waiting`: string arrays.
 - `undeclared`: all undeclared findings (`kind`, `text`), regardless of `--all`.
@@ -212,8 +212,9 @@ Hayward separates verified privilege escalations from newly created paths whose 
 
 Effective access previews are bounded to ordinary GitHub account repository roles visible in the fetched snapshot and need no extra token scopes:
 
+- **Projected final state only:** projections reflect the expected final result assuming every planned write succeeds, not intermediate access during `--apply` or actual post-apply state verified from GitHub. For example, if a plan adds a member to a team that currently holds `admin` and downgrades that team's repository grant later in the same run, the member may temporarily hold `admin` between writes even though the projected final role is lower; a partial apply failure or concurrent change on GitHub can also leave actual access different from the projection.
 - **Organisation base permissions and organisation roles** are not observed (Hayward reads organisation role names and IDs only when configured, never their repository permission definitions), so member gains are reported as known paths rather than definite escalations, and member removals cannot prove zero remaining access.
 - **Repository visibility** is not fetched, so public repositories remain readable regardless of account grants.
-- **Shadowed child-team grants:** GitHub's GraphQL `team.repositories` returns a team's effective permission, so an equal or lower direct grant on a child team hidden beneath an ancestor's grant cannot be distinguished beforehand.
+- **Shadowed child-team grants:** GitHub's GraphQL `team.repositories` returns a team's effective permission, so an equal or lower direct grant on a child team hidden beneath an ancestor's grant cannot be distinguished beforehand. When an inherited grant is removed or reduced and the child team survives without an explicit repository update, Hayward marks the entry uncertain (`masked_team_grant`) rather than claiming a confirmed loss or downgrade.
 - **Ambiguous direct grants and custom repository roles:** repositories with overall-only collaborator data (`permissionSources` unavailable) or custom unranked roles are reported as uncertain changes rather than definite gains, losses, or retentions.
 - **Non-account access** such as deploy keys, GitHub Apps, and enterprise owners is outside scope.
