@@ -94,13 +94,17 @@ func formatVersion(ver, rev string, info *debug.BuildInfo) string {
 }
 
 func run(ctx context.Context, args []string, out io.Writer) error {
+	if len(args) > 0 && args[0] == "audit" {
+		return runAudit(ctx, args[1:], out)
+	}
 	flags := flag.NewFlagSet("hayward", flag.ContinueOnError)
 	flags.Usage = func() {
-		fmt.Fprintln(flags.Output(), "Usage: hayward [flags]\nPreview GitHub access changes using GITHUB_TOKEN. No writes unless --apply is set.")
+		fmt.Fprintln(flags.Output(), "Usage: hayward [flags]\n       hayward audit --user <login> [flags]\nPreview GitHub access changes using GITHUB_TOKEN. No writes unless --apply is set.")
 		flags.PrintDefaults()
 	}
 	file := flags.String("config", "hayward.yaml", "configuration file")
 	apply := flags.Bool("apply", false, "apply changes to GitHub")
+	verify := flags.Bool("verify", false, "re-read GitHub after --apply to verify managed state")
 	validate := flags.Bool("validate", false, "check configuration offline")
 	importing := flags.Bool("import", false, "export existing GitHub access as YAML (writes hayward.yaml by default)")
 	output := flags.String("output", "hayward.yaml", "output file for --import, or - for stdout")
@@ -209,6 +213,9 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if *org != "" {
 		return errors.New("--org is only used with --import")
 	}
+	if *verify && !*apply {
+		return errors.New("--verify requires --apply")
+	}
 	if *jsonOut && *validate {
 		return errors.New("--json cannot be combined with --validate")
 	}
@@ -251,39 +258,63 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			Apply:       *apply,
 			Strict:      *strict,
 			OnlyInvites: *onlyInvites,
+			Verify:      *verify,
 			Limits:      limits,
 		}
 		var applyReport *access.JSONApply
+		var verification *access.Verification
 		var runErr error
 		if err := limits.Check(plan); err != nil {
 			runErr = err
 			if *apply {
 				applyReport = access.SkippedApplyReport(plan, err)
 			}
+			if *verify {
+				verification = access.SkippedVerification(false, err)
+			}
 		} else if len(plan.Blocked) > 0 {
 			runErr = fmt.Errorf("%d blocked", len(plan.Blocked))
 			if *apply {
 				applyReport = access.SkippedApplyReport(plan, runErr)
 			}
+			if *verify {
+				verification = access.SkippedVerification(false, runErr)
+			}
 		} else if *apply {
 			if len(plan.Changes) > 0 {
 				applyReport, runErr = access.ApplyWithReport(ctx, client, plan, live, limits)
+				if *verify {
+					if runErr != nil {
+						verification = access.SkippedVerification(false, runErr)
+					} else {
+						verification, runErr = verifyAfterApply(ctx, client, head, plan, *onlyInvites, *invitations)
+					}
+				}
 			} else {
 				applyReport = access.SkippedApplyReport(plan, nil)
+				if *verify {
+					verification = access.SkippedVerification(true, nil)
+				}
 			}
 		} else if *strict && len(plan.Changes)+len(plan.Renamed) > 0 {
 			runErr = errors.New("GitHub does not match the configuration")
 		}
 		fmt.Fprintf(os.Stderr, "\n%d requests in %s, %d REST and %d GraphQL left this hour\n", client.Requests, time.Since(started).Round(time.Second), client.Remaining["core"], client.Remaining["graphql"])
 		report := access.BuildJSONReport(plan, jsonOpts, applyReport, runErr)
+		if verification != nil {
+			report.Verification = verification.ToJSON()
+		}
 		if err := access.WriteJSONReport(out, report); err != nil {
 			return err
 		}
 		return runErr
 	}
 
+	defer func() {
+		fmt.Fprintf(os.Stderr, "\n%d requests in %s, %d REST and %d GraphQL left this hour\n", client.Requests, time.Since(started).Round(time.Second), client.Remaining["core"], client.Remaining["graphql"])
+	}()
+
 	plan.RenderWithOptions(out, access.RenderOptions{All: *all, Limits: limits, Color: color})
-	fmt.Fprintf(os.Stderr, "\n%d requests in %s, %d REST and %d GraphQL left this hour\n", client.Requests, time.Since(started).Round(time.Second), client.Remaining["core"], client.Remaining["graphql"])
 
 	if err := limits.Check(plan); err != nil {
 		return err
@@ -299,10 +330,105 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		if err := access.Apply(ctx, client, plan, live, limits, access.StyleApplyWriter(out, color)); err != nil {
 			return err
 		}
+		if *verify {
+			verification, verifyErr := verifyAfterApply(ctx, client, head, plan, *onlyInvites, *invitations)
+			access.RenderVerification(out, verification, access.RenderOptions{All: *all, Limits: limits, Color: color})
+			if verifyErr != nil {
+				return verifyErr
+			}
+		}
 	}
 	if *strict && len(plan.Changes)+len(plan.Renamed) > 0 {
 		return errors.New("GitHub does not match the configuration")
 	}
+	return nil
+}
+
+func verifyAfterApply(ctx context.Context, client *github.Client, head *config.Org, appliedPlan *access.Plan, onlyInvites, invitations bool) (*access.Verification, error) {
+	postLive, err := client.Fetch(ctx, head.Name, head.ManagesRoles())
+	if err != nil {
+		return access.FailedVerificationRead(err)
+	}
+	if err := client.Resolve(ctx, postLive, head, invitations); err != nil {
+		return access.FailedVerificationRead(err)
+	}
+	return access.VerifyPostApply(
+		head,
+		appliedPlan,
+		postLive,
+		access.BuildOptions{OnlyInvites: onlyInvites},
+		access.AuditOptions{
+			RolesChecked:          head.ManagesRoles(),
+			AllInvitationsChecked: invitations,
+		},
+	)
+}
+
+func runAudit(ctx context.Context, args []string, out io.Writer) error {
+	flags := flag.NewFlagSet("hayward audit", flag.ContinueOnError)
+	flags.Usage = func() {
+		fmt.Fprintln(flags.Output(), "Usage: hayward audit --user <login> [flags]\nInspect observed GitHub access and pending invitations for one user (read-only).")
+		flags.PrintDefaults()
+	}
+	user := flags.String("user", "", "GitHub login to audit")
+	file := flags.String("config", "hayward.yaml", "configuration file")
+	maxWait := flags.Duration("max-wait", 10*time.Minute, "total rate limit wait")
+	all := flags.Bool("all", false, "show all repositories in text output")
+	jsonOut := flags.Bool("json", false, "write audit output as JSON")
+	noColor := flags.Bool("no-color", false, "disable ANSI colour output")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q, use hayward audit --help", flags.Arg(0))
+	}
+	login := strings.TrimSpace(*user)
+	if login == "" || strings.ContainsAny(login, " \t\r\n/") {
+		return errors.New("audit requires a valid --user")
+	}
+	if *maxWait < 0 {
+		return errors.New("limits cannot be negative")
+	}
+	root, err := os.OpenRoot(filepath.Dir(*file))
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	head, err := config.Load(root.FS(), filepath.Base(*file))
+	if err != nil {
+		return err
+	}
+	token := os.Getenv("GITHUB_TOKEN")
+	if token == "" {
+		return errors.New("GITHUB_TOKEN is required")
+	}
+	client := github.NewClient(token, *maxWait, os.Stderr)
+	started := time.Now()
+	live, err := client.Fetch(ctx, head.Name, head.ManagesRoles())
+	if err != nil {
+		return err
+	}
+	resolveOrg := &config.Org{Name: head.Name}
+	if len(head.Repos) > 0 {
+		resolveOrg.Repos = make(map[string]config.Repo, len(head.Repos))
+		for key, repo := range head.Repos {
+			resolveOrg.Repos[key] = config.Repo{Name: repo.Name}
+		}
+	}
+	if err := client.Resolve(ctx, live, resolveOrg, true); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "\n%d requests in %s, %d REST and %d GraphQL left this hour\n", client.Requests, time.Since(started).Round(time.Second), client.Remaining["core"], client.Remaining["graphql"])
+
+	audit := access.AuditUser(head, live, login, access.AuditOptions{
+		RolesChecked:          head.ManagesRoles(),
+		AllInvitationsChecked: true,
+	})
+	if *jsonOut {
+		return access.WriteUserAuditJSON(out, audit)
+	}
+	color := access.ColorEnabled(out, *noColor, os.Getenv)
+	access.RenderUserAudit(out, audit, access.RenderOptions{All: *all, Color: color})
 	return nil
 }
 

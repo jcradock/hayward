@@ -16,28 +16,31 @@ type JSONOptions struct {
 	Apply       bool
 	Strict      bool
 	OnlyInvites bool
+	Verify      bool
 	Limits      Limits
 }
 
 // JSONReport is the stable machine-readable output for preview and apply runs.
 type JSONReport struct {
-	SchemaVersion   int             `json:"schema_version"`
-	Mode            string          `json:"mode"`
-	Organization    string          `json:"organization"`
-	OK              bool            `json:"ok"`
-	Error           string          `json:"error,omitempty"`
-	DryRun          bool            `json:"dry_run"`
-	Strict          bool            `json:"strict"`
-	OnlyInvites     bool            `json:"only_invites"`
-	Limits          JSONLimits      `json:"limits"`
-	Summary         JSONSummary     `json:"summary"`
-	Changes         []JSONChange    `json:"changes"`
-	EffectiveAccess EffectiveAccess `json:"effective_access"`
-	Blocked         []string        `json:"blocked"`
-	Renamed         []string        `json:"renamed"`
-	Waiting         []string        `json:"waiting"`
-	Undeclared      []JSONFinding   `json:"undeclared"`
-	Apply           *JSONApply      `json:"apply,omitempty"`
+	SchemaVersion   int               `json:"schema_version"`
+	Mode            string            `json:"mode"`
+	Organization    string            `json:"organization"`
+	OK              bool              `json:"ok"`
+	Error           string            `json:"error,omitempty"`
+	DryRun          bool              `json:"dry_run"`
+	Strict          bool              `json:"strict"`
+	OnlyInvites     bool              `json:"only_invites"`
+	Verify          bool              `json:"verify"`
+	Limits          JSONLimits        `json:"limits"`
+	Summary         JSONSummary       `json:"summary"`
+	Changes         []JSONChange      `json:"changes"`
+	EffectiveAccess EffectiveAccess   `json:"effective_access"`
+	Blocked         []string          `json:"blocked"`
+	Renamed         []string          `json:"renamed"`
+	Waiting         []string          `json:"waiting"`
+	Undeclared      []JSONFinding     `json:"undeclared"`
+	Apply           *JSONApply        `json:"apply,omitempty"`
+	Verification    *JSONVerification `json:"verification,omitempty"`
 }
 
 // JSONLimits records configured limits and whether the plan exceeds them.
@@ -125,27 +128,7 @@ func BuildJSONReport(plan *Plan, opts JSONOptions, apply *JSONApply, runErr erro
 		limits.Error = limitErr.Error()
 	}
 
-	changes := make([]JSONChange, 0, len(plan.Changes))
-	for _, change := range plan.Changes {
-		cl := Classify(change)
-		var teams []string
-		if len(change.Teams) > 0 {
-			teams = append([]string(nil), change.Teams...)
-		}
-		changes = append(changes, JSONChange{
-			Op:         change.Op.String(),
-			Kind:       cl.Kind,
-			Removal:    change.Removal,
-			Risky:      cl.Risky,
-			RiskReason: cl.RiskReason,
-			Text:       change.Text,
-			Team:       change.Team,
-			User:       change.User,
-			Repo:       change.Repo,
-			Permission: change.Permission,
-			Teams:      teams,
-		})
-	}
+	changes := buildJSONChanges(plan.Changes)
 
 	blocked := make([]string, len(plan.Blocked))
 	copy(blocked, plan.Blocked)
@@ -154,13 +137,7 @@ func BuildJSONReport(plan *Plan, opts JSONOptions, apply *JSONApply, runErr erro
 	waiting := make([]string, len(plan.Waiting))
 	copy(waiting, plan.Waiting)
 
-	undeclared := make([]JSONFinding, 0, len(plan.Undeclared))
-	for _, finding := range plan.Undeclared {
-		undeclared = append(undeclared, JSONFinding{
-			Kind: finding.Kind,
-			Text: finding.Text,
-		})
-	}
+	undeclared := buildJSONFindings(plan.Undeclared)
 
 	effectiveChanges := make([]EffectiveAccessChange, len(plan.EffectiveAccess.Changes))
 	for i, ch := range plan.EffectiveAccess.Changes {
@@ -178,6 +155,7 @@ func BuildJSONReport(plan *Plan, opts JSONOptions, apply *JSONApply, runErr erro
 		DryRun:        !opts.Apply,
 		Strict:        opts.Strict,
 		OnlyInvites:   opts.OnlyInvites,
+		Verify:        opts.Verify,
 		Limits:        limits,
 		Summary: JSONSummary{
 			TotalChanges:  summary.TotalChanges,
@@ -207,6 +185,42 @@ func BuildJSONReport(plan *Plan, opts JSONOptions, apply *JSONApply, runErr erro
 		report.Error = runErr.Error()
 	}
 	return report
+}
+
+func buildJSONChanges(in []Change) []JSONChange {
+	changes := make([]JSONChange, 0, len(in))
+	for _, change := range in {
+		cl := Classify(change)
+		var teams []string
+		if len(change.Teams) > 0 {
+			teams = append([]string(nil), change.Teams...)
+		}
+		changes = append(changes, JSONChange{
+			Op:         change.Op.String(),
+			Kind:       cl.Kind,
+			Removal:    change.Removal,
+			Risky:      cl.Risky,
+			RiskReason: cl.RiskReason,
+			Text:       change.Text,
+			Team:       change.Team,
+			User:       change.User,
+			Repo:       change.Repo,
+			Permission: change.Permission,
+			Teams:      teams,
+		})
+	}
+	return changes
+}
+
+func buildJSONFindings(in []Finding) []JSONFinding {
+	undeclared := make([]JSONFinding, 0, len(in))
+	for _, finding := range in {
+		undeclared = append(undeclared, JSONFinding{
+			Kind: finding.Kind,
+			Text: finding.Text,
+		})
+	}
+	return undeclared
 }
 
 func nonNilSlice[T any](in []T) []T {

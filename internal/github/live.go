@@ -14,19 +14,20 @@ import (
 )
 
 type Live struct {
-	Seats           int
-	FilledSeats     int
-	Members         map[string]Member
-	Invitations     []Invitation
-	Teams           map[string]*Team
-	Repos           map[string]*Repo
-	RoleIDs         map[string]int64
-	TeamRoles       map[string][]string
-	UserRoles       map[string][]string
-	RepoAliases     map[string]string
-	MissingUsers    map[string]bool
-	UserIDs         map[string]int64
-	RepoInvitations map[string][]RepoInvitation
+	Seats                  int
+	FilledSeats            int
+	Members                map[string]Member
+	Invitations            []Invitation
+	Teams                  map[string]*Team
+	Repos                  map[string]*Repo
+	RoleIDs                map[string]int64
+	TeamRoles              map[string][]string
+	UserRoles              map[string][]string
+	RepoAliases            map[string]string
+	MissingUsers           map[string]bool
+	UserIDs                map[string]int64
+	RepoInvitations        map[string][]RepoInvitation
+	CheckedRepoInvitations map[string]bool
 }
 
 type Member struct {
@@ -137,16 +138,17 @@ const teamReposFields = `pageInfo{hasNextPage endCursor} edges{permission node{n
 
 func (c *Client) Fetch(ctx context.Context, org string, includeRoles bool) (*Live, error) {
 	live := &Live{
-		Members:         map[string]Member{},
-		Teams:           map[string]*Team{},
-		Repos:           map[string]*Repo{},
-		RoleIDs:         map[string]int64{},
-		TeamRoles:       map[string][]string{},
-		UserRoles:       map[string][]string{},
-		RepoAliases:     map[string]string{},
-		MissingUsers:    map[string]bool{},
-		UserIDs:         map[string]int64{},
-		RepoInvitations: map[string][]RepoInvitation{},
+		Members:                map[string]Member{},
+		Teams:                  map[string]*Team{},
+		Repos:                  map[string]*Repo{},
+		RoleIDs:                map[string]int64{},
+		TeamRoles:              map[string][]string{},
+		UserRoles:              map[string][]string{},
+		RepoAliases:            map[string]string{},
+		MissingUsers:           map[string]bool{},
+		UserIDs:                map[string]int64{},
+		RepoInvitations:        map[string][]RepoInvitation{},
+		CheckedRepoInvitations: map[string]bool{},
 	}
 	for _, step := range []func(context.Context, string, *Live) error{
 		c.fetchSeats, c.fetchMembers, c.fetchInvitations, c.fetchTeams,
@@ -828,6 +830,10 @@ func (c *Client) Resolve(ctx context.Context, live *Live, org *config.Org, allIn
 		if err := c.fetchRepoInvitations(ctx, live, org.Name, key); err != nil {
 			return withOrg(org.Name, err)
 		}
+		if live.CheckedRepoInvitations == nil {
+			live.CheckedRepoInvitations = map[string]bool{}
+		}
+		live.CheckedRepoInvitations[key] = true
 	}
 	return nil
 }

@@ -17,6 +17,9 @@ inputs:
   apply:
     description: Make the changes instead of only planning them
     default: 'false'
+  verify:
+    description: Re-read GitHub after applying changes to verify managed state. Ignored unless apply is true
+    default: 'true'
   only-invites:
     description: Only invite declared members who are neither members nor invited
     default: 'false'
@@ -52,6 +55,7 @@ runs:
         MAX_REMOVALS: ${{ inputs.max-removals }}
         ONLY_INVITES: ${{ inputs.only-invites }}
         STRICT: ${{ inputs.strict }}
+        VERIFY: ${{ inputs.verify }}
       run: |
         set -o pipefail
         report=$(mktemp "$RUNNER_TEMP/hayward.XXXXXXXX")
@@ -66,7 +70,7 @@ runs:
           arguments+=(--max-removals "$MAX_REMOVALS")
         fi
         if [ "$APPLY" = true ]; then
-          arguments+=(--apply)
+          arguments+=(--apply --verify="$VERIFY")
         else
           arguments+=(--strict="$STRICT")
         fi
