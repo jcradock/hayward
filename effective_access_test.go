@@ -258,3 +258,66 @@ func TestCLIEffectiveAccessJoinWhileDetachingMaskedAdmin(t *testing.T) {
 		})
 	}
 }
+
+func TestCLIReviewIDBindingAndMaxAdminExposures(t *testing.T) {
+	sim := newSimGitHub(t, "acme")
+	sim.addMember("alice", 1, true)
+	sim.addMember("lee", 2, false)
+	sim.addTeam("ops", "Ops", "", true, "notifications_enabled")
+	sim.addRepo("api", false)
+	sim.setTeamGrant("ops", "api", "pull")
+
+	cfg := "version: 1\norganization: acme\nteams:\n  ops:\n    name: Ops\n    members: [lee]\n"
+	if err := os.WriteFile("hayward.yaml", []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if out, err := runCLIErr(t, "--expect-review-id", "sha256:abc"); !strings.Contains(err.Error(), "--expect-review-id requires --apply") || out != "" {
+		t.Fatalf("unexpected flag error: err=%v out=%q", err, out)
+	}
+	if out, err := runCLIErr(t, "--apply", "--expect-review-id", " "); !strings.Contains(err.Error(), "--expect-review-id cannot be empty") || out != "" {
+		t.Fatalf("unexpected empty review id error: err=%v out=%q", err, out)
+	}
+	if out, err := runCLIErr(t, "--max-admin-exposures", "-1"); !strings.Contains(err.Error(), "limits cannot be negative") || out != "" {
+		t.Fatalf("unexpected negative cap error: err=%v out=%q", err, out)
+	}
+
+	preview := decodeJSONCLIReport(t, runCLI(t, "--json"))
+	if !strings.HasPrefix(preview.ReviewID, "sha256:") {
+		t.Fatalf("missing preview review_id: %+v", preview)
+	}
+
+	sim.setTeamGrant("ops", "api", "admin")
+	sim.resetLog()
+	rawMismatch, err := runCLIErr(t, "--json", "--apply", "--expect-review-id", preview.ReviewID)
+	if !strings.Contains(err.Error(), "does not match expected") {
+		t.Fatalf("expected review_id mismatch error, got %v\n%s", err, rawMismatch)
+	}
+	if _, _, writes, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
+		t.Fatalf("mismatched review_id must stop before writes: %v", writes)
+	}
+	mismatchRep := decodeJSONCLIReport(t, rawMismatch)
+	if mismatchRep.OK || mismatchRep.ReviewID == preview.ReviewID || mismatchRep.ExpectedReviewID != preview.ReviewID || mismatchRep.Apply == nil || mismatchRep.Apply.Attempted {
+		t.Fatalf("unexpected mismatch report: %+v", mismatchRep)
+	}
+
+	sim.resetLog()
+	rawCap, err := runCLIErr(t, "--json", "--apply", "--max-admin-exposures", "0")
+	if !strings.Contains(err.Error(), "--max-admin-exposures=0") {
+		t.Fatalf("expected max-admin-exposures failure, got %v\n%s", err, rawCap)
+	}
+	if _, _, writes, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
+		t.Fatalf("max-admin-exposures=0 must stop before writes: %v", writes)
+	}
+	capRep := decodeJSONCLIReport(t, rawCap)
+	if capRep.OK || !capRep.Limits.Exceeded || capRep.Limits.AdminExposures != 1 || capRep.Limits.MaxAdminExposures == nil || *capRep.Limits.MaxAdminExposures != 0 {
+		t.Fatalf("unexpected cap report: %+v", capRep.Limits)
+	}
+
+	sim.setTeamGrant("ops", "api", "pull")
+	sim.resetLog()
+	applied := decodeJSONCLIReport(t, runCLI(t, "--json", "--apply", "--expect-review-id", preview.ReviewID, "--max-admin-exposures", "0"))
+	if !applied.OK || applied.ReviewID != preview.ReviewID || applied.Apply == nil || !applied.Apply.Attempted || applied.Apply.Applied != 1 {
+		t.Fatalf("expected matching review_id apply to succeed: %+v", applied)
+	}
+}

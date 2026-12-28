@@ -10,7 +10,11 @@ import (
 	"github.com/jcradock/hayward/internal/github"
 )
 
-type Limits struct{ Changes, Removals int }
+type Limits struct {
+	Changes           int
+	Removals          int
+	MaxAdminExposures *int
+}
 
 func (l Limits) Check(p *Plan) error {
 	var errs []error
@@ -19,6 +23,11 @@ func (l Limits) Check(p *Plan) error {
 	}
 	if n := p.Removals(); n > l.Removals {
 		errs = append(errs, fmt.Errorf("planned removals (%d) exceed --max-removals=%d", n, l.Removals))
+	}
+	if l.MaxAdminExposures != nil {
+		if n := p.AdminExposures(); n > *l.MaxAdminExposures {
+			errs = append(errs, fmt.Errorf("planned admin exposures (%d) exceed --max-admin-exposures=%d", n, *l.MaxAdminExposures))
+		}
 	}
 	return errors.Join(errs...)
 }

@@ -1,11 +1,12 @@
 # Safety guarantees
 
-Hayward enforces two core safety invariants across its planner (`internal/access/plan.go`) and applier (`internal/access/apply.go`):
+Hayward enforces core safety invariants across its planner (`internal/access/plan.go`) and applier (`internal/access/apply.go`):
 
 1. **Active organisation owner protection:** no planned or applied sequence can remove, convert, or demote the last active organisation owner.
 2. **Conservative removal limits (`--max-removals`):** permission downgrades and access-reducing hierarchy changes count against `--max-removals` alongside explicit removals.
+3. **Opt-in admin exposure caps (`--max-admin-exposures`) and reviewed preview binding (`--expect-review-id`):** cap planned new `admin` paths (including pending and possible masked admin paths) or require a fresh apply to match a reviewed JSON preview's `review_id` before any writes.
 
-Both operate offline on the fetched snapshot and need no extra GitHub scopes.
+All operate offline on the fetched snapshot and need no extra GitHub scopes.
 
 ## Active organisation owner protection
 

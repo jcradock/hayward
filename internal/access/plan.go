@@ -62,12 +62,16 @@ type Finding struct {
 
 type Plan struct {
 	Org             string
+	Scope           PlanScope
 	Changes         []Change
 	EffectiveAccess EffectiveAccess
 	Waiting         []string
 	Undeclared      []Finding
 	Renamed         []string
 	Blocked         []string
+	renames         []renameRecord
+	waiting         []waitingRecord
+	userIDs         map[string]int64
 }
 
 func (p *Plan) Removals() int {
@@ -78,6 +82,13 @@ func (p *Plan) Removals() int {
 		}
 	}
 	return count
+}
+
+func (p *Plan) AdminExposures() int {
+	if p == nil {
+		return 0
+	}
+	return p.EffectiveAccess.Summary.AdminExposures + p.EffectiveAccess.Summary.PossibleAdminPaths
 }
 
 type builder struct {
@@ -106,7 +117,15 @@ func Build(head *config.Org, live *github.Live) *Plan {
 func BuildWithOptions(head *config.Org, live *github.Live, opts BuildOptions) *Plan {
 	b := &builder{
 		head: head, live: live,
-		plan:         &Plan{Org: head.Name},
+		plan: &Plan{
+			Org: head.Name,
+			Scope: PlanScope{
+				Members:      head.Management.Members,
+				Teams:        head.Management.Teams,
+				Repositories: head.Management.Repositories,
+				OnlyInvites:  opts.OnlyInvites,
+			},
+		},
 		users:        map[string]string{},
 		known:        map[string]bool{},
 		missing:      slices.Sorted(maps.Keys(live.MissingUsers)),
@@ -143,7 +162,60 @@ func BuildWithOptions(head *config.Org, live *github.Live, opts BuildOptions) *P
 		return cmp.Or(strings.Compare(x.Kind, y.Kind), strings.Compare(x.Text, y.Text))
 	})
 	b.plan.EffectiveAccess = projectEffectiveAccess(b.live, b.plan.Changes)
+	b.recordScopeRepoModes()
+	b.recordEffectiveUserIDs()
 	return b.plan
+}
+
+func (b *builder) recordScopeRepoModes() {
+	if b.head.Management.Repositories == config.Unmanaged || len(b.head.Repos) == 0 {
+		return
+	}
+	for _, key := range slices.Sorted(maps.Keys(b.head.Repos)) {
+		repo := b.head.Repos[key]
+		if repo.Management != "" {
+			b.plan.Scope.RepoModes = append(b.plan.Scope.RepoModes, RepoModeScope{
+				Repo: b.repo(key),
+				Mode: repo.Management,
+			})
+		}
+	}
+}
+
+func (b *builder) recordEffectiveUserIDs() {
+	if len(b.plan.EffectiveAccess.Changes) == 0 {
+		return
+	}
+	ids := map[string]int64{}
+	for _, ch := range b.plan.EffectiveAccess.Changes {
+		uk := config.Key(ch.User)
+		if _, ok := ids[uk]; ok {
+			continue
+		}
+		if id := b.lookupUserID(uk, config.Key(ch.Repo)); id != 0 {
+			ids[uk] = id
+		}
+	}
+	if len(ids) > 0 {
+		b.plan.userIDs = ids
+	}
+}
+
+func (b *builder) lookupUserID(userKey, repoKey string) int64 {
+	if m, ok := b.live.Members[userKey]; ok && m.ID != 0 {
+		return m.ID
+	}
+	if id := b.live.UserIDs[userKey]; id != 0 {
+		return id
+	}
+	if repoKey != "" {
+		if r := b.live.Repos[repoKey]; r != nil {
+			if d, ok := r.Direct[userKey]; ok && d.ID != 0 {
+				return d.ID
+			}
+		}
+	}
+	return 0
 }
 
 func (b *builder) hold(login string) bool {
@@ -201,6 +273,7 @@ func (b *builder) members() {
 			}
 			b.users[key] = current
 			b.plan.Renamed = append(b.plan.Renamed, fmt.Sprintf("user %s is now %s", member.Login, b.live.Members[current].Login))
+			b.plan.renames = append(b.plan.renames, renameRecord{Kind: "user", From: key, To: current})
 		}
 		target := b.user(member.Login)
 		if conflicted[target] {
@@ -290,7 +363,7 @@ func (b *builder) members() {
 					continue
 				}
 				b.converted[key] = true
-				b.change(Change{Op: ConvertMember, User: member.Login, Removal: true}, "make %s an outside collaborator instead of a member", member.Login)
+				b.change(Change{Op: ConvertMember, User: member.Login, UserID: member.ID, Removal: true}, "make %s an outside collaborator instead of a member", member.Login)
 				continue
 			}
 			if !b.hold(member.Login) {
@@ -300,7 +373,7 @@ func (b *builder) members() {
 				}
 				b.leaving[key] = true
 				b.seats++
-				b.change(Change{Op: RemoveMember, User: member.Login, Removal: true}, "remove %s from the organisation", member.Login)
+				b.change(Change{Op: RemoveMember, User: member.Login, UserID: member.ID, Removal: true}, "remove %s from the organisation", member.Login)
 			}
 		}
 	}
@@ -333,6 +406,7 @@ func (b *builder) members() {
 				continue
 			}
 			b.plan.Waiting = append(b.plan.Waiting, fmt.Sprintf("%s has not accepted the invitation sent %s", member.Login, invitation.CreatedAt.Format("2 Jan")))
+			b.plan.waiting = append(b.plan.waiting, waitingRecord{Kind: "org", User: key, Permission: invitation.Role})
 			continue
 		}
 		if b.live.MissingUsers[key] {
@@ -517,12 +591,13 @@ func (b *builder) teamMembers(slug string, team config.Team, current *github.Tea
 		}
 		have, exists := current.Members[key]
 		if !exists {
-			b.change(Change{Op: SetTeamMember, Team: slug, User: member.Login, Permission: role}, "add %s to team %s", member.Login, slug)
+			b.change(Change{Op: SetTeamMember, Team: slug, User: member.Login, UserID: member.ID, Permission: role}, "add %s to team %s", member.Login, slug)
 		} else if have.Maintainer != (role == "maintainer") {
 			b.change(Change{
 				Op:         SetTeamMember,
 				Team:       slug,
 				User:       member.Login,
+				UserID:     member.ID,
 				Permission: role,
 				Removal:    have.Maintainer && role != "maintainer",
 			}, "make %s a %s of team %s", member.Login, role, slug)
@@ -532,7 +607,7 @@ func (b *builder) teamMembers(slug string, team config.Team, current *github.Tea
 		if wanted[key] || b.leaving[key] || b.converted[key] || b.hold(member.Login) {
 			continue
 		}
-		b.change(Change{Op: RemoveTeamMember, Team: slug, User: member.Login, Removal: true}, "remove %s from team %s", member.Login, slug)
+		b.change(Change{Op: RemoveTeamMember, Team: slug, User: member.Login, UserID: b.live.Members[key].ID, Removal: true}, "remove %s from team %s", member.Login, slug)
 	}
 }
 
@@ -580,7 +655,7 @@ func (b *builder) roles() {
 				continue
 			}
 			if active && !slices.Contains(b.live.UserRoles[current.Login], name) {
-				b.change(Change{Op: AddUserRole, User: current.Login, Permission: name}, "give user %s the organisation role %s", current.Login, name)
+				b.change(Change{Op: AddUserRole, User: current.Login, UserID: current.ID, Permission: name}, "give user %s the organisation role %s", current.Login, name)
 			}
 		}
 	}
@@ -593,7 +668,7 @@ func (b *builder) roles() {
 				continue
 			}
 			if !b.hold(login) {
-				b.change(Change{Op: RemoveUserRole, User: login, Permission: name, Removal: true}, "take the organisation role %s from user %s", name, login)
+				b.change(Change{Op: RemoveUserRole, User: login, UserID: b.live.Members[config.Key(login)].ID, Permission: name, Removal: true}, "take the organisation role %s from user %s", name, login)
 			}
 		}
 	}
@@ -625,6 +700,7 @@ func (b *builder) repos() {
 				continue
 			}
 			b.plan.Renamed = append(b.plan.Renamed, fmt.Sprintf("repository %s is now %s", repo.Name, live.Name))
+			b.plan.renames = append(b.plan.renames, renameRecord{Kind: "repo", From: key, To: current})
 		}
 		head[current] = repo
 	}
@@ -920,6 +996,7 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 			b.change(Change{
 				Op:         SetCollaborator,
 				User:       want.Login,
+				UserID:     b.lookupUserID(login, key),
 				Repo:       live.Name,
 				Permission: want.Permission,
 				Removal:    isPermissionDowngrade(current, want.Permission),
@@ -933,6 +1010,7 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 			}
 			if !b.converted[login] || retained == "" || permCovers(want.Permission, retained) {
 				b.plan.Waiting = append(b.plan.Waiting, fmt.Sprintf("%s has not accepted access to %s, sent %s", want.Login, live.Name, invitation.CreatedAt.Format("2 Jan")))
+				b.plan.waiting = append(b.plan.waiting, waitingRecord{Kind: "repo", User: login, Repo: key, Permission: invitation.Permission})
 				continue
 			}
 		}
@@ -943,6 +1021,7 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 		b.change(Change{
 			Op:         SetCollaborator,
 			User:       want.Login,
+			UserID:     b.lookupUserID(login, key),
 			Repo:       live.Name,
 			Permission: want.Permission,
 			Removal:    retained != "" && isPermissionDowngrade(retained, want.Permission),
@@ -971,7 +1050,7 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 		case (partial || live.Archived) && !revoked[login]:
 			b.undeclared("direct access", "%s: %s has %s", live.Name, have.Login, text)
 		case revoked[login] || !b.hold(have.Login):
-			b.change(Change{Op: RemoveCollaborator, User: have.Login, Repo: live.Name, Removal: true}, "take direct access to %s from %s, who has %s", live.Name, have.Login, text)
+			b.change(Change{Op: RemoveCollaborator, User: have.Login, UserID: b.lookupUserID(login, key), Repo: live.Name, Removal: true}, "take direct access to %s from %s, who has %s", live.Name, have.Login, text)
 		}
 	}
 	for login := range b.converted {
@@ -992,7 +1071,7 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 		case partial && !revoked[login]:
 			b.undeclared("direct access", "%s: %s would retain %s after conversion", live.Name, memberLogin, retained)
 		case revoked[login] || !b.hold(memberLogin):
-			b.change(Change{Op: RemoveCollaborator, User: memberLogin, Repo: live.Name, Removal: true}, "take direct access to %s from %s, retained from team access (%s)", live.Name, memberLogin, retained)
+			b.change(Change{Op: RemoveCollaborator, User: memberLogin, UserID: b.live.Members[login].ID, Repo: live.Name, Removal: true}, "take direct access to %s from %s, retained from team access (%s)", live.Name, memberLogin, retained)
 		}
 	}
 	for login, invitation := range invited {

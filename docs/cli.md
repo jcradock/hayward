@@ -20,6 +20,8 @@ Hayward previews changes by default and writes to GitHub only when `--apply` is 
 | `--check-invitations` | `false` | Check every active repository for pending invitations |
 | `--max-changes` | `25` | Maximum total planned changes per run |
 | `--max-removals` | `10` | Maximum planned removals per run |
+| `--max-admin-exposures` | unset | Maximum planned new admin paths including pending and possible (non-negative; unset disables the cap) |
+| `--expect-review-id` | `""` | Require the fresh plan's `review_id` to match a reviewed preview before `--apply` |
 | `--max-wait` | `10m` | Total rate-limit wait budget |
 | `--json` | `false` | Emit machine-readable JSON for preview or apply runs |
 | `--no-color` | `false` | Disable ANSI colour output |
@@ -34,6 +36,7 @@ Incompatible flag combinations fail before reading configuration or contacting G
 - `--json` works with preview, `--apply` and `hayward audit` (`--no-color` is accepted as a no-op).
 - `--apply` cannot be combined with `--strict` or `--validate`.
 - `--verify` requires `--apply` (and cannot be combined with `--version`, `--import`, `--validate`, or `--strict`).
+- `--expect-review-id` requires `--apply` and a non-empty value (and cannot be combined with `--version`, `--import`, `--validate`, or `--strict`).
 - `--validate` cannot be combined with `--apply`, `--strict`, `--only-invites`, or `--json`.
 - `--org`, `--output`, and `--include-roles` require `--import`.
 
@@ -66,8 +69,9 @@ hayward audit --user lee --json
 
 ### Schema (`schema_version: 1`)
 
-- `schema_version` (`1`), `mode` (`"preview"` or `"apply"`), `organization`, `ok`, optional `error`, `dry_run`, `strict`, `only_invites`, `verify`.
-- `limits`: `max_changes`, `max_removals`, `changes`, `removals`, `exceeded`, optional `error`. `limits.removals` counts every change with `removal: true` (which can exceed `summary.removals` when a modification such as a role downgrade counts towards `--max-removals`).
+- `schema_version` (`1`), `mode` (`"preview"` or `"apply"`), `organization`, `review_id`, optional `expected_review_id`, `ok`, optional `error`, `dry_run`, `strict`, `only_invites`, `verify`.
+  - `review_id` is a deterministic `sha256:...` digest of the semantic plan: organisation, management scope (including per-repository overrides and `--only-invites`), planned operations (including resolved account IDs, target fields, and prerequisites), projected effective-access changes (including identities, permissions, repositories, source/inheritance paths, and uncertainties), structured renames, waiting invitations, and blocker state. It does not depend on rendered prose or summary counts. Pass it back via `--expect-review-id` (or the `expect-review-id` Action input) to stop `--apply` before writes if live GitHub state or effective impact changes after review.
+- `limits`: `max_changes`, `max_removals`, optional `max_admin_exposures`, `changes`, `removals`, `admin_exposures`, `exceeded`, optional `error`. `limits.removals` counts every change with `removal: true` (which can exceed `summary.removals` when a modification such as a role downgrade counts towards `--max-removals`). `limits.admin_exposures` counts `effective_access.summary.admin_exposures + effective_access.summary.possible_admin_paths` (definite, known, pending, and possible masked admin paths).
 - `summary`: `total_changes`, `additions`, `modifications`, `removals`, `risky`, `blocked`, `renamed`, `waiting`, `undeclared`, `in_sync`. `additions`, `modifications`, and `removals` partition `total_changes` by semantic `kind`.
 - `changes`: ordered list with `op`, `kind` (`"addition"`, `"modification"`, `"removal"`), `removal` (boolean), `risky`, optional `risk_reason`, `text`, and target fields (`team`, `user`, `repo`, `permission`, `teams`) when applicable.
   - Operations (`op`): `create_team`, `update_team`, `remove_member`, `convert_member`, `set_member_role`, `invite`, `set_team_member`, `remove_team_member`, `add_team_role`, `remove_team_role`, `add_user_role`, `remove_user_role`, `set_team_repo`, `remove_team_repo`, `set_collaborator`, `remove_collaborator`, `cancel_repo_invitation`, `delete_team`.
@@ -96,6 +100,7 @@ hayward audit --user lee --json
   "schema_version": 1,
   "mode": "preview",
   "organization": "acme",
+  "review_id": "sha256:...",
   "ok": true,
   "dry_run": true,
   "strict": false,
@@ -106,6 +111,7 @@ hayward audit --user lee --json
     "max_removals": 10,
     "changes": 2,
     "removals": 1,
+    "admin_exposures": 0,
     "exceeded": false
   },
   "summary": {

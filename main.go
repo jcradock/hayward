@@ -117,6 +117,8 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	onlyInvites := flags.Bool("only-invites", false, "limit changes to organisation invitations")
 	invitations := flags.Bool("check-invitations", false, "check every repository for pending invitations")
 	maxRemovals := flags.Int("max-removals", 10, "maximum removals per run")
+	maxAdminExposures := flags.Int("max-admin-exposures", -1, "maximum planned new admin paths including pending and possible (unset by default)")
+	expectReviewID := flags.String("expect-review-id", "", "require the fresh plan review_id to match before --apply")
 	jsonOut := flags.Bool("json", false, "write preview or apply output as JSON")
 	noColor := flags.Bool("no-color", false, "disable ANSI colour output")
 	showVersion := flags.Bool("version", false, "print version and build information")
@@ -139,10 +141,24 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		_, err := fmt.Fprintln(out, versionString())
 		return err
 	}
-	if *maxChanges < 0 || *maxRemovals < 0 || *maxWait < 0 {
+	maxAdminSet := false
+	expectReviewSet := false
+	flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "max-admin-exposures":
+			maxAdminSet = true
+		case "expect-review-id":
+			expectReviewSet = true
+		}
+	})
+	if *maxChanges < 0 || *maxRemovals < 0 || *maxWait < 0 || (maxAdminSet && *maxAdminExposures < 0) {
 		return errors.New("limits cannot be negative")
 	}
 	limits := access.Limits{Changes: *maxChanges, Removals: *maxRemovals}
+	if maxAdminSet {
+		v := *maxAdminExposures
+		limits.MaxAdminExposures = &v
+	}
 	token := os.Getenv("GITHUB_TOKEN")
 	if *importing {
 		var bad string
@@ -216,6 +232,14 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if *verify && !*apply {
 		return errors.New("--verify requires --apply")
 	}
+	if expectReviewSet {
+		if !*apply {
+			return errors.New("--expect-review-id requires --apply")
+		}
+		if strings.TrimSpace(*expectReviewID) == "" {
+			return errors.New("--expect-review-id cannot be empty")
+		}
+	}
 	if *jsonOut && *validate {
 		return errors.New("--json cannot be combined with --validate")
 	}
@@ -258,7 +282,12 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 
 	if *jsonOut {
 		opts := access.JSONOptions{
-			Apply: *apply, Strict: *strict, OnlyInvites: *onlyInvites, Verify: *verify, Limits: limits,
+			Apply:            *apply,
+			Strict:           *strict,
+			OnlyInvites:      *onlyInvites,
+			Verify:           *verify,
+			Limits:           limits,
+			ExpectedReviewID: strings.TrimSpace(*expectReviewID),
 		}
 		applyReport, verification, runErr := executeJSON(ctx, client, head, plan, live, opts, *invitations)
 		report := access.BuildJSONReport(plan, opts, applyReport, runErr)
@@ -271,6 +300,9 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 
 	plan.RenderWithOptions(out, access.RenderOptions{All: *all, Limits: limits, Color: color})
 	if err := limits.Check(plan); err != nil {
+		return err
+	}
+	if err := access.CheckReviewID(plan, *expectReviewID); err != nil {
 		return err
 	}
 	if !*apply {
@@ -311,6 +343,9 @@ func executeJSON(ctx context.Context, client *github.Client, head *config.Org, p
 		return applyRep, v, err
 	}
 	if err := opts.Limits.Check(plan); err != nil {
+		return skip(false, err)
+	}
+	if err := access.CheckReviewID(plan, opts.ExpectedReviewID); err != nil {
 		return skip(false, err)
 	}
 	if len(plan.Blocked) > 0 {

@@ -67,6 +67,7 @@ type Repo struct {
 
 type DirectAccess struct {
 	Login      string
+	ID         int64
 	Permission string
 	Overall    bool
 }
@@ -717,7 +718,7 @@ func (c *Client) fillRepoCollaborators(ctx context.Context, org string, repo *Re
 			if overall {
 				best = overallPerm
 			}
-			repo.Direct[config.Key(edge.Node.Login)] = DirectAccess{Login: edge.Node.Login, Permission: best, Overall: overall}
+			repo.Direct[config.Key(edge.Node.Login)] = DirectAccess{Login: edge.Node.Login, ID: edge.Node.DatabaseID, Permission: best, Overall: overall}
 		}
 		next, err := nextCursor(org, "repository "+repo.Name+" collaborators", collabs.PageInfo, seen)
 		if err != nil {
