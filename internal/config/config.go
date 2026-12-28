@@ -349,6 +349,10 @@ func (o *Org) validate() error {
 		}
 		for parent := t.Parent; parent != ""; {
 			p, ok := o.Teams[parent]
+			if !ok && o.Management.Teams == Partial && t.Privacy != "secret" && identifier.MatchString(parent) && parent == Key(parent) {
+				t.Depth++
+				break
+			}
 			if !ok || p.Privacy == "secret" || t.Privacy == "secret" {
 				return fmt.Errorf("team %s: invalid parent %s", slug, parent)
 			}
