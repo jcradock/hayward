@@ -108,7 +108,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	org := flags.String("org", "", "organisation to import")
 	maxChanges := flags.Int("max-changes", 25, "maximum total changes per run")
 	maxWait := flags.Duration("max-wait", 10*time.Minute, "total rate limit wait")
-	all := flags.Bool("all", false, "show all undeclared access")
+	all := flags.Bool("all", false, "show full details for effective access and undeclared items")
 	strict := flags.Bool("strict", false, "fail a preview on changes or renames")
 	onlyInvites := flags.Bool("only-invites", false, "limit changes to organisation invitations")
 	invitations := flags.Bool("check-invitations", false, "check every repository for pending invitations")

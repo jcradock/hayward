@@ -21,22 +21,23 @@ type JSONOptions struct {
 
 // JSONReport is the stable machine-readable output for preview and apply runs.
 type JSONReport struct {
-	SchemaVersion int           `json:"schema_version"`
-	Mode          string        `json:"mode"`
-	Organization  string        `json:"organization"`
-	OK            bool          `json:"ok"`
-	Error         string        `json:"error,omitempty"`
-	DryRun        bool          `json:"dry_run"`
-	Strict        bool          `json:"strict"`
-	OnlyInvites   bool          `json:"only_invites"`
-	Limits        JSONLimits    `json:"limits"`
-	Summary       JSONSummary   `json:"summary"`
-	Changes       []JSONChange  `json:"changes"`
-	Blocked       []string      `json:"blocked"`
-	Renamed       []string      `json:"renamed"`
-	Waiting       []string      `json:"waiting"`
-	Undeclared    []JSONFinding `json:"undeclared"`
-	Apply         *JSONApply    `json:"apply,omitempty"`
+	SchemaVersion   int             `json:"schema_version"`
+	Mode            string          `json:"mode"`
+	Organization    string          `json:"organization"`
+	OK              bool            `json:"ok"`
+	Error           string          `json:"error,omitempty"`
+	DryRun          bool            `json:"dry_run"`
+	Strict          bool            `json:"strict"`
+	OnlyInvites     bool            `json:"only_invites"`
+	Limits          JSONLimits      `json:"limits"`
+	Summary         JSONSummary     `json:"summary"`
+	Changes         []JSONChange    `json:"changes"`
+	EffectiveAccess EffectiveAccess `json:"effective_access"`
+	Blocked         []string        `json:"blocked"`
+	Renamed         []string        `json:"renamed"`
+	Waiting         []string        `json:"waiting"`
+	Undeclared      []JSONFinding   `json:"undeclared"`
+	Apply           *JSONApply      `json:"apply,omitempty"`
 }
 
 // JSONLimits records configured limits and whether the plan exceeds them.
@@ -161,6 +162,14 @@ func BuildJSONReport(plan *Plan, opts JSONOptions, apply *JSONApply, runErr erro
 		})
 	}
 
+	effectiveChanges := make([]EffectiveAccessChange, len(plan.EffectiveAccess.Changes))
+	for i, ch := range plan.EffectiveAccess.Changes {
+		ch.BeforeSources = nonNilSlice(ch.BeforeSources)
+		ch.AfterSources = nonNilSlice(ch.AfterSources)
+		ch.Uncertainties = nonNilSlice(ch.Uncertainties)
+		effectiveChanges[i] = ch
+	}
+
 	report := JSONReport{
 		SchemaVersion: JSONSchemaVersion,
 		Mode:          mode,
@@ -182,7 +191,12 @@ func BuildJSONReport(plan *Plan, opts JSONOptions, apply *JSONApply, runErr erro
 			Undeclared:    summary.Undeclared,
 			InSync:        summary.InSync,
 		},
-		Changes:    changes,
+		Changes: changes,
+		EffectiveAccess: EffectiveAccess{
+			Summary: plan.EffectiveAccess.Summary,
+			Changes: effectiveChanges,
+			Notes:   nonNilSlice(plan.EffectiveAccess.Notes),
+		},
 		Blocked:    blocked,
 		Renamed:    renamed,
 		Waiting:    waiting,
@@ -193,6 +207,12 @@ func BuildJSONReport(plan *Plan, opts JSONOptions, apply *JSONApply, runErr erro
 		report.Error = runErr.Error()
 	}
 	return report
+}
+
+func nonNilSlice[T any](in []T) []T {
+	out := make([]T, len(in))
+	copy(out, in)
+	return out
 }
 
 // WriteJSONReport encodes report as formatted, HTML-unescaped JSON to w.

@@ -61,12 +61,13 @@ type Finding struct {
 }
 
 type Plan struct {
-	Org        string
-	Changes    []Change
-	Waiting    []string
-	Undeclared []Finding
-	Renamed    []string
-	Blocked    []string
+	Org             string
+	Changes         []Change
+	EffectiveAccess EffectiveAccess
+	Waiting         []string
+	Undeclared      []Finding
+	Renamed         []string
+	Blocked         []string
 }
 
 func (p *Plan) Removals() int {
@@ -146,6 +147,7 @@ func BuildWithOptions(head *config.Org, live *github.Live, opts BuildOptions) *P
 	slices.SortFunc(b.plan.Undeclared, func(x, y Finding) int {
 		return cmp.Or(strings.Compare(x.Kind, y.Kind), strings.Compare(x.Text, y.Text))
 	})
+	b.plan.EffectiveAccess = projectEffectiveAccess(b.live, b.plan.Changes)
 	return b.plan
 }
 
@@ -630,16 +632,20 @@ func (b *builder) teamAccess(slug, repo string) (have, inherited string) {
 }
 
 func (b *builder) liveInherited(slug, repo string) string {
-	team, exists := b.live.Teams[slug]
-	if !exists {
+	return liveInherited(b.live, slug, repo)
+}
+
+func liveInherited(live *github.Live, slug, repo string) string {
+	team, exists := live.Teams[slug]
+	if !exists || team == nil {
 		return ""
 	}
 	best := ""
 	seen := map[string]bool{slug: true}
 	for cur := team.Parent; cur != "" && !seen[cur]; {
 		seen[cur] = true
-		parent, ok := b.live.Teams[cur]
-		if !ok {
+		parent, ok := live.Teams[cur]
+		if !ok || parent == nil {
 			break
 		}
 		best = maxPerm(best, parent.Repos[repo])

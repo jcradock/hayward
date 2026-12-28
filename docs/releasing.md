@@ -6,6 +6,16 @@ Run `./script/check` from a checkout with Bash, Git, OpenSSH, and the Go toolcha
 
 CLI tests validate outgoing REST requests offline against a pinned extract of [GitHub's OpenAPI description](https://github.com/github/rest-api-description) in `testdata/github`. To refresh the extract (or add a new REST operation ID), update `script/update-rest-contract`, run `python3 script/update-rest-contract`, and review the diff.
 
+### Planner memory budget
+
+The [memory test](../internal/access/memory_test.go) runs with the regular Go tests in CI. It plans one team join in an organisation with 200 members, 50 teams and 250 repositories. The planner allocates about 126 KiB per plan on Linux amd64. The test fails above 192 KiB on average, leaving room for variation between Go builds.
+
+The budget measures heap bytes allocated during planning. It excludes fixture setup and does not measure peak process memory. To investigate a regression, run the benchmark on both revisions with the same Go toolchain before changing the limit.
+
+```sh
+go test -run '^$' -bench '^BenchmarkBuildSingleTeamJoin$' -benchmem ./internal/access
+```
+
 ## Release builds
 
 [GoReleaser](../.goreleaser.yaml) and [.github/workflows/release.yml](../.github/workflows/release.yml) build reproducible archives and SHA-256 `checksums.txt` for Linux (`amd64`, `arm64`), macOS (`amd64`, `arm64`), and Windows (`amd64`), using `CGO_ENABLED=0`, `-trimpath`, `-buildvcs=false`, commit-derived timestamps, pinned Go, pinned GoReleaser `v2.20.7`, and SHA-pinned Actions.

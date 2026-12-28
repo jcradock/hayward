@@ -157,6 +157,8 @@ func (p *Plan) RenderWithOptions(w io.Writer, opts RenderOptions) {
 		}
 	}
 
+	renderEffectiveAccess(w, p.EffectiveAccess, opts)
+
 	for _, group := range []struct {
 		title, sign, code string
 		lines             []string
@@ -196,10 +198,289 @@ func (p *Plan) RenderWithOptions(w io.Writer, opts RenderOptions) {
 		return
 	}
 
-	renderSummary(w, summary, c)
+	renderSummary(w, summary, p.EffectiveAccess.Summary, c)
 }
 
-func renderSummary(w io.Writer, s Summary, color bool) {
+const (
+	maxCompactEffectiveGroups = 10
+	maxCompactEffectiveRepos  = 3
+)
+
+type effectiveAccessGroup struct {
+	User                  string
+	Direction             AccessDirection
+	Before                string
+	After                 string
+	Pending               bool
+	AdminExposure         bool
+	PossibleAdminExposure bool
+	Certainty             AccessCertainty
+	BeforeSource          string
+	AfterSource           string
+	Uncertainties         string
+	Repos                 []string
+}
+
+func groupEffectiveChanges(changes []EffectiveAccessChange) []effectiveAccessGroup {
+	var groups []effectiveAccessGroup
+	index := map[string]int{}
+	for _, ch := range changes {
+		beforeSrc := formatAccessSources(ch.BeforeSources)
+		afterSrc := formatAccessSources(ch.AfterSources)
+		unc := strings.Join(ch.Uncertainties, ",")
+		key := strings.Join([]string{
+			ch.User,
+			string(ch.Direction),
+			ch.Before,
+			ch.After,
+			fmt.Sprintf("%t", ch.Pending),
+			fmt.Sprintf("%t", ch.AdminExposure),
+			fmt.Sprintf("%t", ch.PossibleAdminExposure),
+			string(ch.Certainty),
+			beforeSrc,
+			afterSrc,
+			unc,
+		}, "\x00")
+		if idx, ok := index[key]; ok {
+			groups[idx].Repos = append(groups[idx].Repos, ch.Repo)
+			continue
+		}
+		index[key] = len(groups)
+		groups = append(groups, effectiveAccessGroup{
+			User:                  ch.User,
+			Direction:             ch.Direction,
+			Before:                ch.Before,
+			After:                 ch.After,
+			Pending:               ch.Pending,
+			AdminExposure:         ch.AdminExposure,
+			PossibleAdminExposure: ch.PossibleAdminExposure,
+			Certainty:             ch.Certainty,
+			BeforeSource:          beforeSrc,
+			AfterSource:           afterSrc,
+			Uncertainties:         unc,
+			Repos:                 []string{ch.Repo},
+		})
+	}
+	return groups
+}
+
+func formatAccessSources(sources []AccessSource) string {
+	if len(sources) == 0 {
+		return ""
+	}
+	labels := make([]string, len(sources))
+	for i, s := range sources {
+		labels[i] = s.Label
+	}
+	return strings.Join(labels, ", ")
+}
+
+func adminExposureParts(s EffectiveAccessSummary) []string {
+	var parts []string
+	if s.DefiniteAdminEscalations > 0 {
+		parts = append(parts, plural(s.DefiniteAdminEscalations, "definite admin escalation", "definite admin escalations"))
+	}
+	if s.KnownAdminPaths > 0 {
+		parts = append(parts, plural(s.KnownAdminPaths, "known admin path", "known admin paths"))
+	}
+	if s.PendingAdminPaths > 0 {
+		parts = append(parts, plural(s.PendingAdminPaths, "pending admin path", "pending admin paths"))
+	}
+	if s.PossibleAdminPaths > 0 {
+		parts = append(parts, plural(s.PossibleAdminPaths, "possible masked admin path", "possible masked admin paths"))
+	}
+	return parts
+}
+
+func renderEffectiveAccess(w io.Writer, ea EffectiveAccess, opts RenderOptions) {
+	if len(ea.Changes) == 0 && len(ea.Notes) == 0 {
+		return
+	}
+	c := opts.Color
+	s := ea.Summary
+	header := "EFFECTIVE ACCESS"
+	if s.Total > 0 {
+		detail := fmt.Sprintf("%s, %s", plural(s.People, "person", "people"), plural(s.Repositories, "repository", "repositories"))
+		if adminParts := adminExposureParts(s); len(adminParts) > 0 {
+			detail += "; " + strings.Join(adminParts, ", ")
+		}
+		header = fmt.Sprintf("EFFECTIVE ACCESS (%s)", detail)
+	}
+	fmt.Fprintf(w, "\n%s\n", paint(c, ansiBold, header))
+
+	groups := groupEffectiveChanges(ea.Changes)
+	limit := len(groups)
+	truncatedGroups := false
+	if !opts.All && limit > maxCompactEffectiveGroups {
+		limit = maxCompactEffectiveGroups
+		truncatedGroups = true
+	}
+	truncatedRepos := false
+	for _, g := range groups[:limit] {
+		if !opts.All && len(g.Repos) > maxCompactEffectiveRepos {
+			truncatedRepos = true
+		}
+		fmt.Fprintf(w, "  %s\n", formatEffectiveGroupLine(g, opts.All, c))
+	}
+	if truncatedGroups {
+		fmt.Fprintf(w, "  %s\n", paint(c, ansiDim, fmt.Sprintf("... %s omitted.", plural(len(groups)-limit, "more entry", "more entries"))))
+	}
+	if truncatedGroups || truncatedRepos {
+		fmt.Fprintf(w, "  %s\n", paint(c, ansiDim, "Run with --all to list all affected people and repositories."))
+	}
+	for _, note := range ea.Notes {
+		fmt.Fprintf(w, "  %s %s\n", paint(c, ansiDim, "Note:"), paint(c, ansiDim, note))
+	}
+}
+
+func formatEffectiveGroupLine(g effectiveAccessGroup, all, color bool) string {
+	repoText := g.Repos[0]
+	if len(g.Repos) > 1 {
+		if all || len(g.Repos) <= maxCompactEffectiveRepos {
+			repoText = fmt.Sprintf("%s (%s)", plural(len(g.Repos), "repository", "repositories"), strings.Join(g.Repos, ", "))
+		} else {
+			shown := strings.Join(g.Repos[:maxCompactEffectiveRepos], ", ")
+			repoText = fmt.Sprintf("%s (%s, +%d more)", plural(len(g.Repos), "repository", "repositories"), shown, len(g.Repos)-maxCompactEffectiveRepos)
+		}
+	}
+
+	var action, actionColor string
+	uncertainBound := strings.Contains(g.Uncertainties, "masked_team_grant") || strings.Contains(g.Uncertainties, "ambiguous_direct_access")
+	switch {
+	case g.Pending:
+		actionColor = ansiYellow
+		switch {
+		case uncertainBound && g.Before == "" && g.After == "":
+			action = fmt.Sprintf("pending possible access on %s via %s", repoText, g.AfterSource)
+		case uncertainBound && g.Before == "":
+			action = fmt.Sprintf("pending at least %s on %s via %s", g.After, repoText, g.AfterSource)
+		case uncertainBound && g.After == "":
+			action = fmt.Sprintf("pending uncertain %s -> %s on %s", g.Before, g.AfterSource, repoText)
+		case uncertainBound:
+			action = fmt.Sprintf("pending uncertain %s -> at least %s on %s via %s", g.Before, g.After, repoText, g.AfterSource)
+		case g.Before == "":
+			action = fmt.Sprintf("pending %s on %s", g.After, repoText)
+			if g.AfterSource != "" {
+				action += " via " + g.AfterSource
+			}
+		default:
+			action = fmt.Sprintf("pending %s -> %s on %s", g.Before, g.After, repoText)
+			if g.AfterSource != "" {
+				action += " via " + g.AfterSource
+			}
+		}
+	case g.Direction == AccessGain:
+		actionColor = ansiGreen
+		action = fmt.Sprintf("gains %s on %s", g.After, repoText)
+		if g.AfterSource != "" {
+			action += " via " + g.AfterSource
+		}
+	case g.Direction == AccessUpgrade:
+		actionColor = ansiYellow
+		action = fmt.Sprintf("upgrades %s -> %s on %s", g.Before, g.After, repoText)
+		if g.AfterSource != "" {
+			action += " via " + g.AfterSource
+		}
+	case g.Direction == AccessDowngrade:
+		actionColor = ansiRed
+		action = fmt.Sprintf("downgrades %s -> %s on %s", g.Before, g.After, repoText)
+		if g.AfterSource != "" {
+			action += " via " + g.AfterSource
+		}
+		if g.BeforeSource != "" && g.BeforeSource != g.AfterSource {
+			action += fmt.Sprintf(" (was %s)", g.BeforeSource)
+		}
+	case g.Direction == AccessLoss:
+		actionColor = ansiRed
+		action = fmt.Sprintf("loses known %s on %s", g.Before, repoText)
+		if g.BeforeSource != "" {
+			action += fmt.Sprintf(" (was %s)", g.BeforeSource)
+		}
+	case g.Direction == AccessRetained:
+		actionColor = ansiCyan
+		action = fmt.Sprintf("retains %s on %s", g.After, repoText)
+		if g.AfterSource != "" {
+			action += " via " + g.AfterSource
+		}
+		if g.BeforeSource != "" && g.BeforeSource != g.AfterSource {
+			action += fmt.Sprintf(" (was %s)", g.BeforeSource)
+		}
+	default:
+		actionColor = ansiYellow
+		switch {
+		case uncertainBound && g.Before == "" && g.After == "":
+			action = fmt.Sprintf("possible access on %s via %s", repoText, g.AfterSource)
+		case uncertainBound && g.Before == "":
+			action = fmt.Sprintf("gains at least %s on %s via %s", g.After, repoText, g.AfterSource)
+		case g.After == "":
+			action = fmt.Sprintf("uncertain %s -> %s on %s", g.Before, g.AfterSource, repoText)
+			if g.BeforeSource != "" {
+				action += fmt.Sprintf(" (was %s)", g.BeforeSource)
+			}
+		case uncertainBound:
+			action = fmt.Sprintf("uncertain %s -> at least %s on %s via %s", g.Before, g.After, repoText, g.AfterSource)
+			if g.BeforeSource != "" && g.BeforeSource != g.AfterSource && g.Before != g.After {
+				action += fmt.Sprintf(" (was %s)", g.BeforeSource)
+			}
+		default:
+			action = fmt.Sprintf("changes %s -> %s on %s", g.Before, g.After, repoText)
+			if g.AfterSource != "" {
+				action += " via " + g.AfterSource
+			}
+		}
+	}
+
+	tag, tagColor := effectiveTag(g)
+	line := fmt.Sprintf("%s: %s", g.User, paint(color, actionColor, action))
+	if tag != "" {
+		line += " " + paint(color, tagColor, tag)
+	}
+	return line
+}
+
+func effectiveTag(g effectiveAccessGroup) (string, string) {
+	if g.AdminExposure {
+		switch g.Certainty {
+		case CertaintyDefinite:
+			return "[definite admin escalation]", ansiBoldRed
+		case CertaintyKnownPath:
+			return "[known admin path]", ansiBoldRed
+		case CertaintyPending:
+			return "[pending admin path]", ansiBoldRed
+		}
+	}
+	if g.PossibleAdminExposure {
+		if g.Pending {
+			return "[pending possible masked admin path]", ansiBoldRed
+		}
+		return "[possible masked admin path]", ansiBoldRed
+	}
+	if g.Pending {
+		if strings.Contains(g.Uncertainties, "masked_team_grant") {
+			return "[pending possible masked team grant]", ansiYellow
+		}
+		return "[pending acceptance]", ansiYellow
+	}
+	if g.Direction == AccessChange {
+		var reasons []string
+		if strings.Contains(g.Uncertainties, "ambiguous_direct_access") {
+			reasons = append(reasons, "ambiguous direct access")
+		}
+		if strings.Contains(g.Uncertainties, "masked_team_grant") {
+			reasons = append(reasons, "possible masked team grant")
+		}
+		if len(reasons) > 0 {
+			return "[" + strings.Join(reasons, ", ") + "]", ansiYellow
+		}
+		return "[uncertain rank]", ansiYellow
+	}
+	if (g.Direction == AccessGain || g.Direction == AccessUpgrade) && g.Certainty == CertaintyDefinite {
+		return "[definite escalation]", ansiYellow
+	}
+	return "", ""
+}
+
+func renderSummary(w io.Writer, s Summary, ea EffectiveAccessSummary, color bool) {
 	fmt.Fprintf(w, "\n%s\n", paint(color, ansiBold, "SUMMARY"))
 	parts := []string{
 		paint(color, ansiGreen, plural(s.Additions, "addition", "additions")),
@@ -211,6 +492,14 @@ func renderSummary(w io.Writer, s Summary, color bool) {
 		breakdown += "; " + paint(color, ansiBoldRed, fmt.Sprintf("%d risky", s.Risky))
 	}
 	fmt.Fprintf(w, "  Changes: %d total (%s)\n", s.TotalChanges, breakdown)
+
+	if ea.Total > 0 {
+		eaLine := fmt.Sprintf("%s, %s", plural(ea.People, "person", "people"), plural(ea.Repositories, "repository", "repositories"))
+		if adminParts := adminExposureParts(ea); len(adminParts) > 0 {
+			eaLine += " (" + paint(color, ansiBoldRed, strings.Join(adminParts, ", ")) + ")"
+		}
+		fmt.Fprintf(w, "  Effective access: %s\n", eaLine)
+	}
 
 	var other []string
 	if s.Blocked > 0 {
@@ -230,6 +519,10 @@ func renderSummary(w io.Writer, s Summary, color bool) {
 	}
 	if s.Risky > 0 {
 		note := fmt.Sprintf("Review the %s marked [risky: ...] before applying.", plural(s.Risky, "risky change", "risky changes"))
+		fmt.Fprintf(w, "  %s\n", paint(color, ansiBoldRed, note))
+	}
+	if ea.AdminExposures > 0 || ea.PossibleAdminPaths > 0 {
+		note := fmt.Sprintf("Review the %s in EFFECTIVE ACCESS before applying.", joinList(adminExposureParts(ea)))
 		fmt.Fprintf(w, "  %s\n", paint(color, ansiBoldRed, note))
 	}
 }
