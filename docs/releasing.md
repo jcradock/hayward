@@ -6,6 +6,10 @@ Run `./script/check` from a checkout with Bash, Git, OpenSSH, and the Go toolcha
 
 CLI tests validate outgoing REST requests offline against a pinned extract of [GitHub's OpenAPI description](https://github.com/github/rest-api-description) in `testdata/github`. To refresh the extract (or add a new REST operation ID), update `script/update-rest-contract`, run `python3 script/update-rest-contract`, and review the diff.
 
+### README demo
+
+Run `./script/demo` on Linux with Go, Python 3.10+, util-linux `script`, [agg](https://github.com/asciinema/agg) (tested with 1.5.0) and DejaVu Sans Mono installed. It records CLI output from [TestReadmeDemo](../demo_test.go) using the offline GitHub simulator, then renders [the GIF](demo.gif). No GitHub token is needed.
+
 ### Planner memory budget
 
 The [memory test](../internal/access/memory_test.go) runs with the regular Go tests in CI. It plans one team join in an organisation with 200 members, 50 teams and 250 repositories. The planner allocates about 126 KiB per plan on Linux amd64. The test fails above 192 KiB on average, leaving room for variation between Go builds.
