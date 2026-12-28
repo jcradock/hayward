@@ -3,7 +3,7 @@
 Manage GitHub organisation members, teams, and repository access from YAML.
 Hayward previews changes with `hayward plan` and writes to GitHub only when you run `hayward apply`.
 
-![Hayward demo](docs/demo.gif)
+![Hayward imports access, previews a change from read to write, then applies and verifies it](docs/demo.gif)
 
 ## Install
 
