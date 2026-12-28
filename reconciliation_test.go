@@ -1961,3 +1961,56 @@ repositories:
 		t.Fatalf("expected preserved team, grant, collaborator and invitation: %+v", after)
 	}
 }
+
+func TestCLIRenamedMemberCollaboratorAndExternalParent(t *testing.T) {
+	sim := newSimGitHub(t, "acme")
+	sim.oauthScopes = "read:org, admin:org, repo"
+	sim.addMember("alice", 1, true)
+	sim.addMember("lee", 2, false)
+	platform := sim.addTeam("platform", "Platform", "", true, "notifications_disabled")
+	sim.setTeamMember("platform", "alice", true)
+	sim.addRepo("app", false)
+	sim.setCollaborator("app", "lee", "pull")
+
+	cfg := `version: 1
+organization: acme
+management: {members: authoritative, teams: partial, repositories: partial}
+members:
+  alice: {role: admin, id: 1}
+  oldlee: {id: 2}
+teams:
+  product:
+    name: Product
+    parent: platform
+    members: [oldlee]
+repositories:
+  app:
+    collaborators: {oldlee: read}
+`
+	if err := os.WriteFile("hayward.yaml", []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "--apply")
+	reqs, _, writes, _, _, _ := sim.snapshotLogs()
+	for _, req := range reqs {
+		if strings.Contains(req, "oldlee") {
+			t.Fatalf("stale login oldlee used in GitHub request: %v", reqs)
+		}
+	}
+	wantWrites := []string{
+		"POST /orgs/acme/teams",
+		"PUT /orgs/acme/teams/product/memberships/lee",
+	}
+	if !slices.Equal(writes, wantWrites) {
+		t.Fatalf("writes = %v, want %v", writes, wantWrites)
+	}
+	if sim.teams["product"] == nil || sim.teams["product"].parent != "platform" {
+		t.Fatalf("product team = %+v", sim.teams["product"])
+	}
+	if sim.teams["platform"].notifications != "notifications_disabled" || sim.teams["platform"].id != platform.id || !sim.teams["platform"].members["alice"].maintainer {
+		t.Fatalf("external parent platform was modified: %+v", sim.teams["platform"])
+	}
+	if got := sim.repos["app"].collaborators["lee"].permission; got != "pull" {
+		t.Fatalf("lee collaborator permission = %q, want pull", got)
+	}
+}

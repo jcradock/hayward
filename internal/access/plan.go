@@ -85,6 +85,8 @@ type builder struct {
 	live         *github.Live
 	plan         *Plan
 	users        map[string]string
+	conflicted   map[string]string
+	blockedTeams map[string]bool
 	known        map[string]bool
 	missing      []string
 	held         map[string]bool
@@ -183,6 +185,23 @@ func (b *builder) user(login string) string {
 	return config.Key(login)
 }
 
+func (b *builder) userLogin(login string) string {
+	if current, renamed := b.users[config.Key(login)]; renamed {
+		if member, ok := b.live.Members[current]; ok && member.Login != "" {
+			return member.Login
+		}
+		return current
+	}
+	return login
+}
+
+func (b *builder) markConflicted(key, target string) {
+	if b.conflicted == nil {
+		b.conflicted = map[string]string{}
+	}
+	b.conflicted[key] = target
+}
+
 func (b *builder) members() {
 	byID := map[int64]string{}
 	for key, member := range b.live.Members {
@@ -198,6 +217,8 @@ func (b *builder) members() {
 			if _, both := b.head.Members[current]; both {
 				b.blocked("user %s was renamed to %s, which is also declared", member.Login, b.live.Members[current].Login)
 				conflicted[current] = true
+				b.markConflicted(key, current)
+				b.markConflicted(current, current)
 				delete(declared, current)
 				b.known[current] = true
 				continue
@@ -212,14 +233,27 @@ func (b *builder) members() {
 		declared[target] = member
 		b.known[target] = true
 	}
+	if len(b.users) > 0 && len(b.missing) > 0 {
+		b.missing = slices.DeleteFunc(b.missing, func(k string) bool {
+			_, renamed := b.users[k]
+			return renamed
+		})
+	}
 	pending := map[string]github.Invitation{}
 	protectOwners := false
 	guests := map[string]bool{}
 	if !b.onlyInvites {
 		for _, repo := range b.head.Repos {
 			for key := range repo.Collaborators {
-				b.known[key] = true
-				guests[key] = true
+				if _, isConflicted := b.conflicted[key]; isConflicted {
+					continue
+				}
+				target := b.user(key)
+				if _, isConflicted := b.conflicted[target]; isConflicted {
+					continue
+				}
+				b.known[target] = true
+				guests[target] = true
 			}
 		}
 	}
@@ -307,6 +341,7 @@ func (b *builder) members() {
 		member := declared[key]
 		if current, active := b.live.Members[key]; active {
 			if member.ID != 0 && member.ID != current.ID {
+				b.markConflicted(key, key)
 				b.blocked("login %s has a different id", member.Login)
 				continue
 			}
@@ -338,6 +373,7 @@ func (b *builder) members() {
 			continue
 		}
 		if member.ID != 0 && member.ID != b.live.UserIDs[key] {
+			b.markConflicted(key, key)
 			b.blocked("login %s now belongs to a different account than id %d", member.Login, member.ID)
 			continue
 		}
@@ -387,7 +423,8 @@ func (b *builder) takeSeat() bool {
 
 func (b *builder) teams() {
 	desired := b.head.Teams
-	for slug, team := range desired {
+	for _, slug := range slices.Sorted(maps.Keys(desired)) {
+		team := desired[slug]
 		current, exists := b.live.Teams[slug]
 		if team.Notifications == "" {
 			team.Notifications = "notifications_enabled"
@@ -395,6 +432,15 @@ func (b *builder) teams() {
 		if team.Privacy == "" {
 			team.Privacy = "closed"
 		}
+		depth, valid := b.validateTeamHierarchy(slug, team)
+		if !valid {
+			if b.blockedTeams == nil {
+				b.blockedTeams = map[string]bool{}
+			}
+			b.blockedTeams[slug] = true
+			continue
+		}
+		team.Depth = depth
 		if !exists {
 			b.change(Change{Op: CreateTeam, Team: slug, Settings: team}, "create team %s", slug)
 			current = &github.Team{}
@@ -418,6 +464,66 @@ func (b *builder) teams() {
 		}
 		b.change(Change{Op: DeleteTeam, Team: slug, Removal: true}, "delete team %s", slug)
 	}
+}
+
+func parentRelation(cur, direct string) string {
+	if cur == direct {
+		return "parent"
+	}
+	return "ancestor"
+}
+
+func (b *builder) validateTeamHierarchy(slug string, team config.Team) (int, bool) {
+	if team.Privacy == "secret" {
+		if team.Parent != "" {
+			b.blocked("team %s: secret team cannot have parent %s", slug, team.Parent)
+			return 0, false
+		}
+		for _, childSlug := range slices.Sorted(maps.Keys(b.live.Teams)) {
+			child := b.live.Teams[childSlug]
+			if child != nil && child.Parent == slug && b.targetParent(childSlug) == slug {
+				b.blocked("team %s: cannot be secret while child team %s has it as parent", slug, childSlug)
+				return 0, false
+			}
+		}
+		return 0, true
+	}
+	if team.Parent == "" {
+		return 0, true
+	}
+	seen := map[string]bool{slug: true}
+	depth := 0
+	for cur := team.Parent; cur != ""; {
+		if seen[cur] {
+			b.blocked("team %s: parent %s creates a cycle in the team hierarchy", slug, team.Parent)
+			return 0, false
+		}
+		seen[cur] = true
+		depth++
+		if declaredParent, declared := b.head.Teams[cur]; declared {
+			if declaredParent.Privacy == "secret" {
+				b.blocked("team %s: %s team %s is secret", slug, parentRelation(cur, team.Parent), cur)
+				return 0, false
+			}
+			cur = declaredParent.Parent
+			continue
+		}
+		if b.head.Management.Teams != config.Partial {
+			b.blocked("team %s: %s team %s is not declared", slug, parentRelation(cur, team.Parent), cur)
+			return 0, false
+		}
+		liveParent, exists := b.live.Teams[cur]
+		if !exists || liveParent == nil {
+			b.blocked("team %s: %s team %s does not exist", slug, parentRelation(cur, team.Parent), cur)
+			return 0, false
+		}
+		if !liveParent.Closed {
+			b.blocked("team %s: %s team %s is secret", slug, parentRelation(cur, team.Parent), cur)
+			return 0, false
+		}
+		cur = liveParent.Parent
+	}
+	return depth, true
 }
 
 func teamDifferences(want config.Team, have *github.Team) []string {
@@ -483,6 +589,9 @@ func (b *builder) teamMembers(slug string, team config.Team, current *github.Tea
 
 func (b *builder) roles() {
 	for slug, team := range b.head.Teams {
+		if b.blockedTeams[slug] && b.live.Teams[slug] == nil {
+			continue
+		}
 		have := b.live.TeamRoles[slug]
 		want := team.OrgRoles
 		if team.OrgRole != "" {
@@ -585,6 +694,9 @@ func (b *builder) repos() {
 func (b *builder) repoTeams(key string, live *github.Repo, head config.Repo, managed bool) {
 	for team, want := range head.Teams {
 		if _, exists := b.live.Teams[team]; !exists {
+			if b.blockedTeams[team] {
+				continue
+			}
 			if _, declared := b.head.Teams[team]; !declared {
 				b.blocked("repository %s: missing team %s", live.Name, team)
 				continue
@@ -788,6 +900,78 @@ func activePermChanged(have, retained, want string) (current string, changed boo
 	return current, current != want
 }
 
+func (b *builder) resolveRepoCollaborators(repoName string, head config.Repo) (map[string]config.Collaborator, map[string]bool, map[string]bool) {
+	wanted := make(map[string]config.Collaborator, len(head.Collaborators))
+	var revoked map[string]bool
+	if len(head.RevokedCollaborators) > 0 {
+		revoked = make(map[string]bool, len(head.RevokedCollaborators))
+	}
+	var blocked map[string]bool
+	markBlocked := func(target string) {
+		if blocked == nil {
+			blocked = map[string]bool{}
+		}
+		blocked[target] = true
+		delete(wanted, target)
+		delete(revoked, target)
+	}
+	grantConflict := map[string]bool{}
+	for _, login := range slices.Sorted(maps.Keys(head.Collaborators)) {
+		want := head.Collaborators[login]
+		if target, conflicted := b.conflicted[login]; conflicted {
+			markBlocked(target)
+			continue
+		}
+		target := b.user(login)
+		if conflictTarget, conflicted := b.conflicted[target]; conflicted {
+			markBlocked(conflictTarget)
+			continue
+		}
+		if blocked[target] {
+			continue
+		}
+		if _, dup := wanted[target]; dup {
+			markBlocked(target)
+			if !grantConflict[target] {
+				grantConflict[target] = true
+				b.blocked("repository %s: conflicting collaborator aliases for renamed user %s", repoName, b.userLogin(login))
+			}
+			continue
+		}
+		wanted[target] = config.Collaborator{Login: b.userLogin(want.Login), Permission: want.Permission}
+	}
+	revokeConflict := map[string]bool{}
+	for _, login := range slices.Sorted(maps.Keys(head.RevokedCollaborators)) {
+		if target, conflicted := b.conflicted[login]; conflicted {
+			markBlocked(target)
+			continue
+		}
+		target := b.user(login)
+		if conflictTarget, conflicted := b.conflicted[target]; conflicted {
+			markBlocked(conflictTarget)
+			continue
+		}
+		if _, hasGrant := wanted[target]; hasGrant {
+			markBlocked(target)
+			b.blocked("repository %s: conflicting grant and revocation for renamed user %s", repoName, b.userLogin(login))
+			continue
+		}
+		if blocked[target] {
+			continue
+		}
+		if revoked[target] {
+			markBlocked(target)
+			if !revokeConflict[target] {
+				revokeConflict[target] = true
+				b.blocked("repository %s: conflicting collaborator aliases for renamed user %s", repoName, b.userLogin(login))
+			}
+			continue
+		}
+		revoked[target] = true
+	}
+	return wanted, revoked, blocked
+}
+
 func (b *builder) repoCollaborators(key string, live *github.Repo, head config.Repo, managed bool) {
 	invited := map[string]github.RepoInvitation{}
 	for _, invitation := range b.live.RepoInvitations[key] {
@@ -798,20 +982,13 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 		invited[config.Key(invitation.Login)] = invitation
 	}
 	partial := b.head.Management.Repositories == config.Partial
+	wanted := head.Collaborators
 	revoked := head.RevokedCollaborators
-	if len(b.users) > 0 && len(revoked) > 0 {
-		revoked = make(map[string]bool, len(head.RevokedCollaborators))
-		for login := range head.RevokedCollaborators {
-			revoked[b.user(login)] = true
-		}
-		for login := range head.Collaborators {
-			if revoked[b.user(login)] {
-				b.blocked("repository %s: conflicting grant and revocation for renamed user %s", live.Name, b.user(login))
-				return
-			}
-		}
+	var blockedUsers map[string]bool
+	if len(b.users) > 0 || len(b.conflicted) > 0 {
+		wanted, revoked, blockedUsers = b.resolveRepoCollaborators(live.Name, head)
 	}
-	for login, want := range head.Collaborators {
+	for login, want := range wanted {
 		have, active := live.Direct[login]
 		if active && have.Overall {
 			continue
@@ -857,12 +1034,15 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 		}, "give collaborator %s %s on %s%s", want.Login, want.Permission, live.Name, wasOther(retained, want.Permission))
 	}
 	for login, have := range live.Direct {
-		_, wanted := head.Collaborators[login]
-		if managed && have.Overall && (!partial || wanted || revoked[login]) {
+		if blockedUsers[login] {
+			continue
+		}
+		_, isWanted := wanted[login]
+		if managed && have.Overall && (!partial || isWanted || revoked[login]) {
 			b.blocked("repository %s: cannot verify direct access for %s (classic tokens require admin:org)", live.Name, have.Login)
 			continue
 		}
-		if wanted || b.leaving[login] {
+		if isWanted || b.leaving[login] {
 			continue
 		}
 		text := have.Permission
@@ -883,7 +1063,10 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 		}
 	}
 	for login := range b.converted {
-		if _, wanted := head.Collaborators[login]; wanted {
+		if blockedUsers[login] {
+			continue
+		}
+		if _, isWanted := wanted[login]; isWanted {
 			continue
 		}
 		if _, alreadyDirect := live.Direct[login]; alreadyDirect {
@@ -904,7 +1087,10 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 		}
 	}
 	for login, invitation := range invited {
-		if _, wanted := head.Collaborators[login]; wanted {
+		if blockedUsers[login] {
+			continue
+		}
+		if _, isWanted := wanted[login]; isWanted {
 			continue
 		}
 		switch {
@@ -976,6 +1162,32 @@ func (b *builder) linkDependencies() {
 			if updIdx, updating := updateTeam[slug]; updating {
 				addRequirement(&b.plan.Changes[delIdx], changeKey(b.plan.Changes[updIdx]))
 			}
+		}
+	}
+
+	for slug, updIdx := range updateTeam {
+		targetParent := b.targetParent(slug)
+		if targetParent == "" {
+			continue
+		}
+		var pathReqs []string
+		seen := map[string]bool{}
+		for cur := targetParent; cur != "" && !seen[cur]; {
+			if cur == slug {
+				for _, req := range pathReqs {
+					addRequirement(&b.plan.Changes[updIdx], req)
+				}
+				break
+			}
+			seen[cur] = true
+			if stepUpdIdx, ok := updateTeam[cur]; ok {
+				pathReqs = append(pathReqs, changeKey(b.plan.Changes[stepUpdIdx]))
+			}
+			t := b.live.Teams[cur]
+			if t == nil {
+				break
+			}
+			cur = t.Parent
 		}
 	}
 
@@ -1150,11 +1362,7 @@ func (b *builder) losesTeamParent(haveParent, wantParent string) bool {
 			return false
 		}
 		seen[cur] = true
-		parent, ok := b.head.Teams[cur]
-		if !ok {
-			break
-		}
-		cur = parent.Parent
+		cur = b.targetParent(cur)
 	}
 	return true
 }

@@ -24,6 +24,7 @@ func TestLeastPrivilegeCLI(t *testing.T) {
 	t.Cleanup(func() { http.DefaultTransport = old })
 	var mode string
 	var drift bool
+	var paginated bool
 	http.DefaultTransport = checkedTransport(t, func(r *http.Request) (*http.Response, error) {
 		deny := func(reason string) (*http.Response, error) {
 			t.Errorf("%s permission regression: %s (%s %s). Keep default reads within read:org + repo and gate writes behind --apply.", mode, reason, r.Method, r.URL.Path)
@@ -49,15 +50,24 @@ func TestLeastPrivilegeCLI(t *testing.T) {
 			if err := checkReadQuery(payload.Query); err != nil {
 				return deny(err.Error())
 			}
-			members := `{"role":"ADMIN","node":{"login":"alice","databaseId":1}}`
-			if drift {
-				members += `,{"role":"MEMBER","node":{"login":"unexpected","databaseId":2}}`
-			}
-			body = fmt.Sprintf(`{"data":{"organization":{
+			if strings.Contains(payload.Query, "repository(name:$name)") {
+				paginated = true
+				body = `{"data":{"organization":{"repository":{"collaborators":{"pageInfo":{"hasNextPage":false,"endCursor":""},"edges":[]}}}}}`
+			} else {
+				members := `{"role":"ADMIN","node":{"login":"alice","databaseId":1}}`
+				if drift {
+					members += `,{"role":"MEMBER","node":{"login":"unexpected","databaseId":2}}`
+				}
+				repoCollab := `"edges":[]`
+				if mode == "preview with drift" {
+					repoCollab = `"pageInfo":{"hasNextPage":true,"endCursor":"c1"},"edges":[]`
+				}
+				body = fmt.Sprintf(`{"data":{"organization":{
  "membersWithRole":{"edges":[%s]},
  "teams":{"nodes":[]},
- "repositories":{"nodes":[{"name":"app","collaborators":{"edges":[]}}]}
- }}}`, members)
+ "repositories":{"nodes":[{"name":"app","collaborators":{%s}}]}
+ }}}`, members, repoCollab)
+			}
 		default:
 			return deny("unreviewed endpoint or write")
 		}
@@ -88,8 +98,8 @@ func TestLeastPrivilegeCLI(t *testing.T) {
 	mode = "preview with drift"
 	drift = true
 	var preview strings.Builder
-	if err := run(t.Context(), nil, &preview); err != nil || !strings.Contains(preview.String(), "remove unexpected") {
-		t.Fatalf("expected a proposed removal, got %v, %s", err, preview.String())
+	if err := run(t.Context(), nil, &preview); err != nil || !strings.Contains(preview.String(), "remove unexpected") || !paginated {
+		t.Fatalf("expected a proposed removal and paginated repo read, got err=%v paginated=%v out=%s", err, paginated, preview.String())
 	}
 }
 
@@ -99,7 +109,7 @@ func checkReadQuery(query string) error {
 	const reviewed = `query org String after organization login membersWithRole first
  pageInfo hasNextPage endCursor edges role node databaseId teams nodes slug name
  description privacy notificationSetting parentTeam members membership IMMEDIATE
- repositories permission isArchived collaborators affiliation DIRECT`
+ repositories repository permission isArchived collaborators affiliation DIRECT`
 	names := regexp.MustCompile(`[_A-Za-z][_0-9A-Za-z]*`).FindAllString(query, -1)
 	if len(names) == 0 || names[0] != "query" {
 		return fmt.Errorf("expected a GraphQL query")
