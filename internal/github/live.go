@@ -583,34 +583,43 @@ func (c *Client) fetchRoles(ctx context.Context, org string, live *Live) error {
 	return nil
 }
 
-func (c *Client) fetchRepos(ctx context.Context, org string, live *Live) error {
-	const sources = "permissionSources{roleName source{__typename}}"
-	repoQuery := `query($org:String!,$after:String){organization(login:$org){repositories(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{name isArchived collaborators(affiliation:DIRECT,first:100){pageInfo{hasNextPage} edges{permission ` + sources + ` node{login databaseId}}}}}}}`
-	if c.omitPermissionSources {
-		repoQuery = strings.Replace(repoQuery, sources, "", 1)
+type collaboratorEdge struct {
+	Permission        string
+	PermissionSources []struct {
+		RoleName string
+		Source   struct {
+			Typename string `json:"__typename"`
+		}
 	}
+	Node *userNode
+}
+
+type collaboratorPage struct {
+	PageInfo pageInfo
+	Edges    []*collaboratorEdge
+}
+
+const collaboratorSources = "permissionSources{roleName source{__typename}}"
+
+func collaboratorFields(omitSources bool) string {
+	if omitSources {
+		return `pageInfo{hasNextPage endCursor} edges{permission node{login databaseId}}`
+	}
+	return `pageInfo{hasNextPage endCursor} edges{permission ` + collaboratorSources + ` node{login databaseId}}`
+}
+
+func (c *Client) fetchRepos(ctx context.Context, org string, live *Live) error {
 	type orgRepoPage struct {
 		PageInfo pageInfo
 		Nodes    []*struct {
 			Name          string
 			IsArchived    bool
-			Collaborators *struct {
-				PageInfo pageInfo
-				Edges    []*struct {
-					Permission        string
-					PermissionSources []struct {
-						RoleName string
-						Source   struct {
-							Typename string `json:"__typename"`
-						}
-					}
-					Node *userNode
-				}
-			}
+			Collaborators *collaboratorPage
 		}
 	}
 	seen := map[string]bool{}
 	for cursor := (*string)(nil); ; {
+		repoQuery := `query($org:String!,$after:String){organization(login:$org){repositories(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{name isArchived collaborators(affiliation:DIRECT,first:100){` + collaboratorFields(c.omitPermissionSources) + `}}}}}`
 		result, err := query[struct {
 			Organization *struct {
 				Repositories *orgRepoPage
@@ -618,10 +627,9 @@ func (c *Client) fetchRepos(ctx context.Context, org string, live *Live) error {
 		}](ctx, c, repoQuery,
 			map[string]any{"org": org, "after": cursor})
 		if err != nil {
-			// Only retry a denial specific to this optional GraphQL field.
 			var gqlErr *GraphQLError
-			if strings.Contains(repoQuery, sources) && errors.As(err, &gqlErr) && isPermissionSourcesDenial(gqlErr.raw) {
-				repoQuery = strings.Replace(repoQuery, sources, "", 1)
+			if !c.omitPermissionSources && errors.As(err, &gqlErr) && isPermissionSourcesDenial(gqlErr.raw) {
+				c.omitPermissionSources = true
 				continue
 			}
 			return fmt.Errorf("repositories: %w", err)
@@ -649,48 +657,9 @@ func (c *Client) fetchRepos(ctx context.Context, org string, live *Live) error {
 					Hint:   repoVisibilityHint,
 				}
 			}
-			if node.Collaborators == nil || node.Collaborators.Edges == nil {
-				return &VisibilityError{
-					Org:    org,
-					Reason: fmt.Sprintf("repository %s: the token cannot read collaborators", node.Name),
-					Hint:   "reading repository collaborators requires repository admin or organisation owner access with repo (classic tokens) or Repository Administration: Read and Metadata: Read on All repositories (GitHub Apps / fine-grained tokens)",
-				}
-			}
-			if node.Collaborators.PageInfo.HasNextPage {
-				return &VisibilityError{
-					Org:    org,
-					Reason: fmt.Sprintf("repository %s: more than 100 direct collaborators is not supported", node.Name),
-					Hint:   "reduce direct collaborators to 100 or fewer (for example by moving access to teams)",
-				}
-			}
 			repo := &Repo{Name: node.Name, Archived: node.IsArchived, Direct: map[string]DirectAccess{}}
-			for _, edge := range node.Collaborators.Edges {
-				if edge == nil || edge.Node == nil || edge.Node.Login == "" {
-					return &VisibilityError{
-						Org:    org,
-						Reason: fmt.Sprintf("repository %s: GraphQL returned a null or redacted collaborator entry", node.Name),
-						Hint:   repoVisibilityHint,
-					}
-				}
-				overallPerm := permission(edge.Permission)
-				if overallPerm == "" {
-					return &VisibilityError{
-						Org:    org,
-						Reason: fmt.Sprintf("repository %s: cannot read collaborator permission for %s", node.Name, edge.Node.Login),
-						Hint:   repoVisibilityHint,
-					}
-				}
-				best := ""
-				for _, source := range edge.PermissionSources {
-					if role := permission(source.RoleName); source.Source.Typename == "Repository" && role != "" && (best == "" || config.Rank(role) > config.Rank(best)) {
-						best = role
-					}
-				}
-				overall := best == ""
-				if overall {
-					best = overallPerm
-				}
-				repo.Direct[config.Key(edge.Node.Login)] = DirectAccess{Login: edge.Node.Login, Permission: best, Overall: overall}
+			if err := c.fillRepoCollaborators(ctx, org, repo, node.Collaborators); err != nil {
+				return err
 			}
 			live.Repos[config.Key(node.Name)] = repo
 		}
@@ -702,6 +671,83 @@ func (c *Client) fetchRepos(ctx context.Context, org string, live *Live) error {
 			return nil
 		}
 		cursor = next
+	}
+}
+
+func (c *Client) fillRepoCollaborators(ctx context.Context, org string, repo *Repo, collabs *collaboratorPage) error {
+	type repoCollabResult struct {
+		Organization *struct {
+			Repository *struct {
+				Collaborators *collaboratorPage
+			}
+		}
+	}
+	seen := map[string]bool{}
+	for {
+		if collabs == nil || collabs.Edges == nil {
+			return &VisibilityError{
+				Org:    org,
+				Reason: fmt.Sprintf("repository %s: the token cannot read collaborators", repo.Name),
+				Hint:   "reading repository collaborators requires repository admin or organisation owner access with repo (classic tokens) or Repository Administration: Read and Metadata: Read on All repositories (GitHub Apps / fine-grained tokens)",
+			}
+		}
+		for _, edge := range collabs.Edges {
+			if edge == nil || edge.Node == nil || edge.Node.Login == "" {
+				return &VisibilityError{
+					Org:    org,
+					Reason: fmt.Sprintf("repository %s: GraphQL returned a null or redacted collaborator entry", repo.Name),
+					Hint:   repoVisibilityHint,
+				}
+			}
+			overallPerm := permission(edge.Permission)
+			if overallPerm == "" {
+				return &VisibilityError{
+					Org:    org,
+					Reason: fmt.Sprintf("repository %s: cannot read collaborator permission for %s", repo.Name, edge.Node.Login),
+					Hint:   repoVisibilityHint,
+				}
+			}
+			best := ""
+			for _, source := range edge.PermissionSources {
+				if role := permission(source.RoleName); source.Source.Typename == "Repository" && role != "" && (best == "" || config.Rank(role) > config.Rank(best)) {
+					best = role
+				}
+			}
+			overall := best == ""
+			if overall {
+				best = overallPerm
+			}
+			repo.Direct[config.Key(edge.Node.Login)] = DirectAccess{Login: edge.Node.Login, Permission: best, Overall: overall}
+		}
+		next, err := nextCursor(org, "repository "+repo.Name+" collaborators", collabs.PageInfo, seen)
+		if err != nil {
+			return err
+		}
+		if next == nil {
+			return nil
+		}
+		for {
+			collabQuery := `query($org:String!,$name:String!,$after:String){organization(login:$org){repository(name:$name){collaborators(affiliation:DIRECT,first:100,after:$after){` + collaboratorFields(c.omitPermissionSources) + `}}}}`
+			result, err := query[repoCollabResult](ctx, c, collabQuery,
+				map[string]any{"org": org, "name": repo.Name, "after": *next})
+			if err != nil {
+				var gqlErr *GraphQLError
+				if !c.omitPermissionSources && errors.As(err, &gqlErr) && isPermissionSourcesDenial(gqlErr.raw) {
+					c.omitPermissionSources = true
+					continue
+				}
+				return fmt.Errorf("repository %s collaborators: %w", repo.Name, err)
+			}
+			if result.Organization == nil || result.Organization.Repository == nil || result.Organization.Repository.Collaborators == nil || result.Organization.Repository.Collaborators.Edges == nil {
+				return &VisibilityError{
+					Org:    org,
+					Reason: fmt.Sprintf("repository %s: GraphQL returned missing or null collaborators while paginating", repo.Name),
+					Hint:   "reading repository collaborators requires repository admin or organisation owner access with repo (classic tokens) or Repository Administration: Read and Metadata: Read on All repositories (GitHub Apps / fine-grained tokens)",
+				}
+			}
+			collabs = result.Organization.Repository.Collaborators
+			break
+		}
 	}
 }
 
@@ -785,12 +831,14 @@ func (c *Client) Resolve(ctx context.Context, live *Live, org *config.Org, allIn
 	for _, invitation := range live.Invitations {
 		active[config.Key(invitation.Login)] = true
 	}
-	ids := map[int64]bool{}
-	for _, member := range live.Members {
-		ids[member.ID] = true
+	byID := map[int64]string{}
+	for key, member := range live.Members {
+		if member.ID != 0 {
+			byID[member.ID] = key
+		}
 	}
 	for key, member := range org.Members {
-		if !active[key] && !ids[member.ID] {
+		if !active[key] && (member.ID == 0 || byID[member.ID] == "") {
 			if err := c.resolveUser(ctx, live, member.Login); err != nil {
 				return withOrg(org.Name, err)
 			}
@@ -811,10 +859,19 @@ func (c *Client) Resolve(ctx context.Context, live *Live, org *config.Org, allIn
 			continue
 		}
 		for login, collaborator := range declared.Collaborators {
-			if _, has := repo.Direct[login]; !has {
+			target := login
+			if current := byID[org.Members[login].ID]; current != "" && current != login {
+				if _, conflict := org.Members[current]; conflict {
+					continue
+				}
+				target = current
+			}
+			if _, has := repo.Direct[target]; !has {
 				check[key] = true
-				if err := c.resolveUser(ctx, live, collaborator.Login); err != nil {
-					return withOrg(org.Name, err)
+				if _, member := live.Members[target]; !member {
+					if err := c.resolveUser(ctx, live, collaborator.Login); err != nil {
+						return withOrg(org.Name, err)
+					}
 				}
 			}
 		}

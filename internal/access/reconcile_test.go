@@ -871,3 +871,31 @@ func assertRequirementsOrdered(t *testing.T, plan *Plan) {
 		}
 	}
 }
+
+func TestRenamedCollaboratorConflict(t *testing.T) {
+	head, live := declared(), matching()
+	head.Members["old"] = config.Member{Login: "old", ID: 6}
+	live.Members["new"] = github.Member{Login: "new", ID: 6}
+	app := head.Repos["app"]
+	app.Collaborators["old"] = config.Collaborator{Login: "old", Permission: "push"}
+	app.RevokedCollaborators = map[string]bool{"new": true}
+	head.Repos["app"] = app
+	if plan := Build(head, live); len(plan.Blocked) != 1 || len(plan.Changes) != 0 {
+		t.Fatalf("expected conflicting aliases to block: %v", lines(plan))
+	}
+}
+
+func TestPartialExternalParent(t *testing.T) {
+	head, live := declared(), matching()
+	head.Management.Teams = config.Partial
+	delete(head.Teams, "engineering")
+	for _, parent := range []*github.Team{nil, {Slug: "engineering", Closed: false}, {Slug: "engineering", Closed: true, Parent: "core"}} {
+		delete(live.Teams, "engineering")
+		if parent != nil {
+			live.Teams["engineering"] = parent
+		}
+		if plan := Build(head, live); len(plan.Blocked) == 0 {
+			t.Errorf("accepted invalid parent %+v", parent)
+		}
+	}
+}

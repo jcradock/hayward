@@ -34,8 +34,8 @@ In GitHub Actions, the [built-in workflow token](https://docs.github.com/en/acti
 
 Validate the main file against [hayward.schema.json](../hayward.schema.json) (included fragment files omit `version` and `organization`). Each main file targets one organisation; pass `--config path/to/hayward.yaml` to select a different file.
 
-- **Members:** default role is `member` (`admin` for organisation owners). Adding a numeric GitHub `id` lets Hayward detect renamed accounts instead of planning a removal and new invitation. New members must accept their invitation before Hayward can reconcile maintainer roles.
-- **Teams:** keys must match GitHub's slugified form of `name` (lowercase letters, digits, and underscores separated by hyphens). Optional fields: `description`, `parent`, `privacy` (`closed` or `secret`), and `notification_setting` (`notifications_enabled` or `notifications_disabled`). Declare parents in the same configuration. Secret teams cannot be nested. List each login once per team.
+- **Members:** default role is `member` (`admin` for organisation owners). Adding a numeric GitHub `id` lets Hayward detect renamed accounts across organisation membership, teams, organisation roles, and repository `collaborators` instead of planning a removal and new invitation or treating the old login as missing. New members must accept their invitation before Hayward can reconcile maintainer roles.
+- **Teams:** keys must match GitHub's slugified form of `name` (lowercase letters, digits, and underscores separated by hyphens). Optional fields: `description`, `parent`, `privacy` (`closed` or `secret`), and `notification_setting` (`notifications_enabled` or `notifications_disabled`). Declare parents in the same configuration when `management.teams` is `authoritative`; in `partial` mode, `parent` may reference an existing undeclared team, which Hayward preserves without modification after validating existence, privacy, and cycles against the live hierarchy. Secret teams cannot be nested. List each login once per team.
 - **Organisation roles:** set `org_roles` on members or teams (teams also accept `org_role` for a single role). Omitting the field leaves that entry's role assignments unmanaged; set `org_roles: []` to remove all direct role assignments. Deleting a member or team still removes its access.
 - **Repository permissions** are `read`, `triage`, `write`, `maintain`, and `admin`. Reports display GitHub's API names `pull` and `push` for `read` and `write`. Team grants override `defaults.repositories.teams`. Use `collaborators` for direct user grants, including organisation members. Repositories must already exist and archived repositories are read-only.
 
@@ -59,7 +59,7 @@ Omitting a section leaves it `unmanaged`. Declaring one makes it `authoritative`
 | Section | `partial` | `authoritative` |
 | --- | --- | --- |
 | `members` | Unsupported. Omit the section to leave membership alone. | Reconcile the whole organisation, including removals, invitation cancellations and conversions to outside collaborators. Requires at least one declared `admin`. |
-| `teams` | Manage declared teams fully, including their **entire roster**, settings, hierarchy and explicitly managed roles. Preserve other teams. | Also delete undeclared teams. |
+| `teams` | Manage declared teams fully, including their **entire roster**, settings, hierarchy (including `parent` references to existing undeclared teams), and explicitly managed roles. Preserve other teams. | Also delete undeclared teams. |
 | `repositories` | Enforce named grants, including downgrades. Preserve omitted grants and invitations, even on named repositories. | Reconcile all grants on named repositories and remove declared teams' grants on omitted repositories. |
 
 For example, this configuration manages the full roster of Engineering and its access to `api`. It also revokes Sam's direct access to `api` or cancels a matching invitation. Other teams can keep their existing grants.
@@ -86,6 +86,29 @@ In partial repository mode, removing an entry from YAML stops managing that gran
 
 Hayward reports preserved entries it observes under `UNDECLARED`. These alone do not fail `--strict`. Use `--check-invitations` to inspect invitations on all active repositories. A matching invitation with a different requested permission blocks the run.
 
+### Per-repository management overrides
+
+Use `repositories.<name>.management` to migrate one repository at a time. Here Hayward manages all grants on `api`, just Engineering's grant on `web`, and no grants on `legacy`.
+
+```yaml
+version: 1
+organization: acme
+management:
+  repositories: partial
+repositories:
+  api:
+    management: authoritative
+    teams: {engineering: write}
+  web:
+    teams: {engineering: read}
+  legacy:
+    management: unmanaged
+```
+
+Omitted repositories still follow the global policy. Under global `authoritative`, omitting a repository can remove declared teams' grants. Mark it `unmanaged` to preserve them instead. Hayward ignores grants and defaults on that repository, including for outside collaborator conversions. It still resolves renames, and `--check-invitations` still reads all active repositories.
+
+Global `management.repositories: unmanaged` rejects local `partial` or `authoritative` overrides. Membership and team changes can still affect access on any repository.
+
 Hayward has no separate baseline or allowlist file. Import into a separate file (`hayward --import --org <org> --output export.yaml`) and review the preview before adopting or upgrading.
 
 ## Change limits and operational limits
@@ -101,7 +124,7 @@ A single team deletion counts as one removal even if it affects many users. Any 
 
 Other operational limits:
 
-- Repositories with more than 100 direct collaborators stop the run.
+- Repositories with more than 100 direct collaborators paginate per affected repository (one additional GraphQL request per extra page of 100 direct collaborators).
 - Seat checks require visibility of the organisation's plan.
 - Writes are spaced at least 1 second apart (capped at 450 per hour), with a default 10-minute rate-limit wait budget (`--max-wait`).
 

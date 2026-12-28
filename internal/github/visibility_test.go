@@ -618,12 +618,12 @@ func TestGraphQLNullAndRedactedDataFails(t *testing.T) {
 			body: `{"data":{"organization":{"repositories":{"nodes":[{"name":"app","collaborators":{"edges":null}}]}}}}`,
 			want: "repository app: the token cannot read collaborators",
 		},
-		"repo more than 100 collaborators": {
+		"repo collaborators missing cursor": {
 			run: func(c *Client) error {
 				return c.fetchRepos(context.Background(), "acme", &Live{Repos: map[string]*Repo{}})
 			},
 			body: `{"data":{"organization":{"repositories":{"nodes":[{"name":"app","collaborators":{"pageInfo":{"hasNextPage":true},"edges":[]}}]}}}}`,
-			want: "more than 100 direct collaborators",
+			want: "another page without a cursor",
 		},
 		"repo missing collaborator permission": {
 			run: func(c *Client) error {
@@ -801,6 +801,42 @@ func TestPaginationSafety(t *testing.T) {
 			t.Fatalf("got %v, want unexpected pagination link error", err)
 		}
 	})
+}
+
+func TestFetchReposCollaboratorPagination(t *testing.T) {
+	var pages []string
+	client, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query     string
+			Variables struct{ Name, After string }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		if strings.Contains(req.Query, "repositories(first:100") {
+			io.WriteString(w, `{"data":{"organization":{"repositories":{"nodes":[
+				{"name":"small","collaborators":{"edges":[]}},
+				{"name":"large","collaborators":{"pageInfo":{"hasNextPage":true,"endCursor":"c1"},"edges":[{"permission":"WRITE","node":{"login":"bob"}}]}}
+			]}}}}`)
+			return
+		}
+		sources := strings.Contains(req.Query, "permissionSources")
+		pages = append(pages, fmt.Sprintf("%s:%s:%t", req.Variables.Name, req.Variables.After, sources))
+		if sources {
+			io.WriteString(w, `{"errors":[{"message":"permissionSources requires admin:org"}]}`)
+			return
+		}
+		io.WriteString(w, `{"data":{"organization":{"repository":{"collaborators":{"pageInfo":{"hasNextPage":false},"edges":[{"permission":"ADMIN","node":{"login":"cara"}}]}}}}}`)
+	})
+	live := &Live{Repos: map[string]*Repo{}}
+	if err := client.fetchRepos(t.Context(), "acme", live); err != nil {
+		t.Fatal(err)
+	}
+	got := live.Repos["large"].Direct
+	if strings.Join(pages, ",") != "large:c1:true,large:c1:false" || len(got) != 2 || !got["cara"].Overall || got["cara"].Permission != "admin" {
+		t.Fatalf("pages %v, grants %v", pages, got)
+	}
 }
 
 func TestPermissionSourcesFallbackIsTargeted(t *testing.T) {
