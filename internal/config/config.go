@@ -61,6 +61,7 @@ type Team struct {
 
 type Repo struct {
 	Name                 string
+	Management           Mode
 	Teams                map[string]string
 	Collaborators        map[string]Collaborator
 	RevokedTeams         map[string]bool
@@ -70,6 +71,7 @@ type Repo struct {
 type Collaborator struct{ Login, Permission string }
 
 type grants struct {
+	Management    Mode
 	Teams         map[string]string
 	Collaborators map[string]string
 }
@@ -219,6 +221,16 @@ func (m manifest) load(root fs.FS, file string) (*Org, error) {
 	return o, nil
 }
 
+func (o *Org) RepoManagement(r Repo) Mode {
+	if o.Management.Repositories == Unmanaged {
+		return Unmanaged
+	}
+	if r.Management != "" {
+		return r.Management
+	}
+	return o.Management.Repositories
+}
+
 func (o *Org) merge(f fragment) error {
 	if f.Members != nil && o.Members == nil {
 		o.Members = map[string]Member{}
@@ -265,11 +277,48 @@ func (o *Org) merge(f fragment) error {
 		if _, ok := o.Repos[Key(name)]; ok {
 			return fmt.Errorf("duplicate repository %s", name)
 		}
-		r := Repo{Name: name, Teams: map[string]string{}, Collaborators: map[string]Collaborator{}}
+		switch g.Management {
+		case "", Authoritative, Partial, Unmanaged:
+		default:
+			return fmt.Errorf("%s: invalid management mode %q", name, g.Management)
+		}
+		if o.Management.Repositories == Unmanaged && (g.Management == Authoritative || g.Management == Partial) {
+			return fmt.Errorf("%s: cannot set management to %s when management.repositories is unmanaged", name, g.Management)
+		}
+		mode := g.Management
+		if mode == "" {
+			mode = o.Management.Repositories
+			if mode == "" {
+				mode = Authoritative
+			}
+		}
+		if mode == Unmanaged {
+			for slug, v := range g.Teams {
+				if !identifier.MatchString(slug) {
+					return fmt.Errorf("%s: invalid team slug %s", name, slug)
+				}
+				if v != "none" && permissions[v] == "" {
+					return fmt.Errorf("%s: invalid permission for team %s: %s", name, slug, v)
+				}
+			}
+			if len(g.Collaborators) > 0 {
+				seen := make(map[string]bool, len(g.Collaborators))
+				for login, v := range g.Collaborators {
+					key := Key(login)
+					if seen[key] || !identifier.MatchString(login) || (v != "none" && permissions[v] == "") {
+						return fmt.Errorf("%s: invalid or duplicate collaborator %s", name, login)
+					}
+					seen[key] = true
+				}
+			}
+			o.Repos[Key(name)] = Repo{Name: name, Management: Unmanaged}
+			continue
+		}
+		r := Repo{Name: name, Management: mode, Teams: map[string]string{}, Collaborators: map[string]Collaborator{}}
 		maps.Copy(r.Teams, defaults)
 		maps.Copy(r.Teams, g.Teams)
 		for slug, v := range r.Teams {
-			if !identifier.MatchString(slug) || (o.Management.Repositories == Partial && slug != Key(slug)) {
+			if !identifier.MatchString(slug) || (mode == Partial && slug != Key(slug)) {
 				return fmt.Errorf("%s: invalid team slug %s", name, slug)
 			}
 			if v != "none" {
@@ -280,7 +329,7 @@ func (o *Org) merge(f fragment) error {
 				continue
 			}
 			delete(r.Teams, slug)
-			if o.Management.Repositories == Partial {
+			if mode == Partial {
 				if r.RevokedTeams == nil {
 					r.RevokedTeams = map[string]bool{}
 				}
@@ -361,6 +410,9 @@ func (o *Org) validate() error {
 		o.Teams[slug] = t
 	}
 	for _, r := range o.Repos {
+		if o.RepoManagement(r) == Unmanaged {
+			continue
+		}
 		for slug := range r.Teams {
 			if _, ok := o.Teams[slug]; !ok && o.Management.Teams == Authoritative && o.Management.Repositories != Unmanaged {
 				return fmt.Errorf("%s: undeclared team %s", r.Name, slug)

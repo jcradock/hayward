@@ -53,6 +53,54 @@ func TestModes(t *testing.T) {
 	if err != nil || o.Management != (Management{Unmanaged, Unmanaged, Authoritative}) || len(o.Teams) != 0 {
 		t.Fatalf("%+v %v", o, err)
 	}
+	o, err = load(`
+management: {teams: partial, repositories: partial}
+teams: {core: {name: Core}}
+defaults:
+  repositories:
+    teams: {ops: read}
+repositories:
+  strict:
+    management: authoritative
+    teams: {core: write, ops: none}
+  frozen:
+    management: unmanaged
+    teams: {external: write}
+    collaborators: {guest: read}
+`, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.RepoManagement(o.Repos["strict"]) != Authoritative || o.Repos["strict"].Teams["core"] != "push" || len(o.Repos["strict"].RevokedTeams) != 0 ||
+		o.RepoManagement(o.Repos["frozen"]) != Unmanaged || len(o.Repos["frozen"].Teams) != 0 || len(o.Repos["frozen"].Collaborators) != 0 {
+		t.Fatalf("%+v", o.Repos)
+	}
+	o, err = load(`
+teams: {core: {name: Core}}
+defaults:
+  repositories:
+    teams: {core: read}
+repositories:
+  gradual:
+    management: partial
+    teams: {core: none}
+    collaborators: {guest: none}
+  frozen:
+    management: unmanaged
+    teams: {external: read}
+`, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.Management.Repositories != Authoritative || o.RepoManagement(o.Repos["gradual"]) != Partial ||
+		!o.Repos["gradual"].RevokedTeams["core"] || !o.Repos["gradual"].RevokedCollaborators["guest"] ||
+		o.RepoManagement(o.Repos["frozen"]) != Unmanaged {
+		t.Fatalf("%+v", o)
+	}
+	o, err = load("management: {repositories: unmanaged}\nrepositories: {app: {management: unmanaged, teams: {core: read}}}", nil)
+	if err != nil || o.Management.Repositories != Unmanaged || len(o.Repos) != 0 {
+		t.Fatalf("%+v %v", o, err)
+	}
 }
 
 func TestRejects(t *testing.T) {
@@ -63,6 +111,12 @@ func TestRejects(t *testing.T) {
 		"management: {members: partial}\nmembers: {alice: {role: admin}}",
 		"management: {teams: partial}", "management: {repositories: partial}",
 		"management: {repositories: partial}\nrepositories: {app: {collaborators: {Bob: read, bob: none}}}",
+		"management: {repositories: unmanaged}\nrepositories: {app: {management: authoritative}}",
+		"management: {repositories: unmanaged}\nrepositories: {app: {management: partial}}",
+		"repositories: {app: {management: typo}}",
+		"repositories: {app: {management: partial, teams: {Core: read}}}",
+		"repositories: {app: {management: unmanaged, teams: {core: push}}}",
+		"repositories: {app: {management: unmanaged, collaborators: {Bob: read, bob: none}}}",
 		"management: {teams: additive}", "management: {repositories: typo}", "teams: {a: {name: A, parent: b}, b: {name: B, parent: a}}",
 		"teams: {a: {name: A, parent: b}}", "teams: {a: {name: A, members: [bob], maintainers: [Bob]}}",
 		"repositories: {app: {teams: {ops: push}}}", "repositories: {app: {colaborators: {}}}",
@@ -74,6 +128,9 @@ func TestRejects(t *testing.T) {
 	}
 	if _, err := load("include: [extra.yaml]\nrepositories: {App: {}}", map[string]string{"extra.yaml": "repositories: {app: {}}"}); err == nil {
 		t.Error("accepted duplicate repository")
+	}
+	if _, err := load("include: [extra.yaml]\nmanagement: {repositories: unmanaged}", map[string]string{"extra.yaml": "repositories: {app: {management: authoritative}}"}); err == nil {
+		t.Error("accepted authoritative override under global unmanaged repositories")
 	}
 }
 

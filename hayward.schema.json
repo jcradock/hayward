@@ -69,8 +69,34 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "management": { "$ref": "#/$defs/scoped_mode" },
           "teams": { "$ref": "#/$defs/grants" },
           "collaborators": { "$ref": "#/$defs/grants" }
+        }
+      }
+    }
+  },
+  "if": {
+    "properties": {
+      "management": {
+        "type": "object",
+        "required": ["repositories"],
+        "properties": {
+          "repositories": { "const": "unmanaged" }
+        }
+      }
+    },
+    "required": ["management"]
+  },
+  "then": {
+    "properties": {
+      "repositories": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "object",
+          "properties": {
+            "management": { "const": "unmanaged" }
+          }
         }
       }
     }

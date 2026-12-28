@@ -1961,3 +1961,62 @@ repositories:
 		t.Fatalf("expected preserved team, grant, collaborator and invitation: %+v", after)
 	}
 }
+
+func TestCLIPerRepositoryManagement(t *testing.T) {
+	sim := newSimGitHub(t, "acme")
+	sim.oauthScopes = "read:org, admin:org, repo"
+	sim.addMember("alice", 1, true)
+	sim.addTeam("eng", "Eng", "", true, "notifications_enabled")
+	sim.addTeam("core", "Core", "eng", true, "notifications_enabled")
+	sim.addTeam("ops", "Ops", "", true, "notifications_enabled")
+	for _, name := range []string{"app", "partial-repo", "frozen", "other"} {
+		sim.addRepo(name, false)
+	}
+	sim.setTeamGrant("eng", "app", "push")
+	sim.setTeamGrant("ops", "app", "admin")
+	sim.setCollaborator("app", "zed", "pull")
+	sim.repos["app"].invitations = []simRepoInvitation{{id: 10, login: "inv", permission: "pull"}}
+	sim.setTeamGrant("core", "partial-repo", "pull")
+	sim.setTeamGrant("ops", "partial-repo", "push")
+	sim.setTeamGrant("core", "frozen", "admin")
+	sim.setCollaborator("frozen", "zed", "admin")
+	sim.setTeamGrant("core", "other", "admin")
+
+	cfg := `version: 1
+organization: acme
+management: {teams: partial, repositories: partial}
+teams:
+  eng: {name: Eng}
+  core: {name: Core, parent: eng}
+defaults:
+  repositories:
+    teams: {core: read}
+repositories:
+  app:
+    management: authoritative
+    teams: {core: write}
+  partial-repo: {}
+  frozen:
+    management: unmanaged
+    collaborators: {ghost: read}
+`
+	if err := os.WriteFile("hayward.yaml", []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "--apply", "--check-invitations")
+	_, _, writes, _, _, _ := sim.snapshotLogs()
+	want := []string{
+		"PUT /orgs/acme/teams/core/repos/acme/app",
+		"DELETE /orgs/acme/teams/ops/repos/acme/app",
+		"DELETE /orgs/acme/teams/eng/repos/acme/app",
+		"DELETE /repos/acme/app/collaborators/zed",
+		"DELETE /repos/acme/app/invitations/10",
+	}
+	if !slices.Equal(writes, want) || sim.effectiveTeamRepo("core", "app") != "push" || sim.effectiveTeamRepo("core", "frozen") != "admin" {
+		t.Fatalf("unexpected writes or grants: %v", writes)
+	}
+	after := decodeJSONCLIReport(t, runCLI(t, "--strict", "--json", "--check-invitations"))
+	if after.Summary.TotalChanges != 0 || after.Summary.Undeclared != 3 {
+		t.Fatalf("expected preserved ops team, partial-repo ops grant, and other core grant: %+v", after)
+	}
+}

@@ -215,8 +215,11 @@ func (b *builder) members() {
 	pending := map[string]github.Invitation{}
 	protectOwners := false
 	guests := map[string]bool{}
-	if !b.onlyInvites {
+	if !b.onlyInvites && b.head.Management.Repositories != config.Unmanaged {
 		for _, repo := range b.head.Repos {
+			if b.head.RepoManagement(repo) == config.Unmanaged {
+				continue
+			}
 			for key := range repo.Collaborators {
 				b.known[key] = true
 				guests[key] = true
@@ -569,6 +572,9 @@ func (b *builder) repos() {
 	for _, key := range slices.Sorted(maps.Keys(b.live.Repos)) {
 		live := b.live.Repos[key]
 		repo, wanted := head[key]
+		if wanted && b.head.RepoManagement(repo) == config.Unmanaged {
+			continue
+		}
 		if wanted && !live.Archived {
 			b.managedRepos[key] = repo
 		}
@@ -622,7 +628,7 @@ func (b *builder) repoTeams(key string, live *github.Repo, head config.Repo, man
 		if !declared && b.head.Management.Teams == config.Authoritative {
 			continue
 		}
-		if b.head.Management.Repositories == config.Partial {
+		if b.head.RepoManagement(head) == config.Partial {
 			if !managed {
 				b.undeclared("team access on undeclared repositories", "%s: team %s has %s", live.Name, slug, have)
 				continue
@@ -720,7 +726,7 @@ func (b *builder) targetTeamDirect(slug, repoKey string, live *github.Repo, head
 		}
 		return want
 	}
-	if live.Archived || (b.head.Management.Repositories == config.Partial && !head.RevokedTeams[slug]) {
+	if live.Archived || (b.head.RepoManagement(head) == config.Partial && !head.RevokedTeams[slug]) {
 		have, inh := b.teamAccess(slug, repoKey)
 		if have != inh {
 			return have
@@ -797,7 +803,7 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 		}
 		invited[config.Key(invitation.Login)] = invitation
 	}
-	partial := b.head.Management.Repositories == config.Partial
+	partial := b.head.RepoManagement(head) == config.Partial
 	revoked := head.RevokedCollaborators
 	if len(b.users) > 0 && len(revoked) > 0 {
 		revoked = make(map[string]bool, len(head.RevokedCollaborators))
