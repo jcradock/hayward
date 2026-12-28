@@ -817,7 +817,7 @@ func validateVisibility(org string, live *Live, counts orgRepoCounts) error {
 	return nil
 }
 
-func (c *Client) Resolve(ctx context.Context, live *Live, org *config.Org, allInvitations bool) error {
+func (c *Client) Resolve(ctx context.Context, live *Live, org *config.Org, allInvitations bool, recheck ...string) error {
 	for _, key := range slices.Sorted(maps.Keys(org.Repos)) {
 		if err := c.resolveRepo(ctx, live, org.Name, key, org.Repos[key].Name); err != nil {
 			return withOrg(org.Name, err)
@@ -845,6 +845,11 @@ func (c *Client) Resolve(ctx context.Context, live *Live, org *config.Org, allIn
 		}
 	}
 	check := map[string]bool{}
+	for _, key := range recheck {
+		if repo := live.Repos[key]; repo != nil && !repo.Archived {
+			check[key] = true
+		}
+	}
 	for key, declared := range org.Repos {
 		if alias := live.RepoAliases[key]; alias != "" {
 			key = alias
@@ -950,6 +955,7 @@ func (c *Client) fetchRepoInvitations(ctx context.Context, live *Live, org, key 
 	if err != nil {
 		return err
 	}
+	live.RepoInvitations[key] = nil
 	for _, invitation := range invitations {
 		if invitation.Expired {
 			continue

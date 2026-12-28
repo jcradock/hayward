@@ -120,37 +120,9 @@ func (p *Plan) RenderWithOptions(w io.Writer, opts RenderOptions) {
 	c := opts.Color
 	summary := p.summarize(classifyPreview)
 
-	section := func(title string, count int) bool {
-		if count > 0 {
-			fmt.Fprintf(w, "\n%s\n", paint(c, ansiBold, fmt.Sprintf("%s (%d)", title, count)))
-		}
-		return count > 0
-	}
-
 	fmt.Fprintln(w, paint(c, ansiBold, p.Org))
 	if summary.TotalChanges > 0 {
-		header := fmt.Sprintf("CHANGE (%d: +%d add, ~%d modify, -%d remove", summary.TotalChanges, summary.Additions, summary.Modifications, summary.Removals)
-		if summary.Risky > 0 {
-			header += fmt.Sprintf("; %d risky", summary.Risky)
-		}
-		header += ")"
-		fmt.Fprintf(w, "\n%s\n", paint(c, ansiBold, header))
-		for _, change := range p.Changes {
-			cl := classifyPreview(change)
-			sign, code := "+", ansiGreen
-			switch cl.Kind {
-			case KindModification:
-				sign, code = "~", ansiYellow
-			case KindRemoval:
-				sign, code = "-", ansiRed
-			}
-			line := fmt.Sprintf("  %s %s", paint(c, code, sign), change.Text)
-			if cl.Risky {
-				tag := fmt.Sprintf("[risky: %s]", cl.RiskReason)
-				line += " " + paint(c, ansiBoldRed, tag)
-			}
-			fmt.Fprintln(w, line)
-		}
+		renderChanges(w, "CHANGE", p.Changes, summary, "", c)
 		if err := opts.Limits.Check(p); err != nil {
 			msg := fmt.Sprintf("Apply will stop before making any changes. %v", err)
 			fmt.Fprintf(w, "  %s\n", paint(c, ansiBoldRed, msg))
@@ -158,7 +130,43 @@ func (p *Plan) RenderWithOptions(w io.Writer, opts RenderOptions) {
 	}
 
 	renderEffectiveAccess(w, p.EffectiveAccess, opts)
+	renderPlanFindings(w, p, opts, "")
 
+	if summary.InSync {
+		fmt.Fprintf(w, "\n%s\n", paint(c, ansiGreen, "GitHub matches the configuration."))
+		return
+	}
+
+	renderSummary(w, summary, p.EffectiveAccess.Summary, c)
+}
+
+func renderChanges(w io.Writer, title string, changes []Change, summary Summary, indent string, c bool) {
+	header := fmt.Sprintf("%s (%d: +%d add, ~%d modify, -%d remove", title, summary.TotalChanges, summary.Additions, summary.Modifications, summary.Removals)
+	if summary.Risky > 0 {
+		header += fmt.Sprintf("; %d risky", summary.Risky)
+	}
+	header += ")"
+	fmt.Fprintf(w, "\n%s%s\n", indent, paint(c, ansiBold, header))
+	for _, change := range changes {
+		cl := classifyPreview(change)
+		sign, code := "+", ansiGreen
+		switch cl.Kind {
+		case KindModification:
+			sign, code = "~", ansiYellow
+		case KindRemoval:
+			sign, code = "-", ansiRed
+		}
+		line := fmt.Sprintf("%s  %s %s", indent, paint(c, code, sign), change.Text)
+		if cl.Risky {
+			tag := fmt.Sprintf("[risky: %s]", cl.RiskReason)
+			line += " " + paint(c, ansiBoldRed, tag)
+		}
+		fmt.Fprintln(w, line)
+	}
+}
+
+func renderPlanFindings(w io.Writer, p *Plan, opts RenderOptions, indent string) {
+	c := opts.Color
 	for _, group := range []struct {
 		title, sign, code string
 		lines             []string
@@ -167,38 +175,33 @@ func (p *Plan) RenderWithOptions(w io.Writer, opts RenderOptions) {
 		{"RENAMED", ">", ansiCyan, p.Renamed},
 		{"WAITING", "~", ansiYellow, p.Waiting},
 	} {
-		if section(group.title, len(group.lines)) {
+		if len(group.lines) > 0 {
+			fmt.Fprintf(w, "\n%s%s\n", indent, paint(c, ansiBold, fmt.Sprintf("%s (%d)", group.title, len(group.lines))))
 			for _, line := range group.lines {
-				fmt.Fprintf(w, "  %s %s\n", paint(c, group.code, group.sign), line)
+				fmt.Fprintf(w, "%s  %s %s\n", indent, paint(c, group.code, group.sign), line)
 			}
 		}
 	}
 
-	if section("UNDECLARED", len(p.Undeclared)) {
+	if len(p.Undeclared) > 0 {
+		fmt.Fprintf(w, "\n%s%s\n", indent, paint(c, ansiBold, fmt.Sprintf("UNDECLARED (%d)", len(p.Undeclared))))
 		for start := 0; start < len(p.Undeclared); {
 			end := start
 			for end < len(p.Undeclared) && p.Undeclared[end].Kind == p.Undeclared[start].Kind {
 				end++
 			}
-			fmt.Fprintf(w, "  %s %d %s\n", paint(c, ansiMagenta, "!"), end-start, p.Undeclared[start].Kind)
-			for _, finding := range p.Undeclared[start:end] {
-				if opts.All {
-					fmt.Fprintf(w, "      %s\n", finding.Text)
+			fmt.Fprintf(w, "%s  %s %d %s\n", indent, paint(c, ansiMagenta, "!"), end-start, p.Undeclared[start].Kind)
+			if opts.All {
+				for _, finding := range p.Undeclared[start:end] {
+					fmt.Fprintf(w, "%s      %s\n", indent, finding.Text)
 				}
 			}
 			start = end
 		}
 		if !opts.All {
-			fmt.Fprintf(w, "  %s\n", paint(c, ansiDim, "Run with --all to list them."))
+			fmt.Fprintf(w, "%s  %s\n", indent, paint(c, ansiDim, "Run with --all to list them."))
 		}
 	}
-
-	if summary.InSync {
-		fmt.Fprintf(w, "\n%s\n", paint(c, ansiGreen, "GitHub matches the configuration."))
-		return
-	}
-
-	renderSummary(w, summary, p.EffectiveAccess.Summary, c)
 }
 
 const (

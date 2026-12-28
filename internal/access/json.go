@@ -16,28 +16,31 @@ type JSONOptions struct {
 	Apply       bool
 	Strict      bool
 	OnlyInvites bool
+	Verify      bool
 	Limits      Limits
 }
 
 // JSONReport is the stable machine-readable output for preview and apply runs.
 type JSONReport struct {
-	SchemaVersion   int             `json:"schema_version"`
-	Mode            string          `json:"mode"`
-	Organization    string          `json:"organization"`
-	OK              bool            `json:"ok"`
-	Error           string          `json:"error,omitempty"`
-	DryRun          bool            `json:"dry_run"`
-	Strict          bool            `json:"strict"`
-	OnlyInvites     bool            `json:"only_invites"`
-	Limits          JSONLimits      `json:"limits"`
-	Summary         JSONSummary     `json:"summary"`
-	Changes         []JSONChange    `json:"changes"`
-	EffectiveAccess EffectiveAccess `json:"effective_access"`
-	Blocked         []string        `json:"blocked"`
-	Renamed         []string        `json:"renamed"`
-	Waiting         []string        `json:"waiting"`
-	Undeclared      []JSONFinding   `json:"undeclared"`
-	Apply           *JSONApply      `json:"apply,omitempty"`
+	SchemaVersion   int               `json:"schema_version"`
+	Mode            string            `json:"mode"`
+	Organization    string            `json:"organization"`
+	OK              bool              `json:"ok"`
+	Error           string            `json:"error,omitempty"`
+	DryRun          bool              `json:"dry_run"`
+	Strict          bool              `json:"strict"`
+	OnlyInvites     bool              `json:"only_invites"`
+	Verify          bool              `json:"verify"`
+	Limits          JSONLimits        `json:"limits"`
+	Summary         JSONSummary       `json:"summary"`
+	Changes         []JSONChange      `json:"changes"`
+	EffectiveAccess EffectiveAccess   `json:"effective_access"`
+	Blocked         []string          `json:"blocked"`
+	Renamed         []string          `json:"renamed"`
+	Waiting         []string          `json:"waiting"`
+	Undeclared      []JSONFinding     `json:"undeclared"`
+	Apply           *JSONApply        `json:"apply,omitempty"`
+	Verification    *JSONVerification `json:"verification,omitempty"`
 }
 
 // JSONLimits records configured limits and whether the plan exceeds them.
@@ -178,6 +181,7 @@ func BuildJSONReport(plan *Plan, opts JSONOptions, apply *JSONApply, runErr erro
 		DryRun:        !opts.Apply,
 		Strict:        opts.Strict,
 		OnlyInvites:   opts.OnlyInvites,
+		Verify:        opts.Verify,
 		Limits:        limits,
 		Summary: JSONSummary{
 			TotalChanges:  summary.TotalChanges,

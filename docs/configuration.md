@@ -132,6 +132,6 @@ Other operational limits:
 
 See [action.yml](../action.yml) for all inputs and outputs. The action appends the report to `$GITHUB_STEP_SUMMARY` and exposes its file path in the `report` output.
 
-- Enable `apply: true` only in trusted workflows running the reviewed default branch.
+- Enable `apply: true` only in trusted workflows running the reviewed default branch. When `apply: true`, the action enables post-apply verification (`--verify`) by default; set `verify: false` to opt out (`verify` is ignored on previews).
 - Keep `concurrency.cancel-in-progress: false` per organisation so overlapping runs do not interrupt an apply mid-flight.
 - Keep privileged tokens out of untrusted pull request workflows (forked PRs or `pull_request_target`). Run `hayward --validate` offline on pull requests instead.

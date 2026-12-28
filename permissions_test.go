@@ -101,6 +101,11 @@ func TestLeastPrivilegeCLI(t *testing.T) {
 	if err := run(t.Context(), nil, &preview); err != nil || !strings.Contains(preview.String(), "remove unexpected") || !paginated {
 		t.Fatalf("expected a proposed removal and paginated repo read, got err=%v paginated=%v out=%s", err, paginated, preview.String())
 	}
+	mode = "audit"
+	var audit strings.Builder
+	if err := run(t.Context(), []string{"audit", "--user", "alice", "--no-color"}, &audit); err != nil || !strings.Contains(audit.String(), "acme: audit alice") {
+		t.Fatalf("expected read-only audit output, got %v, %s", err, audit.String())
+	}
 }
 
 // This is a review list for Hayward's fixed GraphQL queries, not a general
@@ -262,5 +267,8 @@ func TestLeastPrivilegeAction(t *testing.T) {
 	}
 	if action.Inputs["apply"].Default != "false" {
 		t.Error("action.yml must default to a preview. Set inputs.apply.default to 'false'.")
+	}
+	if action.Inputs["verify"].Default != "true" {
+		t.Error("action.yml must default verify to 'true' for applies.")
 	}
 }

@@ -8,6 +8,7 @@ Hayward previews changes by default and writes to GitHub only when `--apply` is 
 | --- | --- | --- |
 | `--config` | `hayward.yaml` | Path to the main configuration file |
 | `--apply` | `false` | Apply planned changes to GitHub |
+| `--verify` | `false` | Re-read GitHub after `--apply` to verify managed state and report offboarding retained access (requires `--apply`) |
 | `--validate` | `false` | Validate the configuration offline without `GITHUB_TOKEN` |
 | `--import` | `false` | Export current GitHub access as YAML (requires `--org`; writes `hayward.yaml` by default) |
 | `--output` | `hayward.yaml` | Output file for `--import`, or `-` for stdout (refuses to overwrite existing files) |
@@ -30,8 +31,9 @@ Incompatible flag combinations fail before reading configuration or contacting G
 
 - `--version` cannot be combined with any other flag.
 - `--import` only accepts `--org`, `--output`, `--max-wait`, `--include-roles`, and `--no-color`.
-- `--json` works only with preview and `--apply` (`--no-color` is accepted as a no-op).
+- `--json` works with preview, `--apply` and `hayward audit` (`--no-color` is accepted as a no-op).
 - `--apply` cannot be combined with `--strict` or `--validate`.
+- `--verify` requires `--apply` (and cannot be combined with `--version`, `--import`, `--validate`, or `--strict`).
 - `--validate` cannot be combined with `--apply`, `--strict`, `--only-invites`, or `--json`.
 - `--org`, `--output`, and `--include-roles` require `--import`.
 
@@ -48,12 +50,14 @@ Release builds inject `main.version` and `main.commit` via `-ldflags`. Local bui
 
 ## JSON output (`--json`)
 
-Supported for preview and `--apply` runs:
+Supported for preview and `--apply` runs (and `hayward audit`):
 
 ```sh
 hayward --json
 hayward --json --strict
 hayward --json --apply
+hayward --json --apply --verify
+hayward audit --user lee --json
 ```
 
 - **Stdout:** exactly one deterministic JSON object terminated by a newline, with no ANSI codes or progress text. All arrays encode as `[]`, never `null`.
@@ -62,7 +66,7 @@ hayward --json --apply
 
 ### Schema (`schema_version: 1`)
 
-- `schema_version` (`1`), `mode` (`"preview"` or `"apply"`), `organization`, `ok`, optional `error`, `dry_run`, `strict`, `only_invites`.
+- `schema_version` (`1`), `mode` (`"preview"` or `"apply"`), `organization`, `ok`, optional `error`, `dry_run`, `strict`, `only_invites`, `verify`.
 - `limits`: `max_changes`, `max_removals`, `changes`, `removals`, `exceeded`, optional `error`. `limits.removals` counts every change with `removal: true` (which can exceed `summary.removals` when a modification such as a role downgrade counts towards `--max-removals`).
 - `summary`: `total_changes`, `additions`, `modifications`, `removals`, `risky`, `blocked`, `renamed`, `waiting`, `undeclared`, `in_sync`. `additions`, `modifications`, and `removals` partition `total_changes` by semantic `kind`.
 - `changes`: ordered list with `op`, `kind` (`"addition"`, `"modification"`, `"removal"`), `removal` (boolean), `risky`, optional `risk_reason`, `text`, and target fields (`team`, `user`, `repo`, `permission`, `teams`) when applicable.
@@ -81,6 +85,11 @@ hayward --json --apply
   - `attempted`: `true` once at least one write starts; `false` if preflight stops the run.
   - `applied`, `failed`, `skipped`: counts. Mid-flight errors or rate-limit stops mark the current change `"failed"` and untouched ones `"skipped"`. Owner-protection or failed-prerequisite refusals are recorded as `"skipped"` with an `error` explanation.
   - `error` (omitted on success) and `results` (per-change `op`, `kind`, `risky`, optional `risk_reason`, `text`, `status`, optional `error`).
+- `verification` (present only with `--verify`):
+  - `attempted` (`true` once post-apply reading starts; `false` if apply had no changes, was blocked, exceeded limits, or failed), `ok`, optional `error`.
+  - `summary`, `changes`, `blocked`, `renamed`, `waiting`, `undeclared`: results of the fresh post-apply live read, resolve, and plan (honouring management scope and `--only-invites`). Remaining managed `changes`, `blocked`, or read failures make `ok: false`; matching pending invitations (`waiting`) and preserved partial/unmanaged grants (`undeclared`) alone do not fail verification.
+  - `offboarding`: live post-apply retained access reports for users targeted by `remove_member` or `convert_member` (`action`, `user`, `active_member`, `org_role`, `declared_in_config`, `teams`, `org_roles`, optional `pending_org_invitation`, `repositories`, `pending_repo_invitations`, `unchecked_repos`, `email_only_invitations`, `unknowns`, `notes`).
+  - `notes`: verification caveats (for example, that no further writes were made).
 
 ```json
 {
@@ -91,6 +100,7 @@ hayward --json --apply
   "dry_run": true,
   "strict": false,
   "only_invites": false,
+  "verify": false,
   "limits": {
     "max_changes": 25,
     "max_removals": 10,
@@ -220,3 +230,53 @@ Effective access previews are bounded to ordinary GitHub account repository role
 - **Shadowed child-team grants:** GitHub's GraphQL `team.repositories` returns a team's effective permission, so an equal or lower direct grant on a child team hidden beneath an ancestor's grant cannot be distinguished beforehand. When an inherited grant is removed or reduced and the child team survives without an explicit repository update, Hayward marks affected entries uncertain (`masked_team_grant`) rather than claiming a confirmed loss, downgrade, or confirmed role, and flags potential new `admin` exposure via `possible_admin_exposure` for both active and invited members joining that child team.
 - **Ambiguous direct grants and custom repository roles:** repositories with overall-only collaborator data (`permissionSources` unavailable) or custom unranked roles are reported as uncertain changes rather than definite gains, losses, or retentions.
 - **Non-account access** such as deploy keys, GitHub Apps, and enterprise owners is outside scope.
+
+## Post-apply verification (`--verify`)
+
+With `--apply --verify`, Hayward reads GitHub again after a successful write run and rebuilds the plan. It rechecks cancelled repository invitations even without `--check-invitations`. If there are no changes to apply, it skips the second read.
+
+```sh
+hayward --apply --verify
+hayward --apply --verify --check-invitations
+hayward --apply --verify --json
+```
+
+In the composite GitHub Action (`action.yml`), `verify` defaults to `'true'` whenever `apply: true` (opt out with `verify: false`).
+
+- **Preserves the original apply report:** text output appends a `VERIFY` section after `APPLY`; `--json` keeps the original plan and `apply` object intact and adds `verification`.
+- **Never auto-writes a second time:** if verification finds remaining managed drift (for example, when removing a parent team's `admin` grant reveals a previously masked direct `write` grant on a child team that was also set to `none`), Hayward reports the remaining drift and exits non-zero without making further writes.
+- **Failure criteria:** verification fails on remaining managed `changes`, `blocked` findings, or post-apply read/visibility errors. Matching pending invitations (`WAITING`) and preserved partial or unmanaged grants (`UNDECLARED`) alone do not fail verification. Verification honours the configured management modes and `--only-invites`.
+- **Offboarding retained access:** whenever an apply removes or converts organisation members, verification inspects the live post-apply snapshot for those users and reports any privilege retained on declared or undeclared repositories, pending invitations, and unknowns (such as unchecked repository invitations when `--check-invitations` is not set, or email-only invitations without a GitHub login).
+
+## User access audit (`hayward audit`)
+
+`hayward audit` is a standalone read-only command for inspecting one user's observed organisation membership, team memberships, repository access paths, and pending invitations (including repositories outside `hayward.yaml`):
+
+```sh
+hayward audit --user lee
+hayward audit --user lee --config path/to/hayward.yaml --json
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--user` | `""` | GitHub login to audit (required) |
+| `--config` | `hayward.yaml` | Configuration file used for the organisation name, role opt-in, and declared/undeclared classification |
+| `--all` | `false` | List all repositories in text output without compact truncation |
+| `--json` | `false` | Emit machine-readable JSON (`schema_version: 1`, `mode: "audit"`) |
+| `--no-color` | `false` | Disable ANSI colour output |
+| `--max-wait` | `10m` | Total rate-limit wait budget |
+
+`hayward audit` checks pending invitations on every active visible repository (including undeclared repositories) and reports direct collaborator grants, immediate and inherited team paths, organisation owner paths, and organisation roles (when the configuration manages `org_roles`/`org_role`).
+
+If the requested login has no observed grants, membership or invitations, Hayward uses its configured numeric member ID to find a renamed member. The report shows the current login.
+
+### Audit and offboarding limitations
+
+Audit and post-apply offboarding reports describe observed access in the fetched snapshot and never claim complete organisation visibility:
+
+- **Organisation base permissions** are not read, so active organisation members may hold repository access beyond explicit team or direct grants.
+- **Organisation roles** are only read when `org_roles`/`org_role` is configured, and role definitions are not expanded into repository permissions.
+- **Repository visibility** is not read; public repositories remain readable regardless of account grants.
+- **Email-only invitations** have no GitHub login and cannot be matched to or ruled out for a specific username.
+- **Unchecked repository invitations** apply during `--apply --verify` unless `--check-invitations` is passed; `hayward audit` always checks active visible repositories.
+- **Hidden private repositories, secret teams invisible to the token, deploy keys, GitHub Apps, and enterprise owners** are not observed.
