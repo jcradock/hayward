@@ -101,6 +101,6 @@ hayward --config examples/worked/hayward.yaml --strict
 
 ## Notes
 
-- **Staged adoption:** import into a new file (`hayward --import --org <org>`, or pass `--output <file>`), or set `management.members: unmanaged` (or `teams`/`repositories`) while adopting one section at a time.
+- **Staged adoption:** import into a new file (`hayward --import --org <org>`, or pass `--output <file>`), set `management.members: unmanaged` (or `teams`/`repositories`) while adopting one section at a time, or opt into `management.teams: partial` and `management.repositories: partial` to manage selected teams and repository grants without removing undeclared ones.
 - **Direct collaborators:** verifying `sam-contractor` separately from inherited team access requires GraphQL `permissionSources` visibility (for classic tokens, an org owner token with `admin:org`). See [GitHub permissions](../../docs/configuration.md#github-permissions).
 - **Organisation roles:** omitted here so Hayward does not request role endpoints. If you add `org_roles` or `org_role`, ensure your token can read organisation roles.

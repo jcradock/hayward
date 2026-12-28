@@ -54,6 +54,6 @@ Caveats:
 
 ## Reconciliation dependencies
 
-- **Member to outside collaborator:** GitHub converts team access into direct grants on conversion. Hayward converts members before modifying teams so departing members do not inherit new access, reconciles retained access on managed repositories, reports unmanaged repositories under `UNDECLARED`, blocks if unwanted team access would stick on an archived managed repository, and skips dependent collaborator writes if conversion fails.
+- **Member to outside collaborator:** GitHub converts team access into direct grants on conversion. Hayward converts members before modifying teams so departing members do not inherit new access, reconciles retained access on managed repositories (in `repositories: partial`, only where declared or explicitly revoked with `none`), reports preserved or unmanaged repositories under `UNDECLARED`, blocks if unwanted team access would stick on an archived managed repository, and skips dependent collaborator writes if conversion fails. Explicit `none` collaborator revocations never trigger member-to-collaborator conversion.
 - **Pending invitations:** matching invitations appear under `WAITING`. Invitations whose role or permission disagrees with the configuration block the run before any writes.
 - **Inherited repository access:** before removing or reducing a parent team's grant or reparenting a team, Hayward grants affected child teams (or their new ancestor) their required direct access first. If a prerequisite fails, dependent removals and team deletions are skipped.

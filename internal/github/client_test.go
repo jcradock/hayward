@@ -315,3 +315,50 @@ func TestSetMemberRoleParsesMembership(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveChecksInvitationsForRevokedCollaboratorsWithoutUserLookup(t *testing.T) {
+	var paths []string
+	client, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		switch r.URL.Path {
+		case "/repos/acme/app/invitations":
+			io.WriteString(w, `[{"id":42,"permissions":"write","expired":false,"created_at":"2026-12-01T00:00:00Z","invitee":{"login":"ghost"}}]`)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	live := &Live{
+		Members:         map[string]Member{},
+		Teams:           map[string]*Team{},
+		Repos:           map[string]*Repo{"app": {Name: "app", Direct: map[string]DirectAccess{}}},
+		RepoAliases:     map[string]string{},
+		MissingUsers:    map[string]bool{},
+		UserIDs:         map[string]int64{},
+		RepoInvitations: map[string][]RepoInvitation{},
+	}
+	org := &config.Org{
+		Name:       "acme",
+		Management: config.Management{Repositories: config.Partial},
+		Repos: map[string]config.Repo{
+			"app": {
+				Name:                 "app",
+				Teams:                map[string]string{},
+				Collaborators:        map[string]config.Collaborator{},
+				RevokedCollaborators: map[string]string{"ghost": "ghost"},
+			},
+		},
+	}
+	if err := client.Resolve(context.Background(), live, org, false); err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) != 1 || paths[0] != "GET /repos/acme/app/invitations" {
+		t.Fatalf("unexpected requests: %v", paths)
+	}
+	if len(live.RepoInvitations["app"]) != 1 || live.RepoInvitations["app"][0].Login != "ghost" {
+		t.Fatalf("invitations = %+v", live.RepoInvitations["app"])
+	}
+	if live.MissingUsers["ghost"] {
+		t.Fatal("revoked collaborator must not populate MissingUsers")
+	}
+}

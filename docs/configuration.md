@@ -37,7 +37,7 @@ Validate the main file against [hayward.schema.json](../hayward.schema.json) (in
 - **Members:** default role is `member` (`admin` for organisation owners). Adding a numeric GitHub `id` lets Hayward detect renamed accounts instead of planning a removal and new invitation. New members must accept their invitation before Hayward can reconcile maintainer roles.
 - **Teams:** keys must match GitHub's slugified form of `name` (lowercase letters, digits, and underscores separated by hyphens). Optional fields: `description`, `parent`, `privacy` (`closed` or `secret`), and `notification_setting` (`notifications_enabled` or `notifications_disabled`). Declare parents in the same configuration. Secret teams cannot be nested. List each login once per team.
 - **Organisation roles:** set `org_roles` on members or teams (teams also accept `org_role` for a single role). Omitting the field leaves that entry's role assignments unmanaged; set `org_roles: []` to remove all direct role assignments. Deleting a member or team still removes its access.
-- **Repositories:** permissions are `read`, `triage`, `write`, `maintain`, and `admin` (reports display GitHub's API names `pull` and `push` for `read` and `write`). Team grants override `defaults.repositories.teams`; `none` cancels a default for that repository. `collaborators` covers direct user grants, including organisation members. Repositories must already exist; archived repositories are read-only.
+- **Repositories:** permissions are `read`, `triage`, `write`, `maintain`, and `admin` (reports display GitHub's API names `pull` and `push` for `read` and `write`). Team grants override `defaults.repositories.teams`; `none` cancels a default (and in `partial` mode explicitly revokes a direct team grant). `collaborators` covers direct user grants, including organisation members; `none` revokes a direct grant or matching repository invitation in `partial` mode without converting organisation members to outside collaborators. Repositories must already exist; archived repositories are read-only.
 
 ### Split configurations
 
@@ -54,18 +54,20 @@ Include paths are relative to the main file and must stay within its directory. 
 
 ## Management modes and removals
 
-Omitted sections are unmanaged. Declared sections are authoritative, including empty mappings such as `teams: {}`. Override a present section in the main file to leave it unmanaged:
+Omitted sections are `unmanaged`. Declared sections default to `authoritative`, including empty mappings such as `teams: {}`. Override modes in the main file:
 
 ```yaml
 management:
   members: unmanaged
-  teams: authoritative
-  repositories: authoritative
+  teams: partial
+  repositories: partial
 ```
 
-- **Members:** requires at least one declared `admin`. Hayward can remove members, cancel invitations, convert members to outside collaborators, and reconcile explicitly managed organisation roles. Converting a member also reconciles retained access on managed repositories while leaving unmanaged repositories untouched. Pending invitations whose role or permission disagrees with the configuration block the run.
-- **Teams:** Hayward reconciles settings, membership, roles, hierarchy, and deletion. Before reducing or removing a parent team's grant or reparenting a team, Hayward grants affected child teams their required direct access first and skips dependent removals if that prerequisite fails.
-- **Repositories:** reconciles team grants and direct collaborators on declared repositories, and reconciles grants from declared teams on omitted repositories.
+`teams` and `repositories` support `unmanaged`, `partial`, and `authoritative` independently; `members` supports only `unmanaged` and `authoritative`. Setting `authoritative` or `partial` requires the corresponding section to be present.
+
+- **Members (`unmanaged` or `authoritative`):** requires at least one declared `admin`. Hayward can remove members, cancel invitations, convert members to outside collaborators, and reconcile explicitly managed organisation roles. Converting a member also reconciles retained access on managed repositories while leaving unmanaged or omitted partial access untouched. Pending invitations whose role or permission disagrees with the configuration block the run.
+- **Teams (`authoritative` or `partial`):** Hayward reconciles settings, exact roster, roles, and hierarchy for declared teams. In `authoritative` mode, undeclared teams are deleted. In `partial` mode, undeclared teams (with their rosters, settings, hierarchy, and roles) are preserved and reported under `UNDECLARED` without writing, and repositories can grant access to existing external teams. Before reducing or removing a parent team's grant or reparenting a team, Hayward grants affected child teams their required direct access first and skips dependent removals if that prerequisite fails.
+- **Repositories (`authoritative` or `partial`):** in `authoritative` mode, Hayward reconciles all team grants, direct collaborators, and invitations on declared repositories, and removes grants from declared teams on omitted repositories. In `partial` mode, Hayward enforces the exact declared grants on named repositories (including downgrades), while preserving omitted team grants, direct collaborators, invitations, and other repositories (even for declared teams) and reporting them under `UNDECLARED` without writing. Use explicit `none` under `teams` (including `defaults.repositories.teams`) or `collaborators` to revoke a direct team grant, direct collaborator grant, or matching repository invitation in `partial` mode; `none` never converts an organisation member to an outside collaborator.
 
 Hayward has no separate baseline or allowlist file. Import into a separate file (`hayward --import --org <org> --output export.yaml`) and review the preview before adopting or upgrading.
 

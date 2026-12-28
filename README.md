@@ -28,7 +28,7 @@ hayward                      # Preview drift (read-only)
 hayward --apply              # Apply changes to GitHub
 ```
 
-Import writes to `hayward.yaml` by default (use `--output path/to/file.yaml` to choose another path, or `--output -` for stdout) and refuses to overwrite an existing file. Review the preview before applying: declaring a section (`members`, `teams`, or `repositories`) makes it authoritative, so omitting an item proposes removing it.
+Import writes to `hayward.yaml` by default (use `--output path/to/file.yaml` to choose another path, or `--output -` for stdout) and refuses to overwrite an existing file. Review the preview before applying: declaring a section (`members`, `teams`, or `repositories`) makes it authoritative by default, so omitting an item proposes removing it. For incremental adoption, opt into `management.teams: partial` or `management.repositories: partial` to manage only declared entries while preserving existing undeclared access.
 
 Runs stop before writing if changes exceed `--max-changes` (25) or `--max-removals` (10), or if any change is blocked.
 
