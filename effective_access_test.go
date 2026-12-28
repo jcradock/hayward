@@ -232,7 +232,7 @@ func TestCLIEffectiveAccessJoinWhileDetachingMaskedAdmin(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			textOut := runCLI(t, "--no-color")
+			textOut, _ := runCLIErr(t, "--no-color")
 			if strings.Contains(textOut, "uncertain  ->") {
 				t.Fatalf("broken empty text in preview:\n%s", textOut)
 			}
@@ -246,7 +246,11 @@ func TestCLIEffectiveAccessJoinWhileDetachingMaskedAdmin(t *testing.T) {
 				}
 			}
 
-			rep := decodeJSONCLIReport(t, runCLI(t, "--json"))
+			raw, _ := runCLIErr(t, "--json", "--apply")
+			rep := decodeJSONCLIReport(t, raw)
+			if len(rep.Blocked) == 0 || rep.Apply.Attempted {
+				t.Fatal(raw)
+			}
 			s := rep.EffectiveAccess.Summary
 			if s.AdminExposures != 0 || s.PossibleAdminPaths != 1 || len(rep.EffectiveAccess.Changes) != 1 {
 				t.Fatalf("unexpected JSON summary/changes: %+v", rep.EffectiveAccess)
@@ -256,5 +260,61 @@ func TestCLIEffectiveAccessJoinWhileDetachingMaskedAdmin(t *testing.T) {
 				t.Fatalf("unexpected JSON entry: %+v", ch)
 			}
 		})
+	}
+}
+
+func TestCLIReviewIDBindingAndMaxAdminExposures(t *testing.T) {
+	sim := newSimGitHub(t, "acme")
+	sim.addMember("alice", 1, true)
+	sim.addMember("lee", 2, false)
+	sim.addTeam("ops", "Ops", "", true, "notifications_enabled")
+	sim.addRepo("api", false)
+	sim.setTeamGrant("ops", "api", "pull")
+
+	cfg := "version: 1\norganization: acme\nteams:\n  ops:\n    name: Ops\n    members: [lee]\n"
+	if err := os.WriteFile("hayward.yaml", []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	preview := decodeJSONCLIReport(t, runCLI(t, "--json"))
+	sim.setTeamGrant("ops", "api", "admin")
+	raw, err := runCLIErr(t, "--json", "--apply", "--expect-review-id", preview.ReviewID)
+	if !strings.Contains(err.Error(), "does not match expected") || decodeJSONCLIReport(t, raw).Apply.Attempted {
+		t.Fatalf("expected stale review refusal: %v\n%s", err, raw)
+	}
+	raw, _ = runCLIErr(t, "--json", "--apply", "--max-admin-exposures", "0")
+	if _, attempts, _, _, _, _ := sim.snapshotLogs(); len(attempts) != 0 || !decodeJSONCLIReport(t, raw).Limits.Exceeded {
+		t.Fatalf("expected both checks to stop before writes: %v\n%s", attempts, raw)
+	}
+	sim.setTeamGrant("ops", "api", "pull")
+	runCLI(t, "--apply", "--expect-review-id", preview.ReviewID, "--max-admin-exposures", "0")
+}
+
+func TestFailedDowngradeStopsJoinAndInvitation(t *testing.T) {
+	sim := newSimGitHub(t, "acme")
+	sim.oauthScopes = "admin:org, repo"
+	sim.addMember("alice", 1, true)
+	sim.addMember("lee", 2, false)
+	sim.addExternalUser("bob", 3)
+	sim.addTeam("ops", "Ops", "", true, "notifications_enabled")
+	sim.addTeam("other", "Other", "", true, "notifications_enabled")
+	sim.addRepo("api", false)
+	sim.setTeamGrant("ops", "api", "admin")
+	cfg := `version: 1
+organization: acme
+members: {alice: {role: admin}, lee: {}, bob: {}}
+teams: {ops: {name: Ops, members: [lee, bob]}, other: {name: Other, members: [alice]}}
+repositories: {api: {teams: {ops: read}}}
+`
+	if err := os.WriteFile("hayward.yaml", []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sim.failOnce(func(m, p string, _ []byte) bool {
+		return m == "PUT" && p == "/orgs/acme/teams/ops/repos/acme/api"
+	}, 403, nil, `{"message":"forbidden"}`)
+	runCLIErr(t, "--apply")
+	_, attempts, writes, _, _, _ := sim.snapshotLogs()
+	if len(attempts) != 2 || len(writes) != 1 || writes[0] != "PUT /orgs/acme/teams/other/memberships/alice" {
+		t.Fatalf("expected only the downgrade and independent join: %v", attempts)
 	}
 }

@@ -105,6 +105,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	file := flags.String("config", "hayward.yaml", "configuration file")
 	apply := flags.Bool("apply", false, "apply changes to GitHub")
 	verify := flags.Bool("verify", false, "re-read GitHub after --apply to verify managed state")
+	enforceOffboarding := flags.Bool("enforce-offboarding", false, "fail --apply --verify if a removed or converted user retains unexpected access or unverifiable visibility")
 	validate := flags.Bool("validate", false, "check configuration offline")
 	importing := flags.Bool("import", false, "export existing GitHub access as YAML (writes hayward.yaml by default)")
 	output := flags.String("output", "hayward.yaml", "output file for --import, or - for stdout")
@@ -117,6 +118,8 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	onlyInvites := flags.Bool("only-invites", false, "limit changes to organisation invitations")
 	invitations := flags.Bool("check-invitations", false, "check every repository for pending invitations")
 	maxRemovals := flags.Int("max-removals", 10, "maximum removals per run")
+	maxAdminExposures := flags.Int("max-admin-exposures", -1, "maximum planned new admin paths including pending and possible (unset by default)")
+	expectReviewID := flags.String("expect-review-id", "", "require the fresh plan review_id to match before --apply")
 	jsonOut := flags.Bool("json", false, "write preview or apply output as JSON")
 	noColor := flags.Bool("no-color", false, "disable ANSI colour output")
 	showVersion := flags.Bool("version", false, "print version and build information")
@@ -139,10 +142,23 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		_, err := fmt.Fprintln(out, versionString())
 		return err
 	}
-	if *maxChanges < 0 || *maxRemovals < 0 || *maxWait < 0 {
+	maxAdminSet := false
+	expectReviewSet := false
+	flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "max-admin-exposures":
+			maxAdminSet = true
+		case "expect-review-id":
+			expectReviewSet = true
+		}
+	})
+	if *maxChanges < 0 || *maxRemovals < 0 || *maxWait < 0 || (maxAdminSet && *maxAdminExposures < 0) {
 		return errors.New("limits cannot be negative")
 	}
 	limits := access.Limits{Changes: *maxChanges, Removals: *maxRemovals}
+	if maxAdminSet {
+		limits.MaxAdminExposures = maxAdminExposures
+	}
 	token := os.Getenv("GITHUB_TOKEN")
 	if *importing {
 		var bad string
@@ -216,6 +232,17 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if *verify && !*apply {
 		return errors.New("--verify requires --apply")
 	}
+	if *enforceOffboarding && (!*apply || !*verify) {
+		return errors.New("--enforce-offboarding requires --apply and --verify")
+	}
+	if expectReviewSet {
+		if !*apply {
+			return errors.New("--expect-review-id requires --apply")
+		}
+		if strings.TrimSpace(*expectReviewID) == "" {
+			return errors.New("--expect-review-id cannot be empty")
+		}
+	}
 	if *jsonOut && *validate {
 		return errors.New("--json cannot be combined with --validate")
 	}
@@ -258,7 +285,13 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 
 	if *jsonOut {
 		opts := access.JSONOptions{
-			Apply: *apply, Strict: *strict, OnlyInvites: *onlyInvites, Verify: *verify, Limits: limits,
+			Apply:              *apply,
+			Strict:             *strict,
+			OnlyInvites:        *onlyInvites,
+			Verify:             *verify,
+			EnforceOffboarding: *enforceOffboarding,
+			Limits:             limits,
+			ExpectedReviewID:   strings.TrimSpace(*expectReviewID),
 		}
 		applyReport, verification, runErr := executeJSON(ctx, client, head, plan, live, opts, *invitations)
 		report := access.BuildJSONReport(plan, opts, applyReport, runErr)
@@ -273,6 +306,9 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if err := limits.Check(plan); err != nil {
 		return err
 	}
+	if err := access.CheckReviewID(plan, *expectReviewID); err != nil {
+		return err
+	}
 	if !*apply {
 		fmt.Fprintf(out, "\n%s\n", access.FormatHint("Dry run. Use --apply to make changes.", color))
 	}
@@ -285,7 +321,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			return err
 		}
 		if *verify {
-			verification, verifyErr := verifyAfterApply(ctx, client, head, plan, *onlyInvites, *invitations)
+			verification, verifyErr := verifyAfterApply(ctx, client, head, plan, *onlyInvites, *invitations, *enforceOffboarding)
 			access.RenderVerification(out, verification, access.RenderOptions{All: *all, Limits: limits, Color: color})
 			if verifyErr != nil {
 				return verifyErr
@@ -307,10 +343,14 @@ func executeJSON(ctx context.Context, client *github.Client, head *config.Org, p
 		}
 		if opts.Verify {
 			v = access.SkippedVerification(ok, err)
+			v.OffboardingEnforced = opts.EnforceOffboarding
 		}
 		return applyRep, v, err
 	}
 	if err := opts.Limits.Check(plan); err != nil {
+		return skip(false, err)
+	}
+	if err := access.CheckReviewID(plan, opts.ExpectedReviewID); err != nil {
 		return skip(false, err)
 	}
 	if len(plan.Blocked) > 0 {
@@ -330,16 +370,20 @@ func executeJSON(ctx context.Context, client *github.Client, head *config.Org, p
 		return applyRep, nil, err
 	}
 	if err != nil {
-		return applyRep, access.SkippedVerification(false, err), err
+		v := access.SkippedVerification(false, err)
+		v.OffboardingEnforced = opts.EnforceOffboarding
+		return applyRep, v, err
 	}
-	v, verifyErr := verifyAfterApply(ctx, client, head, plan, opts.OnlyInvites, invitations)
+	v, verifyErr := verifyAfterApply(ctx, client, head, plan, opts.OnlyInvites, invitations, opts.EnforceOffboarding)
 	return applyRep, v, verifyErr
 }
 
-func verifyAfterApply(ctx context.Context, client *github.Client, head *config.Org, appliedPlan *access.Plan, onlyInvites, invitations bool) (*access.Verification, error) {
+func verifyAfterApply(ctx context.Context, client *github.Client, head *config.Org, appliedPlan *access.Plan, onlyInvites, invitations, enforceOffboarding bool) (*access.Verification, error) {
 	postLive, err := client.Fetch(ctx, head.Name, head.ManagesRoles())
 	if err != nil {
-		return access.FailedVerificationRead(err)
+		v, readErr := access.FailedVerificationRead(err)
+		v.OffboardingEnforced = enforceOffboarding
+		return v, readErr
 	}
 	var recheck []string
 	for _, change := range appliedPlan.Changes {
@@ -347,10 +391,13 @@ func verifyAfterApply(ctx context.Context, client *github.Client, head *config.O
 			recheck = append(recheck, config.Key(change.Repo))
 		}
 	}
-	if err := client.Resolve(ctx, postLive, head, invitations, recheck...); err != nil {
-		return access.FailedVerificationRead(err)
+	checkAllInvitations := invitations || (enforceOffboarding && access.HasOffboardingTargets(appliedPlan))
+	if err := client.Resolve(ctx, postLive, head, checkAllInvitations, recheck...); err != nil {
+		v, readErr := access.FailedVerificationRead(err)
+		v.OffboardingEnforced = enforceOffboarding
+		return v, readErr
 	}
-	return access.VerifyPostApply(head, appliedPlan, postLive, access.BuildOptions{OnlyInvites: onlyInvites})
+	return access.VerifyPostApply(head, appliedPlan, postLive, access.BuildOptions{OnlyInvites: onlyInvites}, enforceOffboarding)
 }
 
 func runAudit(ctx context.Context, args []string, out io.Writer) error {

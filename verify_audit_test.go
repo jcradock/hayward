@@ -162,3 +162,41 @@ func TestCLIVerifyOffboardingAndAudit(t *testing.T) {
 		t.Fatalf("expected invalid --user error with empty stdout: err=%v out=%q", err, out)
 	}
 }
+
+func TestCLIEnforceOffboarding(t *testing.T) {
+	for _, scenario := range []string{"declared only", "extra grant and invite", "email only"} {
+		t.Run(scenario, func(t *testing.T) {
+			sim := newSimGitHub(t, "acme")
+			sim.oauthScopes = "admin:org, repo"
+			sim.addMember("alice", 1, true)
+			sim.addMember("lee", 2, false)
+			sim.addTeam("ops", "Ops", "", true, "notifications_enabled")
+			sim.setTeamMember("ops", "lee", false)
+			sim.addRepo("api", false)
+			sim.addRepo("other", false)
+			sim.addRepo("secret", false)
+			sim.setTeamGrant("ops", "api", "pull")
+			if scenario == "extra grant and invite" {
+				sim.setTeamGrant("ops", "other", "admin")
+				sim.repos["secret"].invitations = []simRepoInvitation{{id: 81, login: "lee", permission: "push"}}
+			}
+			if scenario == "email only" {
+				sim.invitations = []simOrgInvite{{id: 82, role: "direct_member"}}
+			}
+			cfg := "version: 1\norganization: acme\nmembers: {alice: {role: admin}}\nrepositories: {api: {collaborators: {lee: read}}}\n"
+			if err := os.WriteFile("hayward.yaml", []byte(cfg), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var out strings.Builder
+			err := run(t.Context(), []string{"--apply", "--verify", "--enforce-offboarding", "--json"}, &out)
+			rep := decodeJSONCLIReport(t, out.String())
+			lee := rep.Verification.Offboarding[0]
+			_, _, writes, _, _, _ := sim.snapshotLogs()
+			if (err == nil) != (scenario == "declared only") || len(writes) != rep.Apply.Applied ||
+				(scenario == "extra grant and invite" && len(lee.Violations) != 2) ||
+				(scenario == "email only" && len(lee.Unverifiable) == 0) {
+				t.Fatalf("unexpected offboarding result: %v, %+v, writes %v", err, lee, writes)
+			}
+		})
+	}
+}

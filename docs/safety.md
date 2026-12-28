@@ -1,11 +1,12 @@
 # Safety guarantees
 
-Hayward enforces two core safety invariants across its planner (`internal/access/plan.go`) and applier (`internal/access/apply.go`):
+Hayward enforces core safety invariants across its planner (`internal/access/plan.go`) and applier (`internal/access/apply.go`):
 
 1. **Active organisation owner protection:** no planned or applied sequence can remove, convert, or demote the last active organisation owner.
 2. **Conservative removal limits (`--max-removals`):** permission downgrades and access-reducing hierarchy changes count against `--max-removals` alongside explicit removals.
+3. **Opt-in admin exposure caps (`--max-admin-exposures`) and reviewed preview binding (`--expect-review-id`):** cap planned new `admin` paths (including pending and possible masked admin paths) or require a fresh apply to match a reviewed JSON preview's `review_id` before any writes.
 
-Both operate offline on the fetched snapshot and need no extra GitHub scopes.
+All operate offline on the fetched snapshot and need no extra GitHub scopes.
 
 ## Active organisation owner protection
 
@@ -54,6 +55,7 @@ Caveats:
 
 ## Reconciliation dependencies
 
-- **Member to outside collaborator:** GitHub converts team access into direct grants on conversion. Hayward converts members before modifying teams so departing members do not inherit new access, then reconciles retained access. For repositories managed in `partial` mode, only named grants and explicit revocations are reconciled, and unmanaged repositories are left untouched (their grants never trigger conversion). Hayward reports other retained grants on managed or omitted repositories under `UNDECLARED`, blocks changes that would leave unwanted access on archived repositories, and skips dependent writes if conversion fails. Use `--apply --verify` to see which grants and invitations remain after removal or conversion. Run `hayward audit --user <login>` for a read-only check across declared and undeclared repositories.
+- **Member to outside collaborator:** GitHub converts team access into direct grants on conversion. Hayward converts members before modifying teams so departing members do not inherit new access, then reconciles retained access. For repositories managed in `partial` mode, only named grants and explicit revocations are reconciled, and unmanaged repositories are left untouched (their grants never trigger conversion). Hayward reports other retained grants on managed or omitted repositories under `UNDECLARED`, blocks changes that would leave unwanted access on archived repositories, and skips dependent writes if conversion fails. Use `--apply --verify` to see which grants and invitations remain after removal or conversion, or add `--enforce-offboarding` to fail verification non-zero (without extra corrective writes) if a departed user retains any unconfigured grant, higher permission, unexpected invitation, or unverifiable invitation visibility (such as email-only invitations) within observed GitHub account scope. Run `hayward audit --user <login>` for a read-only check across declared and undeclared repositories.
 - **Pending invitations:** matching invitations appear under `WAITING`. Invitations whose role or permission disagrees with the configuration block the run before any writes.
 - **Inherited repository access:** before removing or reducing a parent team's grant or reparenting a team, Hayward grants affected child teams (or their new ancestor) their required direct access first. If a prerequisite fails, dependent removals and team deletions are skipped. A parent permission can hide an equal or weaker direct child grant in GitHub's response. Pass `--verify` with `--apply` (or preview again) to identify any newly revealed child grant without auto-writing a second time.
+- **Transient privilege escalation:** Hayward orders repository downgrades, repository removals, organisation role removals, and parent detachments ahead of team joins, invitations into those teams, and reparenting teams with surviving members. Likewise, member removals, conversions, team removals, and child detachments run before team grant increases, team organisation role grants, or attaching a team to a new ancestor. If a prerequisite fails, dependent grants or joins are refused while unrelated writes still run. Combinations that cannot be safely ordered without intermediate exposure or access loss (including cyclic dependencies or joining a surviving child team that may hold a hidden direct grant beneath a reduced ancestor) block before any writes.

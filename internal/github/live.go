@@ -60,6 +60,7 @@ type TeamMember struct {
 }
 
 type Repo struct {
+	ID       int64
 	Name     string
 	Archived bool
 	Direct   map[string]DirectAccess
@@ -67,6 +68,7 @@ type Repo struct {
 
 type DirectAccess struct {
 	Login      string
+	ID         int64
 	Permission string
 	Overall    bool
 }
@@ -612,6 +614,7 @@ func (c *Client) fetchRepos(ctx context.Context, org string, live *Live) error {
 	type orgRepoPage struct {
 		PageInfo pageInfo
 		Nodes    []*struct {
+			DatabaseID    int64
 			Name          string
 			IsArchived    bool
 			Collaborators *collaboratorPage
@@ -619,7 +622,7 @@ func (c *Client) fetchRepos(ctx context.Context, org string, live *Live) error {
 	}
 	seen := map[string]bool{}
 	for cursor := (*string)(nil); ; {
-		repoQuery := `query($org:String!,$after:String){organization(login:$org){repositories(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{name isArchived collaborators(affiliation:DIRECT,first:100){` + collaboratorFields(c.omitPermissionSources) + `}}}}}`
+		repoQuery := `query($org:String!,$after:String){organization(login:$org){repositories(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{databaseId name isArchived collaborators(affiliation:DIRECT,first:100){` + collaboratorFields(c.omitPermissionSources) + `}}}}}`
 		result, err := query[struct {
 			Organization *struct {
 				Repositories *orgRepoPage
@@ -657,7 +660,7 @@ func (c *Client) fetchRepos(ctx context.Context, org string, live *Live) error {
 					Hint:   repoVisibilityHint,
 				}
 			}
-			repo := &Repo{Name: node.Name, Archived: node.IsArchived, Direct: map[string]DirectAccess{}}
+			repo := &Repo{ID: node.DatabaseID, Name: node.Name, Archived: node.IsArchived, Direct: map[string]DirectAccess{}}
 			if err := c.fillRepoCollaborators(ctx, org, repo, node.Collaborators); err != nil {
 				return err
 			}
@@ -717,7 +720,7 @@ func (c *Client) fillRepoCollaborators(ctx context.Context, org string, repo *Re
 			if overall {
 				best = overallPerm
 			}
-			repo.Direct[config.Key(edge.Node.Login)] = DirectAccess{Login: edge.Node.Login, Permission: best, Overall: overall}
+			repo.Direct[config.Key(edge.Node.Login)] = DirectAccess{Login: edge.Node.Login, ID: edge.Node.DatabaseID, Permission: best, Overall: overall}
 		}
 		next, err := nextCursor(org, "repository "+repo.Name+" collaborators", collabs.PageInfo, seen)
 		if err != nil {

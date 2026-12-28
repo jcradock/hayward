@@ -20,6 +20,9 @@ inputs:
   verify:
     description: Re-read GitHub after applying changes to verify managed state. Ignored unless apply is true
     default: 'true'
+  enforce-offboarding:
+    description: Fail post-apply verification if a removed or converted user retains unexpected access, invitations, or unverifiable visibility. Requires verify when applying
+    default: 'false'
   only-invites:
     description: Only invite declared members who are neither members nor invited
     default: 'false'
@@ -28,6 +31,12 @@ inputs:
     default: ''
   max-removals:
     description: Most removals to apply. Empty uses the default in Hayward
+    default: ''
+  max-admin-exposures:
+    description: Maximum planned new admin paths including pending and possible. Empty disables the limit
+    default: ''
+  expect-review-id:
+    description: Require the fresh plan review_id to match before applying. Ignored unless apply is true
     default: ''
 
 outputs:
@@ -50,7 +59,10 @@ runs:
         APPLY: ${{ inputs.apply }}
         CHECK_INVITATIONS: ${{ inputs.check-invitations }}
         CONFIG: ${{ inputs.config }}
+        ENFORCE_OFFBOARDING: ${{ inputs.enforce-offboarding }}
+        EXPECT_REVIEW_ID: ${{ inputs.expect-review-id }}
         GITHUB_TOKEN: ${{ inputs.token }}
+        MAX_ADMIN_EXPOSURES: ${{ inputs.max-admin-exposures }}
         MAX_CHANGES: ${{ inputs.max-changes }}
         MAX_REMOVALS: ${{ inputs.max-removals }}
         ONLY_INVITES: ${{ inputs.only-invites }}
@@ -69,8 +81,17 @@ runs:
         if [ -n "$MAX_REMOVALS" ]; then
           arguments+=(--max-removals "$MAX_REMOVALS")
         fi
+        if [ -n "$MAX_ADMIN_EXPOSURES" ]; then
+          arguments+=(--max-admin-exposures "$MAX_ADMIN_EXPOSURES")
+        fi
         if [ "$APPLY" = true ]; then
           arguments+=(--apply --verify="$VERIFY")
+          if [ "$ENFORCE_OFFBOARDING" = true ]; then
+            arguments+=(--enforce-offboarding)
+          fi
+          if [ -n "$EXPECT_REVIEW_ID" ]; then
+            arguments+=(--expect-review-id "$EXPECT_REVIEW_ID")
+          fi
         else
           arguments+=(--strict="$STRICT")
         fi

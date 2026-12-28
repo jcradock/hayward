@@ -899,3 +899,42 @@ func TestPartialExternalParent(t *testing.T) {
 		}
 	}
 }
+
+func TestCyclicGrantPreservationBlocksApply(t *testing.T) {
+	head, live := declared(), matching()
+	live.Repos["r1"] = &github.Repo{Name: "r1", Direct: map[string]github.DirectAccess{}}
+	live.Repos["r2"] = &github.Repo{Name: "r2", Direct: map[string]github.DirectAccess{}}
+	live.Teams = map[string]*github.Team{
+		"p1": {ID: 1, Slug: "p1", Name: "P1", Closed: true, Notifications: "notifications_enabled", Members: map[string]github.TeamMember{}, Repos: map[string]string{"r1": "admin"}},
+		"p2": {ID: 2, Slug: "p2", Name: "P2", Closed: true, Notifications: "notifications_enabled", Members: map[string]github.TeamMember{}, Repos: map[string]string{"r2": "admin"}},
+		"c1": {ID: 3, Slug: "c1", Name: "C1", Parent: "p1", Closed: true, Notifications: "notifications_enabled", Members: map[string]github.TeamMember{"ann": {Login: "ann"}}, Repos: map[string]string{"r1": "admin"}},
+		"c2": {ID: 4, Slug: "c2", Name: "C2", Parent: "p2", Closed: true, Notifications: "notifications_enabled", Members: map[string]github.TeamMember{"boss": {Login: "boss"}}, Repos: map[string]string{"r2": "admin"}},
+	}
+	head.Teams = map[string]config.Team{
+		"p1": {Name: "P1"},
+		"p2": {Name: "P2"},
+		"c1": {Name: "C1", Parent: "p2", Depth: 1, Members: []string{"ann"}},
+		"c2": {Name: "C2", Parent: "p1", Depth: 1, Members: []string{"boss"}},
+	}
+	head.Repos = map[string]config.Repo{
+		"r1": {Name: "r1", Teams: map[string]string{"p1": "pull", "p2": "push"}},
+		"r2": {Name: "r2", Teams: map[string]string{"p2": "pull", "p1": "push"}},
+	}
+
+	plan := Build(head, live)
+	if len(plan.Blocked) == 0 || !strings.Contains(plan.Blocked[0], "cannot safely sequence changes") {
+		t.Fatalf("expected cycle blocker, got %v", lines(plan))
+	}
+}
+func TestGrantIncreaseDependsOnDeparture(t *testing.T) {
+	head, live := declared(), matching()
+	core := head.Teams["core"]
+	core.Members = nil
+	head.Teams["core"] = core
+	head.Repos["app"].Teams["core"] = "admin"
+	plan := Build(head, live)
+	if len(plan.Blocked) > 0 || len(plan.Changes) != 2 || plan.Changes[0].Op != RemoveTeamMember ||
+		!slices.Contains(plan.Changes[1].requires, changeKey(plan.Changes[0])) {
+		t.Fatalf("grant must wait for removal: %+v", plan)
+	}
+}

@@ -10,7 +10,11 @@ import (
 	"github.com/jcradock/hayward/internal/github"
 )
 
-type Limits struct{ Changes, Removals int }
+type Limits struct {
+	Changes           int
+	Removals          int
+	MaxAdminExposures *int
+}
 
 func (l Limits) Check(p *Plan) error {
 	var errs []error
@@ -19,6 +23,11 @@ func (l Limits) Check(p *Plan) error {
 	}
 	if n := p.Removals(); n > l.Removals {
 		errs = append(errs, fmt.Errorf("planned removals (%d) exceed --max-removals=%d", n, l.Removals))
+	}
+	if l.MaxAdminExposures != nil {
+		if n := p.AdminExposures(); n > *l.MaxAdminExposures {
+			errs = append(errs, fmt.Errorf("planned admin exposures (%d) exceed --max-admin-exposures=%d", n, *l.MaxAdminExposures))
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -31,6 +40,9 @@ func Apply(ctx context.Context, client *github.Client, plan *Plan, live *github.
 		return fmt.Errorf("refusing to apply: %d blocked (%s)", len(plan.Blocked), plan.Blocked[0])
 	}
 	if err := checkOwnerSafety(plan, live); err != nil {
+		return fmt.Errorf("refusing to apply: %w", err)
+	}
+	if err := checkDependencyOrder(plan); err != nil {
 		return fmt.Errorf("refusing to apply: %w", err)
 	}
 	if err := client.CheckBudget(ctx, len(plan.Changes)); err != nil {
@@ -248,6 +260,21 @@ func checkOwnerSafety(plan *Plan, live *github.Live) error {
 			return fmt.Errorf("cannot %s: would leave no active organisation owner", changeLabel(change))
 		}
 		state.applySuccess(change)
+	}
+	return nil
+}
+
+func checkDependencyOrder(plan *Plan) error {
+	seen := map[string]bool{}
+	for _, c := range plan.Changes {
+		for _, req := range c.requires {
+			if !seen[req] {
+				return fmt.Errorf("cannot %s: prerequisite %s is missing or not ordered earlier", changeLabel(c), req)
+			}
+		}
+		if key := changeKey(c); key != "" {
+			seen[key] = true
+		}
 	}
 	return nil
 }
