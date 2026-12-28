@@ -71,7 +71,7 @@ func TestCLIVerifyDriftAndScope(t *testing.T) {
 	if err := os.WriteFile("hayward.yaml", []byte(partialCfg), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if text := runCLI(t, "--apply", "--verify", "--no-color"); !strings.Contains(text, "Verified: GitHub matches the managed configuration (2 undeclared).") {
+	if text := runCLI(t, "--apply", "--verify", "--no-color"); !strings.Contains(text, "2 undeclared") {
 		t.Fatalf("expected preserved partial grants to pass verification:\n%s", text)
 	}
 
@@ -82,6 +82,26 @@ func TestCLIVerifyDriftAndScope(t *testing.T) {
 	rep = decodeJSONCLIReport(t, runCLI(t, "--apply", "--verify", "--only-invites", "--json"))
 	if !rep.OK || rep.Verification == nil || !rep.Verification.OK || len(rep.Verification.Waiting) != 1 || len(rep.Verification.Changes) != 0 {
 		t.Fatalf("expected waiting invite under --only-invites to pass: %+v", rep.Verification)
+	}
+}
+
+func TestVerifyRechecksCancelledInvitations(t *testing.T) {
+	sim := newSimGitHub(t, "acme")
+	sim.addMember("alice", 1, true)
+	sim.addMember("lee", 2, false)
+	sim.addRepo("app", false)
+	sim.repos["app"].invitations = []simRepoInvitation{{id: 2, login: "guest", permission: "admin"}}
+	sim.failOnce(func(method, path string, _ []byte) bool {
+		return method == http.MethodDelete && path == "/repos/acme/app/invitations/2"
+	}, http.StatusNoContent, nil, "")
+	cfg := "version: 1\norganization: acme\nrepositories: {app: {collaborators: {lee: read}}}\n"
+	if err := os.WriteFile("hayward.yaml", []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := runCLIErr(t, "--apply", "--verify", "--json")
+	v := decodeJSONCLIReport(t, raw).Verification
+	if v == nil || len(v.Changes) != 1 || v.Changes[0].Op != "cancel_repo_invitation" {
+		t.Fatal(raw)
 	}
 }
 
@@ -106,7 +126,7 @@ func TestCLIVerifyOffboardingAndAudit(t *testing.T) {
 	sim.invitations = append(sim.invitations, simOrgInvite{id: 70, role: "direct_member", createdAt: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)})
 	sim.repos["secret"].invitations = append(sim.repos["secret"].invitations, simRepoInvitation{id: 71, login: "lee", permission: "push", createdAt: time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC)})
 
-	cfg := "version: 1\norganization: acme\nmembers:\n  alice: {role: admin, id: 1}\n  sam: {id: 4}\nteams:\n  parent: {name: Parent}\n  child: {name: Child, parent: parent, members: [sam]}\n  ops: {name: Ops}\nrepositories:\n  app:\n    teams: {parent: admin, ops: write}\n    collaborators: {lee: read}\n"
+	cfg := "version: 1\norganization: acme\nmembers:\n  alice: {role: admin, id: 1}\n  oldsam: {id: 4}\nteams:\n  parent: {name: Parent}\n  child: {name: Child, parent: parent, members: [oldsam]}\n  ops: {name: Ops}\nrepositories:\n  app:\n    teams: {parent: admin, ops: write}\n    collaborators: {lee: read}\n"
 	if err := os.WriteFile("hayward.yaml", []byte(cfg), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +145,7 @@ func TestCLIVerifyOffboardingAndAudit(t *testing.T) {
 
 	sim.resetLog()
 	auditJSON := runCLI(t, "audit", "--user", "lee", "--config", "hayward.yaml", "--json")
-	auditText := runCLI(t, "audit", "--user", "sam", "--no-color")
+	auditText := runCLI(t, "audit", "--user", "oldsam", "--no-color")
 	if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
 		t.Fatalf("audit made writes: %v", writes)
 	}

@@ -31,7 +31,7 @@ Incompatible flag combinations fail before reading configuration or contacting G
 
 - `--version` cannot be combined with any other flag.
 - `--import` only accepts `--org`, `--output`, `--max-wait`, `--include-roles`, and `--no-color`.
-- `--json` works only with preview and `--apply` (`--no-color` is accepted as a no-op).
+- `--json` works with preview, `--apply` and `hayward audit` (`--no-color` is accepted as a no-op).
 - `--apply` cannot be combined with `--strict` or `--validate`.
 - `--verify` requires `--apply` (and cannot be combined with `--version`, `--import`, `--validate`, or `--strict`).
 - `--validate` cannot be combined with `--apply`, `--strict`, `--only-invites`, or `--json`.
@@ -233,7 +233,7 @@ Effective access previews are bounded to ordinary GitHub account repository role
 
 ## Post-apply verification (`--verify`)
 
-Pass `--verify` alongside `--apply` to perform a fresh live read, resolve, and plan immediately after a successful apply:
+With `--apply --verify`, Hayward reads GitHub again after a successful write run and rebuilds the plan. It rechecks cancelled repository invitations even without `--check-invitations`. If there are no changes to apply, it skips the second read.
 
 ```sh
 hayward --apply --verify
@@ -267,6 +267,8 @@ hayward audit --user lee --config path/to/hayward.yaml --json
 | `--max-wait` | `10m` | Total rate-limit wait budget |
 
 `hayward audit` checks pending invitations on every active visible repository (including undeclared repositories) and reports direct collaborator grants, immediate and inherited team paths, organisation owner paths, and organisation roles (when the configuration manages `org_roles`/`org_role`).
+
+If the requested login has no observed grants, membership or invitations, Hayward uses its configured numeric member ID to find a renamed member. The report shows the current login.
 
 ### Audit and offboarding limitations
 

@@ -1,9 +1,9 @@
 package access
 
 import (
-	"cmp"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 
@@ -18,6 +18,7 @@ type OffboardingEntry struct {
 
 type Verification struct {
 	Attempted   bool
+	OnlyInvites bool
 	OK          bool
 	Error       string
 	Plan        *Plan
@@ -58,46 +59,35 @@ func FailedVerificationRead(err error) (*Verification, error) {
 	return v, fmt.Errorf("post-apply verification failed: %w", err)
 }
 
-func VerifyPostApply(head *config.Org, appliedPlan *Plan, postLive *github.Live, buildOpts BuildOptions, auditOpts AuditOptions) (*Verification, error) {
+func VerifyPostApply(head *config.Org, appliedPlan *Plan, postLive *github.Live, buildOpts BuildOptions) (*Verification, error) {
 	verifyPlan := BuildWithOptions(head, postLive, buildOpts)
-	offboarding := buildOffboarding(head, appliedPlan, postLive, auditOpts)
+	offboarding := buildOffboarding(head, appliedPlan, postLive)
 
-	var verifyErr error
-	switch {
-	case len(verifyPlan.Changes) > 0 && len(verifyPlan.Blocked) > 0:
-		verifyErr = fmt.Errorf("post-apply verification found %s and %s",
-			plural(len(verifyPlan.Changes), "remaining change", "remaining changes"),
-			plural(len(verifyPlan.Blocked), "blocker", "blockers"))
-	case len(verifyPlan.Changes) > 0:
-		verifyErr = fmt.Errorf("post-apply verification found %s",
-			plural(len(verifyPlan.Changes), "remaining change", "remaining changes"))
-	case len(verifyPlan.Blocked) > 0:
-		verifyErr = fmt.Errorf("post-apply verification found %s",
-			plural(len(verifyPlan.Blocked), "blocker", "blockers"))
-	}
-
-	notes := []string{}
-	if verifyErr != nil {
-		notes = append(notes, "No further writes were made.")
-	}
 	v := &Verification{
 		Attempted:   true,
-		OK:          verifyErr == nil,
+		OnlyInvites: buildOpts.OnlyInvites,
 		Plan:        verifyPlan,
 		Offboarding: offboarding,
-		Notes:       notes,
 	}
-	if verifyErr != nil {
-		v.Error = verifyErr.Error()
+	var problems []string
+	if n := len(verifyPlan.Changes); n > 0 {
+		problems = append(problems, plural(n, "remaining change", "remaining changes"))
 	}
-	return v, verifyErr
+	if n := len(verifyPlan.Blocked); n > 0 {
+		problems = append(problems, plural(n, "blocker", "blockers"))
+	}
+	if len(problems) > 0 {
+		err := fmt.Errorf("post-apply verification found %s", strings.Join(problems, " and "))
+		v.Error = err.Error()
+		v.Notes = []string{"No further writes were made."}
+		return v, err
+	}
+	v.OK = true
+	return v, nil
 }
 
-func buildOffboarding(head *config.Org, appliedPlan *Plan, postLive *github.Live, opts AuditOptions) []OffboardingEntry {
-	if appliedPlan == nil {
-		return []OffboardingEntry{}
-	}
-	type target struct{ key, login, action string }
+func buildOffboarding(head *config.Org, appliedPlan *Plan, postLive *github.Live) []OffboardingEntry {
+	type target struct{ login, action string }
 	seen := map[string]target{}
 	for _, c := range appliedPlan.Changes {
 		var action string
@@ -114,23 +104,16 @@ func buildOffboarding(head *config.Org, appliedPlan *Plan, postLive *github.Live
 			continue
 		}
 		if key := config.Key(c.User); key != "" {
-			seen[key] = target{key, c.User, action}
+			seen[key] = target{c.User, action}
 		}
 	}
 	if len(seen) == 0 {
 		return []OffboardingEntry{}
 	}
-	targets := make([]target, 0, len(seen))
-	for _, t := range seen {
-		targets = append(targets, t)
-	}
-	slices.SortFunc(targets, func(a, b target) int {
-		return cmp.Or(strings.Compare(a.key, b.key), strings.Compare(a.login, b.login))
-	})
-
-	ctx := newAuditContext(head, postLive, opts)
-	out := make([]OffboardingEntry, 0, len(targets))
-	for _, t := range targets {
+	ctx := newAuditContext(head, postLive)
+	out := make([]OffboardingEntry, 0, len(seen))
+	for _, key := range slices.Sorted(maps.Keys(seen)) {
+		t := seen[key]
 		out = append(out, OffboardingEntry{Action: t.action, UserAudit: ctx.auditUser(t.login)})
 	}
 	return out
@@ -179,7 +162,10 @@ func RenderVerification(w io.Writer, v *Verification, opts RenderOptions) {
 	}
 
 	if v.OK {
-		status := "Verified: GitHub matches the managed configuration."
+		status := "Verified: GitHub matches the managed configuration"
+		if v.OnlyInvites {
+			status = "Verified: no outstanding organisation invitations to send"
+		}
 		var details []string
 		if len(v.Plan.Waiting) > 0 {
 			details = append(details, fmt.Sprintf("%d waiting", len(v.Plan.Waiting)))
@@ -191,9 +177,9 @@ func RenderVerification(w io.Writer, v *Verification, opts RenderOptions) {
 			details = append(details, fmt.Sprintf("%d renamed", len(v.Plan.Renamed)))
 		}
 		if len(details) > 0 {
-			status = fmt.Sprintf("Verified: GitHub matches the managed configuration (%s).", strings.Join(details, ", "))
+			status += " (" + strings.Join(details, ", ") + ")"
 		}
-		fmt.Fprintf(w, "  %s\n", paint(c, ansiGreen, status))
+		fmt.Fprintf(w, "  %s\n", paint(c, ansiGreen, status+"."))
 	} else {
 		fmt.Fprintf(w, "  %s %s (no further writes were made).\n", paint(c, ansiBoldRed, "x"), v.Error)
 	}
@@ -225,6 +211,12 @@ func renderOffboarding(w io.Writer, entries []OffboardingEntry, opts RenderOptio
 			fmt.Fprintf(w, "    %s %s (%s)\n", paint(c, signColor, "!"), e.User, action)
 			if e.ActiveMember {
 				fmt.Fprintf(w, "      active organisation member (%s)\n", e.OrgRole)
+			}
+			if len(e.OrgRoles) > 0 {
+				fmt.Fprintf(w, "      organisation roles: %s\n", strings.Join(e.OrgRoles, ", "))
+			}
+			for _, team := range e.Teams {
+				fmt.Fprintf(w, "      team %s (%s)\n", team.Slug, team.Role)
 			}
 			if len(e.Repositories) > 0 {
 				renderAuditRepos(w, e.Repositories, "      ", opts)

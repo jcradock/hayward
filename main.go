@@ -257,10 +257,11 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	}()
 
 	if *jsonOut {
-		applyReport, verification, runErr := executeJSON(ctx, client, head, plan, live, limits, *apply, *strict, *onlyInvites, *invitations, *verify)
-		report := access.BuildJSONReport(plan, access.JSONOptions{
+		opts := access.JSONOptions{
 			Apply: *apply, Strict: *strict, OnlyInvites: *onlyInvites, Verify: *verify, Limits: limits,
-		}, applyReport, runErr)
+		}
+		applyReport, verification, runErr := executeJSON(ctx, client, head, plan, live, opts, *invitations)
+		report := access.BuildJSONReport(plan, opts, applyReport, runErr)
 		report.Verification = verification.ToJSON()
 		if err := access.WriteJSONReport(out, report); err != nil {
 			return err
@@ -297,26 +298,26 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	return nil
 }
 
-func executeJSON(ctx context.Context, client *github.Client, head *config.Org, plan *access.Plan, live *github.Live, limits access.Limits, apply, strict, onlyInvites, invitations, verify bool) (*access.JSONApply, *access.Verification, error) {
+func executeJSON(ctx context.Context, client *github.Client, head *config.Org, plan *access.Plan, live *github.Live, opts access.JSONOptions, invitations bool) (*access.JSONApply, *access.Verification, error) {
 	skip := func(ok bool, err error) (*access.JSONApply, *access.Verification, error) {
 		var applyRep *access.JSONApply
 		var v *access.Verification
-		if apply {
+		if opts.Apply {
 			applyRep = access.SkippedApplyReport(plan, err)
 		}
-		if verify {
+		if opts.Verify {
 			v = access.SkippedVerification(ok, err)
 		}
 		return applyRep, v, err
 	}
-	if err := limits.Check(plan); err != nil {
+	if err := opts.Limits.Check(plan); err != nil {
 		return skip(false, err)
 	}
 	if len(plan.Blocked) > 0 {
 		return skip(false, fmt.Errorf("%d blocked", len(plan.Blocked)))
 	}
-	if !apply {
-		if strict && len(plan.Changes)+len(plan.Renamed) > 0 {
+	if !opts.Apply {
+		if opts.Strict && len(plan.Changes)+len(plan.Renamed) > 0 {
 			return nil, nil, errors.New("GitHub does not match the configuration")
 		}
 		return nil, nil, nil
@@ -324,14 +325,14 @@ func executeJSON(ctx context.Context, client *github.Client, head *config.Org, p
 	if len(plan.Changes) == 0 {
 		return skip(true, nil)
 	}
-	applyRep, err := access.ApplyWithReport(ctx, client, plan, live, limits)
-	if !verify {
+	applyRep, err := access.ApplyWithReport(ctx, client, plan, live, opts.Limits)
+	if !opts.Verify {
 		return applyRep, nil, err
 	}
 	if err != nil {
 		return applyRep, access.SkippedVerification(false, err), err
 	}
-	v, verifyErr := verifyAfterApply(ctx, client, head, plan, onlyInvites, invitations)
+	v, verifyErr := verifyAfterApply(ctx, client, head, plan, opts.OnlyInvites, invitations)
 	return applyRep, v, verifyErr
 }
 
@@ -340,16 +341,16 @@ func verifyAfterApply(ctx context.Context, client *github.Client, head *config.O
 	if err != nil {
 		return access.FailedVerificationRead(err)
 	}
-	if err := client.Resolve(ctx, postLive, head, invitations); err != nil {
+	var recheck []string
+	for _, change := range appliedPlan.Changes {
+		if change.Op == access.CancelRepoInvitation {
+			recheck = append(recheck, config.Key(change.Repo))
+		}
+	}
+	if err := client.Resolve(ctx, postLive, head, invitations, recheck...); err != nil {
 		return access.FailedVerificationRead(err)
 	}
-	return access.VerifyPostApply(
-		head,
-		appliedPlan,
-		postLive,
-		access.BuildOptions{OnlyInvites: onlyInvites},
-		access.AuditOptions{RolesChecked: head.ManagesRoles(), AllInvitationsChecked: invitations},
-	)
+	return access.VerifyPostApply(head, appliedPlan, postLive, access.BuildOptions{OnlyInvites: onlyInvites})
 }
 
 func runAudit(ctx context.Context, args []string, out io.Writer) error {
@@ -407,10 +408,7 @@ func runAudit(ctx context.Context, args []string, out io.Writer) error {
 	}
 	fmt.Fprintf(os.Stderr, "\n%d requests in %s, %d REST and %d GraphQL left this hour\n", client.Requests, time.Since(started).Round(time.Second), client.Remaining["core"], client.Remaining["graphql"])
 
-	report := access.AuditUser(head, live, *user, access.AuditOptions{
-		RolesChecked:          head.ManagesRoles(),
-		AllInvitationsChecked: true,
-	})
+	report := access.AuditUser(head, live, *user)
 	if *jsonOut {
 		return access.WriteAuditJSON(out, report)
 	}

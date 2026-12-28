@@ -14,11 +14,6 @@ import (
 	"github.com/jcradock/hayward/internal/github"
 )
 
-type AuditOptions struct {
-	RolesChecked          bool
-	AllInvitationsChecked bool
-}
-
 type AuditTeam struct {
 	Slug     string `json:"slug"`
 	Role     string `json:"role"`
@@ -81,31 +76,20 @@ type auditContext struct {
 	emailOnlyOrg   int
 	emailOnlyRepo  int
 	uncheckedRepos int
-	opts           AuditOptions
+	rolesChecked   bool
 }
 
-func newAuditContext(head *config.Org, live *github.Live, opts AuditOptions) *auditContext {
+func newAuditContext(head *config.Org, live *github.Live) *auditContext {
 	ctx := &auditContext{
 		head:          head,
 		live:          live,
+		state:         newAccessState(live),
 		declaredRepos: map[string]bool{},
-		opts:          opts,
+		rolesChecked:  head.ManagesRoles(),
 	}
-	if head != nil {
-		for key := range head.Repos {
-			if live != nil {
-				if alias := live.RepoAliases[key]; alias != "" {
-					ctx.declaredRepos[alias] = true
-					continue
-				}
-			}
-			ctx.declaredRepos[key] = true
-		}
+	for key := range head.Repos {
+		ctx.declaredRepos[firstNonEmpty(live.RepoAliases[key], key)] = true
 	}
-	if live == nil {
-		return ctx
-	}
-	ctx.state = newAccessState(live)
 	for _, inv := range live.Invitations {
 		if inv.Login == "" {
 			ctx.emailOnlyOrg++
@@ -118,76 +102,74 @@ func newAuditContext(head *config.Org, live *github.Live, opts AuditOptions) *au
 			}
 		}
 	}
-	if !opts.AllInvitationsChecked {
-		for rk, repo := range live.Repos {
-			if repo != nil && !repo.Archived && !live.CheckedRepoInvitations[rk] {
-				ctx.uncheckedRepos++
-			}
+	for rk, repo := range live.Repos {
+		if _, checked := live.RepoInvitations[rk]; !checked && !repo.Archived {
+			ctx.uncheckedRepos++
 		}
 	}
 	return ctx
 }
 
-func AuditUser(head *config.Org, live *github.Live, login string, opts AuditOptions) JSONAuditReport {
-	org := ""
-	if head != nil {
-		org = head.Name
+func AuditUser(head *config.Org, live *github.Live, login string) JSONAuditReport {
+	ctx := newAuditContext(head, live)
+	key := config.Key(login)
+	audit := ctx.auditUser(login)
+	if id := head.Members[key].ID; id != 0 && ctx.state.logins[key] == "" && audit.PendingOrgInvitation == nil && len(audit.PendingRepoInvitations) == 0 {
+		for _, member := range live.Members {
+			if member.ID == id {
+				audit = ctx.auditUser(member.Login)
+				break
+			}
+		}
 	}
 	return JSONAuditReport{
 		SchemaVersion: JSONSchemaVersion,
 		Mode:          "audit",
-		Organization:  org,
+		Organization:  head.Name,
 		OK:            true,
-		UserAudit:     newAuditContext(head, live, opts).auditUser(login),
+		UserAudit:     audit,
 	}
 }
 
 func (c *auditContext) auditUser(login string) UserAudit {
 	uk := config.Key(login)
-	canonical := ""
-	activeMember := false
+	canonical := c.state.logins[uk]
+	member, activeMember := c.state.members[uk]
 	orgRole := "none"
-	var member github.Member
-	if c.state != nil {
-		canonical = c.state.logins[uk]
-		if m, ok := c.state.members[uk]; ok {
-			member = m
-			activeMember = true
-			if m.Admin {
-				orgRole = "admin"
-			} else {
-				orgRole = "member"
-			}
+	if activeMember {
+		orgRole = "member"
+		if member.Admin {
+			orgRole = "admin"
 		}
 	}
 
 	var pendingOrg *AuditOrgInvitation
 	pendingRepoInvs := []AuditRepoInvitation{}
-	if c.live != nil {
-		for _, inv := range c.live.Invitations {
-			if inv.Login != "" && config.Key(inv.Login) == uk {
-				canonical = firstNonEmpty(canonical, inv.Login)
-				pendingOrg = &AuditOrgInvitation{ID: inv.ID, Role: inv.Role, CreatedAt: formatTimeRFC3339(inv.CreatedAt)}
-			}
+	for _, inv := range c.live.Invitations {
+		if inv.Login != "" && config.Key(inv.Login) == uk {
+			canonical = firstNonEmpty(canonical, inv.Login)
+			pendingOrg = &AuditOrgInvitation{ID: inv.ID, Role: inv.Role, CreatedAt: formatTimeRFC3339(inv.CreatedAt)}
 		}
-		for _, rk := range slices.Sorted(maps.Keys(c.live.RepoInvitations)) {
-			repoName := rk
-			if r := c.live.Repos[rk]; r != nil && r.Name != "" {
-				repoName = r.Name
+	}
+	for rk, invitations := range c.live.RepoInvitations {
+		if len(invitations) == 0 {
+			continue
+		}
+		repoName := rk
+		if r := c.live.Repos[rk]; r != nil && r.Name != "" {
+			repoName = r.Name
+		}
+		for _, inv := range invitations {
+			if inv.Login == "" || config.Key(inv.Login) != uk {
+				continue
 			}
-			for _, inv := range c.live.RepoInvitations[rk] {
-				if inv.Login == "" || config.Key(inv.Login) != uk {
-					continue
-				}
-				canonical = firstNonEmpty(canonical, inv.Login)
-				pendingRepoInvs = append(pendingRepoInvs, AuditRepoInvitation{
-					Repo:       repoName,
-					Declared:   c.declaredRepos[rk],
-					ID:         inv.ID,
-					Permission: inv.Permission,
-					CreatedAt:  formatTimeRFC3339(inv.CreatedAt),
-				})
-			}
+			pendingRepoInvs = append(pendingRepoInvs, AuditRepoInvitation{
+				Repo:       repoName,
+				Declared:   c.declaredRepos[rk],
+				ID:         inv.ID,
+				Permission: inv.Permission,
+				CreatedAt:  formatTimeRFC3339(inv.CreatedAt),
+			})
 		}
 	}
 	slices.SortFunc(pendingRepoInvs, func(a, b AuditRepoInvitation) int {
@@ -196,40 +178,38 @@ func (c *auditContext) auditUser(login string) UserAudit {
 
 	teams := []AuditTeam{}
 	orgRoleSet := map[string]bool{}
-	if c.live != nil {
-		for _, slug := range slices.Sorted(maps.Keys(c.live.Teams)) {
-			team := c.live.Teams[slug]
-			if team == nil {
-				continue
+	for _, slug := range slices.Sorted(maps.Keys(c.state.userTeams[uk])) {
+		team := c.live.Teams[slug]
+		if team == nil {
+			continue
+		}
+		tm, ok := team.Members[uk]
+		if !ok {
+			continue
+		}
+		role := "member"
+		if tm.Maintainer {
+			role = "maintainer"
+		}
+		declared := c.head.Teams[slug].Name != ""
+		teams = append(teams, AuditTeam{Slug: slug, Role: role, Parent: team.Parent, Declared: declared})
+		seen := map[string]bool{}
+		for cur := slug; cur != "" && !seen[cur]; {
+			seen[cur] = true
+			for _, name := range c.live.TeamRoles[cur] {
+				orgRoleSet[name] = true
 			}
-			tm, ok := team.Members[uk]
-			if !ok {
-				continue
-			}
-			role := "member"
-			if tm.Maintainer {
-				role = "maintainer"
-			}
-			declared := c.head != nil && c.head.Teams[slug].Name != ""
-			teams = append(teams, AuditTeam{Slug: slug, Role: role, Parent: team.Parent, Declared: declared})
-			seen := map[string]bool{}
-			for cur := slug; cur != "" && !seen[cur]; {
-				seen[cur] = true
-				for _, name := range c.live.TeamRoles[cur] {
-					orgRoleSet[name] = true
-				}
-				if t := c.live.Teams[cur]; t != nil {
-					cur = t.Parent
-				} else {
-					break
-				}
+			if t := c.live.Teams[cur]; t != nil {
+				cur = t.Parent
+			} else {
+				break
 			}
 		}
-		for u, names := range c.live.UserRoles {
-			if config.Key(u) == uk {
-				for _, name := range names {
-					orgRoleSet[name] = true
-				}
+	}
+	for u, names := range c.live.UserRoles {
+		if config.Key(u) == uk {
+			for _, name := range names {
+				orgRoleSet[name] = true
 			}
 		}
 	}
@@ -237,49 +217,43 @@ func (c *auditContext) auditUser(login string) UserAudit {
 
 	repos := []AuditRepoAccess{}
 	anyOverall, anyCustom, anyMasked := false, false, false
-	if c.state != nil {
-		for rk := range c.state.userRepos(uk, member.Admin) {
-			routes := c.state.routes(uk, rk, false)
-			if len(routes) == 0 {
-				continue
-			}
-			eval := combineRoutes(routes, false)
-			sources := make([]AccessSource, len(routes))
-			for i, r := range routes {
-				sources[i] = r.source
-			}
-			sources = dedupeSortSources(sources)
-			hasMasked := false
-			for _, r := range c.state.routes(uk, rk, true) {
-				if r.masked {
-					hasMasked = true
-					break
-				}
-			}
-			unc := []string{}
-			if eval.hasOverall {
-				unc = append(unc, "ambiguous_direct_access")
-				anyOverall = true
-			}
-			if eval.hasCustom {
-				unc = append(unc, "custom_role")
-				anyCustom = true
-			}
-			if hasMasked {
-				unc = append(unc, "masked_team_grant")
-				anyMasked = true
-			}
-			slices.Sort(unc)
-			archived := c.live != nil && c.live.Repos[rk] != nil && c.live.Repos[rk].Archived
-			repos = append(repos, AuditRepoAccess{
-				Repo:          firstNonEmpty(c.state.repos[rk], rk),
-				Declared:      c.declaredRepos[rk],
-				Archived:      archived,
-				Permission:    eval.perm,
-				Sources:       sources,
-				Uncertainties: unc,
-			})
+	for rk := range c.state.userRepos(uk, member.Admin) {
+		routes := c.state.routes(uk, rk, true)
+		count := len(routes)
+		routes = slices.DeleteFunc(routes, func(r routeGrant) bool { return r.masked })
+		hasMasked := len(routes) < count
+		if len(routes) == 0 {
+			continue
 		}
+		eval := combineRoutes(routes, false)
+		sources := make([]AccessSource, len(routes))
+		for i, r := range routes {
+			sources[i] = r.source
+		}
+		sources = dedupeSortSources(sources)
+		unc := []string{}
+		if eval.hasOverall {
+			unc = append(unc, "ambiguous_direct_access")
+			anyOverall = true
+		}
+		if eval.hasCustom {
+			unc = append(unc, "custom_role")
+			anyCustom = true
+		}
+		if hasMasked {
+			unc = append(unc, "masked_team_grant")
+			anyMasked = true
+		}
+		slices.Sort(unc)
+		archived := c.live.Repos[rk] != nil && c.live.Repos[rk].Archived
+		repos = append(repos, AuditRepoAccess{
+			Repo:          firstNonEmpty(c.state.repos[rk], rk),
+			Declared:      c.declaredRepos[rk],
+			Archived:      archived,
+			Permission:    eval.perm,
+			Sources:       sources,
+			Uncertainties: unc,
+		})
 	}
 	slices.SortFunc(repos, func(a, b AuditRepoAccess) int {
 		aExplicit := slices.ContainsFunc(a.Sources, func(s AccessSource) bool { return s.Kind != "org_owner" })
@@ -293,10 +267,7 @@ func (c *auditContext) auditUser(login string) UserAudit {
 		return cmp.Or(cmp.Compare(config.Rank(b.Permission), config.Rank(a.Permission)), strings.Compare(config.Key(a.Repo), config.Key(b.Repo)), strings.Compare(a.Repo, b.Repo))
 	})
 
-	if canonical == "" && c.head != nil {
-		canonical = c.head.Members[uk].Login
-	}
-	canonical = firstNonEmpty(canonical, login)
+	canonical = firstNonEmpty(canonical, c.head.Members[uk].Login, login)
 
 	unknownSet := map[string]bool{"repo_visibility": true}
 	notes := []string{}
@@ -304,7 +275,7 @@ func (c *auditContext) auditUser(login string) UserAudit {
 		unknownSet["org_base_permission"] = true
 		notes = append(notes, "Active organisation members may also have repository access through organisation base permissions, which Hayward does not read.")
 	}
-	if !c.opts.RolesChecked {
+	if !c.rolesChecked {
 		unknownSet["org_roles_not_read"] = true
 		if activeMember {
 			notes = append(notes, "Organisation role assignments were not read (enabled only when org_roles or org_role is configured).")
@@ -354,9 +325,6 @@ func (c *auditContext) auditUser(login string) UserAudit {
 }
 
 func userDeclaredInConfig(head *config.Org, uk string, memberID int64) bool {
-	if head == nil {
-		return false
-	}
 	if _, ok := head.Members[uk]; ok {
 		return true
 	}
@@ -365,8 +333,9 @@ func userDeclaredInConfig(head *config.Org, uk string, memberID int64) bool {
 			return true
 		}
 	}
+	matches := func(l string) bool { return config.Key(l) == uk }
 	for _, team := range head.Teams {
-		if slices.ContainsFunc(slices.Concat(team.Members, team.Maintainers), func(l string) bool { return config.Key(l) == uk }) {
+		if slices.ContainsFunc(team.Members, matches) || slices.ContainsFunc(team.Maintainers, matches) {
 			return true
 		}
 	}
