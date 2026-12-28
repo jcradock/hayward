@@ -20,6 +20,9 @@ inputs:
   verify:
     description: Re-read GitHub after applying changes to verify managed state. Ignored unless apply is true
     default: 'true'
+  enforce-offboarding:
+    description: Fail post-apply verification if a removed or converted user retains unexpected access, invitations, or unverifiable visibility. Ignored unless apply and verify are true
+    default: 'false'
   only-invites:
     description: Only invite declared members who are neither members nor invited
     default: 'false'
@@ -56,6 +59,7 @@ runs:
         APPLY: ${{ inputs.apply }}
         CHECK_INVITATIONS: ${{ inputs.check-invitations }}
         CONFIG: ${{ inputs.config }}
+        ENFORCE_OFFBOARDING: ${{ inputs.enforce-offboarding }}
         EXPECT_REVIEW_ID: ${{ inputs.expect-review-id }}
         GITHUB_TOKEN: ${{ inputs.token }}
         MAX_ADMIN_EXPOSURES: ${{ inputs.max-admin-exposures }}
@@ -82,6 +86,9 @@ runs:
         fi
         if [ "$APPLY" = true ]; then
           arguments+=(--apply --verify="$VERIFY")
+          if [ "$VERIFY" = true ] && [ "$ENFORCE_OFFBOARDING" = true ]; then
+            arguments+=(--enforce-offboarding)
+          fi
           if [ -n "$EXPECT_REVIEW_ID" ]; then
             arguments+=(--expect-review-id "$EXPECT_REVIEW_ID")
           fi

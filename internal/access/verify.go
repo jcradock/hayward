@@ -11,33 +11,55 @@ import (
 	"github.com/jcradock/hayward/internal/github"
 )
 
+type VerifyOptions struct {
+	EnforceOffboarding bool
+}
+
 type OffboardingEntry struct {
 	Action string `json:"action"`
 	UserAudit
+	Enforced     bool     `json:"enforced,omitempty"`
+	OK           *bool    `json:"ok,omitempty"`
+	Violations   []string `json:"violations,omitempty"`
+	Unverifiable []string `json:"unverifiable,omitempty"`
 }
 
 type Verification struct {
-	Attempted   bool
-	OnlyInvites bool
-	OK          bool
-	Error       string
-	Plan        *Plan
-	Offboarding []OffboardingEntry
-	Notes       []string
+	Attempted           bool
+	OnlyInvites         bool
+	OffboardingEnforced bool
+	OK                  bool
+	Error               string
+	Plan                *Plan
+	Offboarding         []OffboardingEntry
+	Notes               []string
 }
 
 type JSONVerification struct {
-	Attempted   bool               `json:"attempted"`
-	OK          bool               `json:"ok"`
-	Error       string             `json:"error,omitempty"`
-	Summary     JSONSummary        `json:"summary"`
-	Changes     []JSONChange       `json:"changes"`
-	Blocked     []string           `json:"blocked"`
-	Renamed     []string           `json:"renamed"`
-	Waiting     []string           `json:"waiting"`
-	Undeclared  []JSONFinding      `json:"undeclared"`
-	Offboarding []OffboardingEntry `json:"offboarding"`
-	Notes       []string           `json:"notes"`
+	Attempted           bool               `json:"attempted"`
+	OffboardingEnforced bool               `json:"offboarding_enforced,omitempty"`
+	OK                  bool               `json:"ok"`
+	Error               string             `json:"error,omitempty"`
+	Summary             JSONSummary        `json:"summary"`
+	Changes             []JSONChange       `json:"changes"`
+	Blocked             []string           `json:"blocked"`
+	Renamed             []string           `json:"renamed"`
+	Waiting             []string           `json:"waiting"`
+	Undeclared          []JSONFinding      `json:"undeclared"`
+	Offboarding         []OffboardingEntry `json:"offboarding"`
+	Notes               []string           `json:"notes"`
+}
+
+func HasOffboardingTargets(plan *Plan) bool {
+	if plan == nil {
+		return false
+	}
+	for _, c := range plan.Changes {
+		if c.Op == ConvertMember || c.Op == RemoveMember {
+			return true
+		}
+	}
+	return false
 }
 
 func SkippedVerification(ok bool, err error) *Verification {
@@ -60,14 +82,29 @@ func FailedVerificationRead(err error) (*Verification, error) {
 }
 
 func VerifyPostApply(head *config.Org, appliedPlan *Plan, postLive *github.Live, buildOpts BuildOptions) (*Verification, error) {
+	return VerifyPostApplyWithOptions(head, appliedPlan, postLive, buildOpts, VerifyOptions{})
+}
+
+func VerifyPostApplyWithOptions(head *config.Org, appliedPlan *Plan, postLive *github.Live, buildOpts BuildOptions, opts VerifyOptions) (*Verification, error) {
 	verifyPlan := BuildWithOptions(head, postLive, buildOpts)
 	offboarding := buildOffboarding(head, appliedPlan, postLive)
 
+	var violationsCount, unverifiableCount int
+	if opts.EnforceOffboarding {
+		allowedByUser := allowedRetainedDirectGrants(head, postLive)
+		for i := range offboarding {
+			enforceOffboardingEntry(&offboarding[i], allowedByUser[config.Key(offboarding[i].User)])
+			violationsCount += len(offboarding[i].Violations)
+			unverifiableCount += len(offboarding[i].Unverifiable)
+		}
+	}
+
 	v := &Verification{
-		Attempted:   true,
-		OnlyInvites: buildOpts.OnlyInvites,
-		Plan:        verifyPlan,
-		Offboarding: offboarding,
+		Attempted:           true,
+		OnlyInvites:         buildOpts.OnlyInvites,
+		OffboardingEnforced: opts.EnforceOffboarding,
+		Plan:                verifyPlan,
+		Offboarding:         offboarding,
 	}
 	var problems []string
 	if n := len(verifyPlan.Changes); n > 0 {
@@ -75,6 +112,12 @@ func VerifyPostApply(head *config.Org, appliedPlan *Plan, postLive *github.Live,
 	}
 	if n := len(verifyPlan.Blocked); n > 0 {
 		problems = append(problems, plural(n, "blocker", "blockers"))
+	}
+	if violationsCount > 0 {
+		problems = append(problems, plural(violationsCount, "offboarding violation", "offboarding violations"))
+	}
+	if unverifiableCount > 0 {
+		problems = append(problems, plural(unverifiableCount, "unverifiable offboarding outcome", "unverifiable offboarding outcomes"))
 	}
 	if len(problems) > 0 {
 		err := fmt.Errorf("post-apply verification found %s", strings.Join(problems, " and "))
@@ -84,6 +127,110 @@ func VerifyPostApply(head *config.Org, appliedPlan *Plan, postLive *github.Live,
 	}
 	v.OK = true
 	return v, nil
+}
+
+func allowedRetainedDirectGrants(head *config.Org, postLive *github.Live) map[string]map[string]string {
+	allowed := map[string]map[string]string{}
+	if head == nil || head.Management.Repositories == config.Unmanaged {
+		return allowed
+	}
+	for repoKey, repo := range head.Repos {
+		if head.RepoManagement(repo) == config.Unmanaged {
+			continue
+		}
+		rk := config.Key(repoKey)
+		if postLive != nil && postLive.RepoAliases[rk] != "" {
+			rk = postLive.RepoAliases[rk]
+		}
+		for userKey, collab := range repo.Collaborators {
+			uk := config.Key(userKey)
+			if allowed[uk] == nil {
+				allowed[uk] = map[string]string{}
+			}
+			allowed[uk][rk] = collab.Permission
+		}
+	}
+	return allowed
+}
+
+func enforceOffboardingEntry(e *OffboardingEntry, allowed map[string]string) {
+	e.Enforced = true
+	var violations, unverifiable []string
+
+	if e.ActiveMember {
+		violations = append(violations, fmt.Sprintf("still an active organisation member (%s)", e.OrgRole))
+	}
+	for _, team := range e.Teams {
+		violations = append(violations, fmt.Sprintf("still a member of team %s (%s)", team.Slug, team.Role))
+	}
+	for _, role := range e.OrgRoles {
+		violations = append(violations, fmt.Sprintf("still holds organisation role %s", role))
+	}
+	if e.PendingOrgInvitation != nil {
+		violations = append(violations, fmt.Sprintf("has pending organisation invitation (%s)", formatOrgInviteRole(e.PendingOrgInvitation.Role)))
+	}
+
+	for _, repo := range e.Repositories {
+		rk := config.Key(repo.Repo)
+		wantPerm, ok := allowed[rk]
+		if !ok {
+			violations = append(violations, fmt.Sprintf("unexpected %s access on %s", repo.Permission, repo.Repo))
+			continue
+		}
+		for _, src := range repo.Sources {
+			if src.Kind != "direct" && src.Kind != "direct_overall" {
+				violations = append(violations, fmt.Sprintf("unexpected non-direct access on %s via %s", repo.Repo, src.Label))
+			}
+		}
+		overallOnly := len(repo.Sources) == 1 && repo.Sources[0].Kind == "direct_overall"
+		if repo.Permission == wantPerm {
+			continue
+		}
+		haveRank, wantRank := config.Rank(repo.Permission), config.Rank(wantPerm)
+		switch {
+		case haveRank >= 0 && wantRank >= 0 && haveRank <= wantRank:
+		case haveRank >= 0 && wantRank >= 0:
+			permLabel := repo.Permission
+			if overallOnly {
+				permLabel = "at most " + repo.Permission
+			}
+			violations = append(violations, fmt.Sprintf("access %s on %s exceeds allowed %s", permLabel, repo.Repo, wantPerm))
+		default:
+			unverifiable = append(unverifiable, fmt.Sprintf("cannot verify custom permission %s on %s against allowed %s", repo.Permission, repo.Repo, wantPerm))
+		}
+	}
+
+	for _, inv := range e.PendingRepoInvitations {
+		rk := config.Key(inv.Repo)
+		wantPerm, ok := allowed[rk]
+		if !ok {
+			violations = append(violations, fmt.Sprintf("unexpected pending repository invitation on %s (%s)", inv.Repo, inv.Permission))
+			continue
+		}
+		if inv.Permission == wantPerm {
+			continue
+		}
+		haveRank, wantRank := config.Rank(inv.Permission), config.Rank(wantPerm)
+		switch {
+		case haveRank >= 0 && wantRank >= 0 && haveRank <= wantRank:
+		case haveRank >= 0 && wantRank >= 0:
+			violations = append(violations, fmt.Sprintf("pending repository invitation on %s (%s) exceeds allowed %s", inv.Repo, inv.Permission, wantPerm))
+		default:
+			unverifiable = append(unverifiable, fmt.Sprintf("cannot verify custom pending repository invitation permission %s on %s against allowed %s", inv.Permission, inv.Repo, wantPerm))
+		}
+	}
+
+	if e.UncheckedRepos > 0 {
+		unverifiable = append(unverifiable, fmt.Sprintf("pending repository invitations were not checked on %s", plural(e.UncheckedRepos, "active repository", "active repositories")))
+	}
+	if e.EmailOnlyInvitations > 0 {
+		unverifiable = append(unverifiable, fmt.Sprintf("cannot rule out %s without a GitHub login", plural(e.EmailOnlyInvitations, "email-only invitation", "email-only invitations")))
+	}
+
+	e.Violations = violations
+	e.Unverifiable = unverifiable
+	ok := len(violations) == 0 && len(unverifiable) == 0
+	e.OK = &ok
 }
 
 func buildOffboarding(head *config.Org, appliedPlan *Plan, postLive *github.Live) []OffboardingEntry {
@@ -124,16 +271,17 @@ func (v *Verification) ToJSON() *JSONVerification {
 		return nil
 	}
 	out := &JSONVerification{
-		Attempted:   v.Attempted,
-		OK:          v.OK,
-		Error:       v.Error,
-		Changes:     []JSONChange{},
-		Blocked:     []string{},
-		Renamed:     []string{},
-		Waiting:     []string{},
-		Undeclared:  []JSONFinding{},
-		Offboarding: nonNilSlice(v.Offboarding),
-		Notes:       nonNilSlice(v.Notes),
+		Attempted:           v.Attempted,
+		OffboardingEnforced: v.OffboardingEnforced,
+		OK:                  v.OK,
+		Error:               v.Error,
+		Changes:             []JSONChange{},
+		Blocked:             []string{},
+		Renamed:             []string{},
+		Waiting:             []string{},
+		Undeclared:          []JSONFinding{},
+		Offboarding:         nonNilSlice(v.Offboarding),
+		Notes:               nonNilSlice(v.Notes),
 	}
 	if v.Plan != nil {
 		rep := BuildJSONReport(v.Plan, JSONOptions{}, nil, nil)
@@ -201,14 +349,23 @@ func renderOffboarding(w io.Writer, entries []OffboardingEntry, opts RenderOptio
 	for _, e := range entries {
 		action := strings.ReplaceAll(e.Action, "_", " ")
 		hasAccess := e.ActiveMember || len(e.Teams) > 0 || len(e.OrgRoles) > 0 || len(e.Repositories) > 0 || e.PendingOrgInvitation != nil || len(e.PendingRepoInvitations) > 0
-		if !hasAccess {
-			fmt.Fprintf(w, "    %s (%s): no observed repository access or pending invitations\n", e.User, action)
+		failed := e.Enforced && (len(e.Violations) > 0 || len(e.Unverifiable) > 0)
+		if !hasAccess && !failed {
+			if e.Enforced {
+				fmt.Fprintf(w, "    %s (%s): verified, no observed repository access or pending invitations\n", e.User, action)
+			} else {
+				fmt.Fprintf(w, "    %s (%s): no observed repository access or pending invitations\n", e.User, action)
+			}
 		} else {
-			signColor := ansiYellow
-			if e.ActiveMember || slices.ContainsFunc(e.Repositories, func(r AuditRepoAccess) bool { return r.Permission == "admin" }) {
+			sign, signColor := "!", ansiYellow
+			if failed {
+				sign, signColor = "x", ansiBoldRed
+			} else if e.Enforced {
+				sign, signColor = "+", ansiGreen
+			} else if e.ActiveMember || slices.ContainsFunc(e.Repositories, func(r AuditRepoAccess) bool { return r.Permission == "admin" }) {
 				signColor = ansiBoldRed
 			}
-			fmt.Fprintf(w, "    %s %s (%s)\n", paint(c, signColor, "!"), e.User, action)
+			fmt.Fprintf(w, "    %s %s (%s)\n", paint(c, signColor, sign), e.User, action)
 			if e.ActiveMember {
 				fmt.Fprintf(w, "      active organisation member (%s)\n", e.OrgRole)
 			}
@@ -230,6 +387,12 @@ func renderOffboarding(w io.Writer, entries []OffboardingEntry, opts RenderOptio
 					scope = "declared"
 				}
 				fmt.Fprintf(w, "      %s pending repo invite: %s (%s): %s%s\n", paint(c, ansiYellow, "~"), inv.Repo, scope, inv.Permission, formatInviteDate(inv.CreatedAt))
+			}
+			for _, msg := range e.Violations {
+				fmt.Fprintf(w, "      %s violation: %s\n", paint(c, ansiBoldRed, "x"), msg)
+			}
+			for _, msg := range e.Unverifiable {
+				fmt.Fprintf(w, "      %s unverifiable: %s\n", paint(c, ansiBoldRed, "?"), msg)
 			}
 		}
 		for _, note := range e.Notes {

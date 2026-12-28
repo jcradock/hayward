@@ -9,6 +9,7 @@ Hayward previews changes by default and writes to GitHub only when `--apply` is 
 | `--config` | `hayward.yaml` | Path to the main configuration file |
 | `--apply` | `false` | Apply planned changes to GitHub |
 | `--verify` | `false` | Re-read GitHub after `--apply` to verify managed state and report offboarding retained access (requires `--apply`) |
+| `--enforce-offboarding` | `false` | Fail `--apply --verify` if a removed or converted user retains unexpected access, invitations, or unverifiable visibility (requires `--apply` and `--verify`) |
 | `--validate` | `false` | Validate the configuration offline without `GITHUB_TOKEN` |
 | `--import` | `false` | Export current GitHub access as YAML (requires `--org`; writes `hayward.yaml` by default) |
 | `--output` | `hayward.yaml` | Output file for `--import`, or `-` for stdout (refuses to overwrite existing files) |
@@ -36,6 +37,7 @@ Incompatible flag combinations fail before reading configuration or contacting G
 - `--json` works with preview, `--apply` and `hayward audit` (`--no-color` is accepted as a no-op).
 - `--apply` cannot be combined with `--strict` or `--validate`.
 - `--verify` requires `--apply` (and cannot be combined with `--version`, `--import`, `--validate`, or `--strict`).
+- `--enforce-offboarding` requires both `--apply` and `--verify`.
 - `--expect-review-id` requires `--apply` and a non-empty value (and cannot be combined with `--version`, `--import`, `--validate`, or `--strict`).
 - `--validate` cannot be combined with `--apply`, `--strict`, `--only-invites`, or `--json`.
 - `--org`, `--output`, and `--include-roles` require `--import`.
@@ -69,7 +71,7 @@ hayward audit --user lee --json
 
 ### Schema (`schema_version: 1`)
 
-- `schema_version` (`1`), `mode` (`"preview"` or `"apply"`), `organization`, `review_id`, optional `expected_review_id`, `ok`, optional `error`, `dry_run`, `strict`, `only_invites`, `verify`.
+- `schema_version` (`1`), `mode` (`"preview"` or `"apply"`), `organization`, `review_id`, optional `expected_review_id`, `ok`, optional `error`, `dry_run`, `strict`, `only_invites`, `verify`, optional `enforce_offboarding`.
   - `review_id` is a deterministic `sha256:...` digest of the semantic plan: organisation, management scope (including per-repository overrides and `--only-invites`), planned operations (including resolved account IDs, target fields, and prerequisites), projected effective-access changes (including identities, permissions, repositories, source/inheritance paths, and uncertainties), structured renames, waiting invitations, and blocker state. It does not depend on rendered prose or summary counts. Pass it back via `--expect-review-id` (or the `expect-review-id` Action input) to stop `--apply` before writes if live GitHub state or effective impact changes after review.
 - `limits`: `max_changes`, `max_removals`, optional `max_admin_exposures`, `changes`, `removals`, `admin_exposures`, `exceeded`, optional `error`. `limits.removals` counts every change with `removal: true` (which can exceed `summary.removals` when a modification such as a role downgrade counts towards `--max-removals`). `limits.admin_exposures` counts `effective_access.summary.admin_exposures + effective_access.summary.possible_admin_paths` (definite, known, pending, and possible masked admin paths).
 - `summary`: `total_changes`, `additions`, `modifications`, `removals`, `risky`, `blocked`, `renamed`, `waiting`, `undeclared`, `in_sync`. `additions`, `modifications`, and `removals` partition `total_changes` by semantic `kind`.
@@ -90,9 +92,9 @@ hayward audit --user lee --json
   - `applied`, `failed`, `skipped`: counts. Mid-flight errors or rate-limit stops mark the current change `"failed"` and untouched ones `"skipped"`. Owner-protection or failed-prerequisite refusals are recorded as `"skipped"` with an `error` explanation.
   - `error` (omitted on success) and `results` (per-change `op`, `kind`, `risky`, optional `risk_reason`, `text`, `status`, optional `error`).
 - `verification` (present only with `--verify`):
-  - `attempted` (`true` once post-apply reading starts; `false` if apply had no changes, was blocked, exceeded limits, or failed), `ok`, optional `error`.
+  - `attempted` (`true` once post-apply reading starts; `false` if apply had no changes, was blocked, exceeded limits, or failed), optional `offboarding_enforced`, `ok`, optional `error`.
   - `summary`, `changes`, `blocked`, `renamed`, `waiting`, `undeclared`: results of the fresh post-apply live read, resolve, and plan (honouring management scope and `--only-invites`). Remaining managed `changes`, `blocked`, or read failures make `ok: false`; matching pending invitations (`waiting`) and preserved partial/unmanaged grants (`undeclared`) alone do not fail verification.
-  - `offboarding`: live post-apply retained access reports for users targeted by `remove_member` or `convert_member` (`action`, `user`, `active_member`, `org_role`, `declared_in_config`, `teams`, `org_roles`, optional `pending_org_invitation`, `repositories`, `pending_repo_invitations`, `unchecked_repos`, `email_only_invitations`, `unknowns`, `notes`).
+  - `offboarding`: live post-apply retained access reports for users targeted by `remove_member` or `convert_member` (`action`, `user`, `active_member`, `org_role`, `declared_in_config`, `teams`, `org_roles`, optional `pending_org_invitation`, `repositories`, `pending_repo_invitations`, `unchecked_repos`, `email_only_invitations`, `unknowns`, `notes`; when `--enforce-offboarding` is enabled, also `enforced`, `ok`, and optional `violations` and `unverifiable`).
   - `notes`: verification caveats (for example, that no further writes were made).
 
 ```json
@@ -252,7 +254,8 @@ In the composite GitHub Action (`action.yml`), `verify` defaults to `'true'` whe
 - **Preserves the original apply report:** text output appends a `VERIFY` section after `APPLY`; `--json` keeps the original plan and `apply` object intact and adds `verification`.
 - **Never auto-writes a second time:** if verification finds remaining managed drift (for example, when removing a parent team's `admin` grant reveals a previously masked direct `write` grant on a child team that was also set to `none`), Hayward reports the remaining drift and exits non-zero without making further writes.
 - **Failure criteria:** verification fails on remaining managed `changes`, `blocked` findings, or post-apply read/visibility errors. Matching pending invitations (`WAITING`) and preserved partial or unmanaged grants (`UNDECLARED`) alone do not fail verification. Verification honours the configured management modes and `--only-invites`.
-- **Offboarding retained access:** whenever an apply removes or converts organisation members, verification inspects the live post-apply snapshot for those users and reports any privilege retained on declared or undeclared repositories, pending invitations, and unknowns (such as unchecked repository invitations when `--check-invitations` is not set, or email-only invitations without a GitHub login).
+- **Offboarding retained access:** whenever an apply removes or converts organisation members, verification inspects the live post-apply snapshot for those users and reports any privilege retained on declared or undeclared repositories, pending invitations, and unknowns (such as unchecked repository invitations when `--check-invitations` is not set, or email-only invitations without a GitHub login). By default these findings are informational so ordinary `--verify` semantics are unchanged.
+- **Opt-in offboarding enforcement (`--enforce-offboarding`):** pass `--apply --verify --enforce-offboarding` (or `enforce-offboarding: true` in `action.yml`) to require every removed or converted user to hold only their configured retained direct grants at no greater permission. When any user is removed or converted, Hayward performs the fresh post-apply read with full pending-invitation coverage across every active visible repository even without `--check-invitations`. Any active membership, team membership, organisation role, unexpected grant (including on unmanaged or archived repositories), over-privileged grant, unexpected or over-privileged pending invitation, or unverifiable visibility condition (such as email-only invitations, unchecked repository invitations, unranked custom roles on an allowed grant, or read errors) fails verification non-zero without making corrective writes. Enforcement stays within observed GitHub account scope: public repository visibility, hidden private repositories, secret teams invisible to the token, deploy keys, GitHub Apps, and enterprise owners are not observed.
 
 ## User access audit (`hayward audit`)
 
