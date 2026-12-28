@@ -12,7 +12,7 @@ Hayward stops with a visibility error when it observes:
 - **Cross-dataset inconsistencies:** a team references a repository, parent team, or member missing from the organisation listings; an enabled organisation role references a missing team or user; or a resolved declared repository belongs to the org but was absent from the GraphQL listing.
 - **Null or redacted data:** missing or `null` `organization`, connections, `nodes`/`edges` arrays, items, roles, or permissions (explicit empty arrays `[]` are allowed).
 - **Zero visible members or owners:** `membersWithRole` returns no members or no `ADMIN`.
-- **Unreadable or truncated collaborators:** `collaborators: null` or more than 100 direct collaborators on a repository.
+- **Unreadable collaborators:** `collaborators: null` (including missing or `null` responses while paginating repositories with more than 100 direct collaborators).
 - **Invalid pagination or wrong account type:** empty/repeated GraphQL cursors, repeated or cross-origin REST `Link: rel="next"` URLs, or a non-`Organization` response from `GET /orgs/{org}`.
 
 When GraphQL `permissionSources` is unavailable, ambiguous direct collaborator grants are kept as overall permissions: `--import` refuses to write YAML and previews block managed repositories.

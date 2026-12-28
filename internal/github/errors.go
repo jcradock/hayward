@@ -321,7 +321,7 @@ func graphqlHint(errType, msg string, path, scopes []string, sso string) string 
 			switch path[i] {
 			case "collaborators":
 				return "reading repository collaborators requires repository admin or organisation owner access with repo (classic tokens) or Repository Administration: Read and Metadata: Read on All repositories (GitHub Apps / fine-grained tokens)"
-			case "repositories":
+			case "repositories", "repository":
 				return repoVisibilityHint
 			case "membersWithRole", "teams":
 				return "reading organisation members and teams requires read:org (classic tokens) or Organisation Members: Read (GitHub Apps / fine-grained tokens)"

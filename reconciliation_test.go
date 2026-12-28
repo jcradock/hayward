@@ -1962,6 +1962,48 @@ repositories:
 	}
 }
 
+func TestCLIRenamedMemberCollaboratorAndExternalParent(t *testing.T) {
+	sim := newSimGitHub(t, "acme")
+	sim.oauthScopes = "read:org, admin:org, repo"
+	sim.addMember("alice", 1, true)
+	sim.addMember("lee", 2, false)
+	sim.addTeam("platform", "Platform", "", true, "notifications_disabled")
+	sim.addRepo("app", false)
+	sim.setCollaborator("app", "lee", "push")
+
+	cfg := `version: 1
+organization: acme
+management: {members: authoritative, teams: partial, repositories: partial}
+members:
+  alice: {role: admin, id: 1}
+  oldlee: {id: 2}
+teams:
+  product:
+    name: Product
+    parent: platform
+    members: [oldlee]
+repositories:
+  app:
+    collaborators: {oldlee: read}
+`
+	if err := os.WriteFile("hayward.yaml", []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "--apply")
+	reqs, _, writes, _, _, _ := sim.snapshotLogs()
+	want := []string{
+		"POST /orgs/acme/teams",
+		"PUT /orgs/acme/teams/product/memberships/lee",
+		"PUT /repos/acme/app/collaborators/lee",
+	}
+	if !slices.Equal(writes, want) || slices.Contains(reqs, "GET /users/oldlee") || sim.teams["product"].parent != "platform" {
+		t.Fatalf("unexpected requests or parent: %v, %v", reqs, sim.teams["product"])
+	}
+	if report := decodeJSONCLIReport(t, runCLI(t, "--json")); report.Summary.TotalChanges != 0 || report.Summary.Renamed != 1 {
+		t.Fatalf("expected only a rename after apply: %+v", report)
+	}
+}
+
 func TestCLIRepositoryOverrides(t *testing.T) {
 	sim := newSimGitHub(t, "acme")
 	sim.oauthScopes = "admin:org, repo"
