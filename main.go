@@ -252,70 +252,23 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		return err
 	}
 	plan := access.BuildWithOptions(head, live, access.BuildOptions{OnlyInvites: *onlyInvites})
+	defer func() {
+		fmt.Fprintf(os.Stderr, "\n%d requests in %s, %d REST and %d GraphQL left this hour\n", client.Requests, time.Since(started).Round(time.Second), client.Remaining["core"], client.Remaining["graphql"])
+	}()
 
 	if *jsonOut {
-		jsonOpts := access.JSONOptions{
-			Apply:       *apply,
-			Strict:      *strict,
-			OnlyInvites: *onlyInvites,
-			Verify:      *verify,
-			Limits:      limits,
-		}
-		var applyReport *access.JSONApply
-		var verification *access.Verification
-		var runErr error
-		if err := limits.Check(plan); err != nil {
-			runErr = err
-			if *apply {
-				applyReport = access.SkippedApplyReport(plan, err)
-			}
-			if *verify {
-				verification = access.SkippedVerification(false, err)
-			}
-		} else if len(plan.Blocked) > 0 {
-			runErr = fmt.Errorf("%d blocked", len(plan.Blocked))
-			if *apply {
-				applyReport = access.SkippedApplyReport(plan, runErr)
-			}
-			if *verify {
-				verification = access.SkippedVerification(false, runErr)
-			}
-		} else if *apply {
-			if len(plan.Changes) > 0 {
-				applyReport, runErr = access.ApplyWithReport(ctx, client, plan, live, limits)
-				if *verify {
-					if runErr != nil {
-						verification = access.SkippedVerification(false, runErr)
-					} else {
-						verification, runErr = verifyAfterApply(ctx, client, head, plan, *onlyInvites, *invitations)
-					}
-				}
-			} else {
-				applyReport = access.SkippedApplyReport(plan, nil)
-				if *verify {
-					verification = access.SkippedVerification(true, nil)
-				}
-			}
-		} else if *strict && len(plan.Changes)+len(plan.Renamed) > 0 {
-			runErr = errors.New("GitHub does not match the configuration")
-		}
-		fmt.Fprintf(os.Stderr, "\n%d requests in %s, %d REST and %d GraphQL left this hour\n", client.Requests, time.Since(started).Round(time.Second), client.Remaining["core"], client.Remaining["graphql"])
-		report := access.BuildJSONReport(plan, jsonOpts, applyReport, runErr)
-		if verification != nil {
-			report.Verification = verification.ToJSON()
-		}
+		applyReport, verification, runErr := executeJSON(ctx, client, head, plan, live, limits, *apply, *strict, *onlyInvites, *invitations, *verify)
+		report := access.BuildJSONReport(plan, access.JSONOptions{
+			Apply: *apply, Strict: *strict, OnlyInvites: *onlyInvites, Verify: *verify, Limits: limits,
+		}, applyReport, runErr)
+		report.Verification = verification.ToJSON()
 		if err := access.WriteJSONReport(out, report); err != nil {
 			return err
 		}
 		return runErr
 	}
 
-	defer func() {
-		fmt.Fprintf(os.Stderr, "\n%d requests in %s, %d REST and %d GraphQL left this hour\n", client.Requests, time.Since(started).Round(time.Second), client.Remaining["core"], client.Remaining["graphql"])
-	}()
-
 	plan.RenderWithOptions(out, access.RenderOptions{All: *all, Limits: limits, Color: color})
-
 	if err := limits.Check(plan); err != nil {
 		return err
 	}
@@ -344,6 +297,44 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	return nil
 }
 
+func executeJSON(ctx context.Context, client *github.Client, head *config.Org, plan *access.Plan, live *github.Live, limits access.Limits, apply, strict, onlyInvites, invitations, verify bool) (*access.JSONApply, *access.Verification, error) {
+	skip := func(ok bool, err error) (*access.JSONApply, *access.Verification, error) {
+		var applyRep *access.JSONApply
+		var v *access.Verification
+		if apply {
+			applyRep = access.SkippedApplyReport(plan, err)
+		}
+		if verify {
+			v = access.SkippedVerification(ok, err)
+		}
+		return applyRep, v, err
+	}
+	if err := limits.Check(plan); err != nil {
+		return skip(false, err)
+	}
+	if len(plan.Blocked) > 0 {
+		return skip(false, fmt.Errorf("%d blocked", len(plan.Blocked)))
+	}
+	if !apply {
+		if strict && len(plan.Changes)+len(plan.Renamed) > 0 {
+			return nil, nil, errors.New("GitHub does not match the configuration")
+		}
+		return nil, nil, nil
+	}
+	if len(plan.Changes) == 0 {
+		return skip(true, nil)
+	}
+	applyRep, err := access.ApplyWithReport(ctx, client, plan, live, limits)
+	if !verify {
+		return applyRep, nil, err
+	}
+	if err != nil {
+		return applyRep, access.SkippedVerification(false, err), err
+	}
+	v, verifyErr := verifyAfterApply(ctx, client, head, plan, onlyInvites, invitations)
+	return applyRep, v, verifyErr
+}
+
 func verifyAfterApply(ctx context.Context, client *github.Client, head *config.Org, appliedPlan *access.Plan, onlyInvites, invitations bool) (*access.Verification, error) {
 	postLive, err := client.Fetch(ctx, head.Name, head.ManagesRoles())
 	if err != nil {
@@ -357,10 +348,7 @@ func verifyAfterApply(ctx context.Context, client *github.Client, head *config.O
 		appliedPlan,
 		postLive,
 		access.BuildOptions{OnlyInvites: onlyInvites},
-		access.AuditOptions{
-			RolesChecked:          head.ManagesRoles(),
-			AllInvitationsChecked: invitations,
-		},
+		access.AuditOptions{RolesChecked: head.ManagesRoles(), AllInvitationsChecked: invitations},
 	)
 }
 
@@ -382,8 +370,7 @@ func runAudit(ctx context.Context, args []string, out io.Writer) error {
 	if flags.NArg() > 0 {
 		return fmt.Errorf("unexpected argument %q, use hayward audit --help", flags.Arg(0))
 	}
-	login := strings.TrimSpace(*user)
-	if login == "" || strings.ContainsAny(login, " \t\r\n/") {
+	if !config.ValidLogin(*user) {
 		return errors.New("audit requires a valid --user")
 	}
 	if *maxWait < 0 {
@@ -420,15 +407,14 @@ func runAudit(ctx context.Context, args []string, out io.Writer) error {
 	}
 	fmt.Fprintf(os.Stderr, "\n%d requests in %s, %d REST and %d GraphQL left this hour\n", client.Requests, time.Since(started).Round(time.Second), client.Remaining["core"], client.Remaining["graphql"])
 
-	audit := access.AuditUser(head, live, login, access.AuditOptions{
+	report := access.AuditUser(head, live, *user, access.AuditOptions{
 		RolesChecked:          head.ManagesRoles(),
 		AllInvitationsChecked: true,
 	})
 	if *jsonOut {
-		return access.WriteUserAuditJSON(out, audit)
+		return access.WriteAuditJSON(out, report)
 	}
-	color := access.ColorEnabled(out, *noColor, os.Getenv)
-	access.RenderUserAudit(out, audit, access.RenderOptions{All: *all, Color: color})
+	access.RenderUserAudit(out, report, access.RenderOptions{All: *all, Color: access.ColorEnabled(out, *noColor, os.Getenv)})
 	return nil
 }
 

@@ -88,7 +88,7 @@ hayward audit --user lee --json
 - `verification` (present only with `--verify`):
   - `attempted` (`true` once post-apply reading starts; `false` if apply had no changes, was blocked, exceeded limits, or failed), `ok`, optional `error`.
   - `summary`, `changes`, `blocked`, `renamed`, `waiting`, `undeclared`: results of the fresh post-apply live read, resolve, and plan (honouring management scope and `--only-invites`). Remaining managed `changes`, `blocked`, or read failures make `ok: false`; matching pending invitations (`waiting`) and preserved partial/unmanaged grants (`undeclared`) alone do not fail verification.
-  - `offboarding`: live post-apply retained access reports for users targeted by `remove_member` or `convert_member` (`user`, `action`, `active_member`, `org_role`, `summary`, `teams`, `org_roles`, optional `pending_org_invitation`, `repositories`, `pending_repo_invitations`, `unknowns`, `notes`).
+  - `offboarding`: live post-apply retained access reports for users targeted by `remove_member` or `convert_member` (`action`, `user`, `active_member`, `org_role`, `declared_in_config`, `teams`, `org_roles`, optional `pending_org_invitation`, `repositories`, `pending_repo_invitations`, `unchecked_repos`, `email_only_invitations`, `unknowns`, `notes`).
   - `notes`: verification caveats (for example, that no further writes were made).
 
 ```json

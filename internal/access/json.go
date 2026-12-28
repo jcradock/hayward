@@ -128,7 +128,27 @@ func BuildJSONReport(plan *Plan, opts JSONOptions, apply *JSONApply, runErr erro
 		limits.Error = limitErr.Error()
 	}
 
-	changes := buildJSONChanges(plan.Changes)
+	changes := make([]JSONChange, 0, len(plan.Changes))
+	for _, change := range plan.Changes {
+		cl := Classify(change)
+		var teams []string
+		if len(change.Teams) > 0 {
+			teams = append([]string(nil), change.Teams...)
+		}
+		changes = append(changes, JSONChange{
+			Op:         change.Op.String(),
+			Kind:       cl.Kind,
+			Removal:    change.Removal,
+			Risky:      cl.Risky,
+			RiskReason: cl.RiskReason,
+			Text:       change.Text,
+			Team:       change.Team,
+			User:       change.User,
+			Repo:       change.Repo,
+			Permission: change.Permission,
+			Teams:      teams,
+		})
+	}
 
 	blocked := make([]string, len(plan.Blocked))
 	copy(blocked, plan.Blocked)
@@ -137,7 +157,13 @@ func BuildJSONReport(plan *Plan, opts JSONOptions, apply *JSONApply, runErr erro
 	waiting := make([]string, len(plan.Waiting))
 	copy(waiting, plan.Waiting)
 
-	undeclared := buildJSONFindings(plan.Undeclared)
+	undeclared := make([]JSONFinding, 0, len(plan.Undeclared))
+	for _, finding := range plan.Undeclared {
+		undeclared = append(undeclared, JSONFinding{
+			Kind: finding.Kind,
+			Text: finding.Text,
+		})
+	}
 
 	effectiveChanges := make([]EffectiveAccessChange, len(plan.EffectiveAccess.Changes))
 	for i, ch := range plan.EffectiveAccess.Changes {
@@ -185,42 +211,6 @@ func BuildJSONReport(plan *Plan, opts JSONOptions, apply *JSONApply, runErr erro
 		report.Error = runErr.Error()
 	}
 	return report
-}
-
-func buildJSONChanges(in []Change) []JSONChange {
-	changes := make([]JSONChange, 0, len(in))
-	for _, change := range in {
-		cl := Classify(change)
-		var teams []string
-		if len(change.Teams) > 0 {
-			teams = append([]string(nil), change.Teams...)
-		}
-		changes = append(changes, JSONChange{
-			Op:         change.Op.String(),
-			Kind:       cl.Kind,
-			Removal:    change.Removal,
-			Risky:      cl.Risky,
-			RiskReason: cl.RiskReason,
-			Text:       change.Text,
-			Team:       change.Team,
-			User:       change.User,
-			Repo:       change.Repo,
-			Permission: change.Permission,
-			Teams:      teams,
-		})
-	}
-	return changes
-}
-
-func buildJSONFindings(in []Finding) []JSONFinding {
-	undeclared := make([]JSONFinding, 0, len(in))
-	for _, finding := range in {
-		undeclared = append(undeclared, JSONFinding{
-			Kind: finding.Kind,
-			Text: finding.Text,
-		})
-	}
-	return undeclared
 }
 
 func nonNilSlice[T any](in []T) []T {

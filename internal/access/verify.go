@@ -11,19 +11,9 @@ import (
 	"github.com/jcradock/hayward/internal/github"
 )
 
-type OffboardingReport struct {
-	User                   string                `json:"user"`
-	Action                 string                `json:"action"`
-	ActiveMember           bool                  `json:"active_member"`
-	OrgRole                string                `json:"org_role"`
-	Summary                AuditSummary          `json:"summary"`
-	Teams                  []AuditTeam           `json:"teams"`
-	OrgRoles               []string              `json:"org_roles"`
-	PendingOrgInvitation   *AuditOrgInvitation   `json:"pending_org_invitation,omitempty"`
-	Repositories           []AuditRepoAccess     `json:"repositories"`
-	PendingRepoInvitations []AuditRepoInvitation `json:"pending_repo_invitations"`
-	Unknowns               []string              `json:"unknowns"`
-	Notes                  []string              `json:"notes"`
+type OffboardingEntry struct {
+	Action string `json:"action"`
+	UserAudit
 }
 
 type Verification struct {
@@ -31,31 +21,26 @@ type Verification struct {
 	OK          bool
 	Error       string
 	Plan        *Plan
-	Offboarding []OffboardingReport
+	Offboarding []OffboardingEntry
 	Notes       []string
 }
 
 type JSONVerification struct {
-	Attempted   bool                `json:"attempted"`
-	OK          bool                `json:"ok"`
-	Error       string              `json:"error,omitempty"`
-	Summary     JSONSummary         `json:"summary"`
-	Changes     []JSONChange        `json:"changes"`
-	Blocked     []string            `json:"blocked"`
-	Renamed     []string            `json:"renamed"`
-	Waiting     []string            `json:"waiting"`
-	Undeclared  []JSONFinding       `json:"undeclared"`
-	Offboarding []OffboardingReport `json:"offboarding"`
-	Notes       []string            `json:"notes"`
+	Attempted   bool               `json:"attempted"`
+	OK          bool               `json:"ok"`
+	Error       string             `json:"error,omitempty"`
+	Summary     JSONSummary        `json:"summary"`
+	Changes     []JSONChange       `json:"changes"`
+	Blocked     []string           `json:"blocked"`
+	Renamed     []string           `json:"renamed"`
+	Waiting     []string           `json:"waiting"`
+	Undeclared  []JSONFinding      `json:"undeclared"`
+	Offboarding []OffboardingEntry `json:"offboarding"`
+	Notes       []string           `json:"notes"`
 }
 
 func SkippedVerification(ok bool, err error) *Verification {
-	v := &Verification{
-		Attempted:   false,
-		OK:          ok,
-		Offboarding: []OffboardingReport{},
-		Notes:       []string{},
-	}
+	v := &Verification{OK: ok, Offboarding: []OffboardingEntry{}, Notes: []string{}}
 	if err != nil {
 		v.Error = err.Error()
 	}
@@ -63,20 +48,19 @@ func SkippedVerification(ok bool, err error) *Verification {
 }
 
 func FailedVerificationRead(err error) (*Verification, error) {
-	wrapped := fmt.Errorf("post-apply verification failed: %w", err)
 	v := &Verification{
 		Attempted:   true,
 		OK:          false,
 		Error:       err.Error(),
-		Offboarding: []OffboardingReport{},
+		Offboarding: []OffboardingEntry{},
 		Notes:       []string{"Applied changes were not rolled back and no further writes were made."},
 	}
-	return v, wrapped
+	return v, fmt.Errorf("post-apply verification failed: %w", err)
 }
 
 func VerifyPostApply(head *config.Org, appliedPlan *Plan, postLive *github.Live, buildOpts BuildOptions, auditOpts AuditOptions) (*Verification, error) {
 	verifyPlan := BuildWithOptions(head, postLive, buildOpts)
-	offboarding := buildOffboardingReports(head, appliedPlan, postLive, auditOpts)
+	offboarding := buildOffboarding(head, appliedPlan, postLive, auditOpts)
 
 	var verifyErr error
 	switch {
@@ -109,17 +93,12 @@ func VerifyPostApply(head *config.Org, appliedPlan *Plan, postLive *github.Live,
 	return v, verifyErr
 }
 
-type offboardTarget struct {
-	key    string
-	login  string
-	action string
-}
-
-func buildOffboardingReports(head *config.Org, appliedPlan *Plan, postLive *github.Live, opts AuditOptions) []OffboardingReport {
+func buildOffboarding(head *config.Org, appliedPlan *Plan, postLive *github.Live, opts AuditOptions) []OffboardingEntry {
 	if appliedPlan == nil {
-		return []OffboardingReport{}
+		return []OffboardingEntry{}
 	}
-	seen := map[string]offboardTarget{}
+	type target struct{ key, login, action string }
+	seen := map[string]target{}
 	for _, c := range appliedPlan.Changes {
 		var action string
 		switch c.Op {
@@ -134,42 +113,27 @@ func buildOffboardingReports(head *config.Org, appliedPlan *Plan, postLive *gith
 		default:
 			continue
 		}
-		key := config.Key(c.User)
-		if key == "" {
-			continue
+		if key := config.Key(c.User); key != "" {
+			seen[key] = target{key, c.User, action}
 		}
-		seen[key] = offboardTarget{key: key, login: c.User, action: action}
 	}
 	if len(seen) == 0 {
-		return []OffboardingReport{}
+		return []OffboardingEntry{}
 	}
-	targets := make([]offboardTarget, 0, len(seen))
+	targets := make([]target, 0, len(seen))
 	for _, t := range seen {
 		targets = append(targets, t)
 	}
-	slices.SortFunc(targets, func(a, b offboardTarget) int {
+	slices.SortFunc(targets, func(a, b target) int {
 		return cmp.Or(strings.Compare(a.key, b.key), strings.Compare(a.login, b.login))
 	})
 
-	reports := make([]OffboardingReport, 0, len(targets))
+	ctx := newAuditContext(head, postLive, opts)
+	out := make([]OffboardingEntry, 0, len(targets))
 	for _, t := range targets {
-		audit := AuditUser(head, postLive, t.login, opts)
-		reports = append(reports, OffboardingReport{
-			User:                   audit.User,
-			Action:                 t.action,
-			ActiveMember:           audit.ActiveMember,
-			OrgRole:                audit.OrgRole,
-			Summary:                audit.Summary,
-			Teams:                  nonNilSlice(audit.Teams),
-			OrgRoles:               nonNilSlice(audit.OrgRoles),
-			PendingOrgInvitation:   audit.PendingOrgInvitation,
-			Repositories:           nonNilSlice(audit.Repositories),
-			PendingRepoInvitations: nonNilSlice(audit.PendingRepoInvitations),
-			Unknowns:               nonNilSlice(audit.Unknowns),
-			Notes:                  nonNilSlice(audit.Notes),
-		})
+		out = append(out, OffboardingEntry{Action: t.action, UserAudit: ctx.auditUser(t.login)})
 	}
-	return reports
+	return out
 }
 
 func (v *Verification) ToJSON() *JSONVerification {
@@ -189,24 +153,13 @@ func (v *Verification) ToJSON() *JSONVerification {
 		Notes:       nonNilSlice(v.Notes),
 	}
 	if v.Plan != nil {
-		summary := v.Plan.Summarize()
-		out.Summary = JSONSummary{
-			TotalChanges:  summary.TotalChanges,
-			Additions:     summary.Additions,
-			Modifications: summary.Modifications,
-			Removals:      summary.Removals,
-			Risky:         summary.Risky,
-			Blocked:       summary.Blocked,
-			Renamed:       summary.Renamed,
-			Waiting:       summary.Waiting,
-			Undeclared:    summary.Undeclared,
-			InSync:        summary.InSync,
-		}
-		out.Changes = buildJSONChanges(v.Plan.Changes)
-		out.Blocked = nonNilSlice(v.Plan.Blocked)
-		out.Renamed = nonNilSlice(v.Plan.Renamed)
-		out.Waiting = nonNilSlice(v.Plan.Waiting)
-		out.Undeclared = buildJSONFindings(v.Plan.Undeclared)
+		rep := BuildJSONReport(v.Plan, JSONOptions{}, nil, nil)
+		out.Summary = rep.Summary
+		out.Changes = rep.Changes
+		out.Blocked = rep.Blocked
+		out.Renamed = rep.Renamed
+		out.Waiting = rep.Waiting
+		out.Undeclared = rep.Undeclared
 	}
 	return out
 }
@@ -217,7 +170,6 @@ func RenderVerification(w io.Writer, v *Verification, opts RenderOptions) {
 	}
 	c := opts.Color
 	fmt.Fprintf(w, "\n%s\n", paint(c, ansiBold, "VERIFY"))
-
 	if v.Plan == nil {
 		fmt.Fprintf(w, "  %s post-apply verification failed: %s\n", paint(c, ansiBoldRed, "x"), v.Error)
 		for _, note := range v.Notes {
@@ -246,119 +198,41 @@ func RenderVerification(w io.Writer, v *Verification, opts RenderOptions) {
 		fmt.Fprintf(w, "  %s %s (no further writes were made).\n", paint(c, ansiBoldRed, "x"), v.Error)
 	}
 
-	summary := v.Plan.summarize(classifyPreview)
-	if summary.TotalChanges > 0 {
-		header := fmt.Sprintf("REMAINING CHANGE (%d: +%d add, ~%d modify, -%d remove", summary.TotalChanges, summary.Additions, summary.Modifications, summary.Removals)
-		if summary.Risky > 0 {
-			header += fmt.Sprintf("; %d risky", summary.Risky)
-		}
-		header += ")"
-		fmt.Fprintf(w, "\n  %s\n", paint(c, ansiBold, header))
-		for _, change := range v.Plan.Changes {
-			cl := classifyPreview(change)
-			sign, code := "+", ansiGreen
-			switch cl.Kind {
-			case KindModification:
-				sign, code = "~", ansiYellow
-			case KindRemoval:
-				sign, code = "-", ansiRed
-			}
-			line := fmt.Sprintf("    %s %s", paint(c, code, sign), change.Text)
-			if cl.Risky {
-				tag := fmt.Sprintf("[risky: %s]", cl.RiskReason)
-				line += " " + paint(c, ansiBoldRed, tag)
-			}
-			fmt.Fprintln(w, line)
-		}
+	if summary := v.Plan.summarize(classifyPreview); summary.TotalChanges > 0 {
+		renderChanges(w, "REMAINING CHANGE", v.Plan.Changes, summary, "  ", c)
 	}
-
-	for _, group := range []struct {
-		title, sign, code string
-		lines             []string
-	}{
-		{"BLOCKED", "x", ansiBoldRed, v.Plan.Blocked},
-		{"RENAMED", ">", ansiCyan, v.Plan.Renamed},
-		{"WAITING", "~", ansiYellow, v.Plan.Waiting},
-	} {
-		if len(group.lines) > 0 {
-			fmt.Fprintf(w, "\n  %s\n", paint(c, ansiBold, fmt.Sprintf("%s (%d)", group.title, len(group.lines))))
-			for _, line := range group.lines {
-				fmt.Fprintf(w, "    %s %s\n", paint(c, group.code, group.sign), line)
-			}
-		}
-	}
-
-	if len(v.Plan.Undeclared) > 0 {
-		fmt.Fprintf(w, "\n  %s\n", paint(c, ansiBold, fmt.Sprintf("UNDECLARED (%d)", len(v.Plan.Undeclared))))
-		for start := 0; start < len(v.Plan.Undeclared); {
-			end := start
-			for end < len(v.Plan.Undeclared) && v.Plan.Undeclared[end].Kind == v.Plan.Undeclared[start].Kind {
-				end++
-			}
-			fmt.Fprintf(w, "    %s %d %s\n", paint(c, ansiMagenta, "!"), end-start, v.Plan.Undeclared[start].Kind)
-			if opts.All {
-				for _, finding := range v.Plan.Undeclared[start:end] {
-					fmt.Fprintf(w, "        %s\n", finding.Text)
-				}
-			}
-			start = end
-		}
-		if !opts.All {
-			fmt.Fprintf(w, "    %s\n", paint(c, ansiDim, "Run with --all to list them."))
-		}
-	}
-
+	renderPlanFindings(w, v.Plan, opts, "  ")
 	if len(v.Offboarding) > 0 {
 		renderOffboarding(w, v.Offboarding, opts)
 	}
 }
 
-func renderOffboarding(w io.Writer, reports []OffboardingReport, opts RenderOptions) {
+func renderOffboarding(w io.Writer, entries []OffboardingEntry, opts RenderOptions) {
 	c := opts.Color
-	fmt.Fprintf(w, "\n  %s\n", paint(c, ansiBold, fmt.Sprintf("OFFBOARDING (%d)", len(reports))))
+	fmt.Fprintf(w, "\n  %s\n", paint(c, ansiBold, fmt.Sprintf("OFFBOARDING (%d)", len(entries))))
 	seenNotes := map[string]bool{}
 	var sharedNotes []string
-
-	for _, rep := range reports {
-		action := strings.ReplaceAll(rep.Action, "_", " ")
-		hasAccess := rep.Summary.HasObservedAccess || rep.Summary.HasPendingInvitations
+	for _, e := range entries {
+		action := strings.ReplaceAll(e.Action, "_", " ")
+		hasAccess := e.ActiveMember || len(e.Teams) > 0 || len(e.OrgRoles) > 0 || len(e.Repositories) > 0 || e.PendingOrgInvitation != nil || len(e.PendingRepoInvitations) > 0
 		if !hasAccess {
-			fmt.Fprintf(w, "    %s (%s): no observed repository access or pending invitations\n", rep.User, action)
+			fmt.Fprintf(w, "    %s (%s): no observed repository access or pending invitations\n", e.User, action)
 		} else {
 			signColor := ansiYellow
-			if rep.Summary.AdminRepositories > 0 || rep.ActiveMember {
+			if e.ActiveMember || slices.ContainsFunc(e.Repositories, func(r AuditRepoAccess) bool { return r.Permission == "admin" }) {
 				signColor = ansiBoldRed
 			}
-			fmt.Fprintf(w, "    %s %s (%s): %s\n", paint(c, signColor, "!"), rep.User, action, offboardingHeadline(rep))
-			if rep.ActiveMember {
-				fmt.Fprintf(w, "      active organisation member (%s)\n", rep.OrgRole)
+			fmt.Fprintf(w, "    %s %s (%s)\n", paint(c, signColor, "!"), e.User, action)
+			if e.ActiveMember {
+				fmt.Fprintf(w, "      active organisation member (%s)\n", e.OrgRole)
 			}
-			if len(rep.Teams) > 0 {
-				names := make([]string, len(rep.Teams))
-				for i, team := range rep.Teams {
-					names[i] = fmt.Sprintf("%s (%s)", team.Slug, team.Role)
-				}
-				fmt.Fprintf(w, "      teams: %s\n", strings.Join(names, ", "))
+			if len(e.Repositories) > 0 {
+				renderAuditRepos(w, e.Repositories, "      ", opts)
 			}
-			if len(rep.OrgRoles) > 0 {
-				fmt.Fprintf(w, "      organisation roles: %s\n", strings.Join(rep.OrgRoles, ", "))
-			}
-			limit := len(rep.Repositories)
-			truncated := false
-			if !opts.All && limit > maxCompactAuditRepos {
-				limit = maxCompactAuditRepos
-				truncated = true
-			}
-			for _, repo := range rep.Repositories[:limit] {
-				fmt.Fprintf(w, "      %s\n", formatAuditRepoLine(repo, c))
-			}
-			if truncated {
-				fmt.Fprintf(w, "      %s\n", paint(c, ansiDim, fmt.Sprintf("... %s omitted. Run with --all to list all repositories.", plural(len(rep.Repositories)-limit, "more repository", "more repositories"))))
-			}
-			if inv := rep.PendingOrgInvitation; inv != nil {
+			if inv := e.PendingOrgInvitation; inv != nil {
 				fmt.Fprintf(w, "      %s pending org invite: %s%s\n", paint(c, ansiYellow, "~"), formatOrgInviteRole(inv.Role), formatInviteDate(inv.CreatedAt))
 			}
-			for _, inv := range rep.PendingRepoInvitations {
+			for _, inv := range e.PendingRepoInvitations {
 				scope := "undeclared"
 				if inv.Declared {
 					scope = "declared"
@@ -366,7 +240,7 @@ func renderOffboarding(w io.Writer, reports []OffboardingReport, opts RenderOpti
 				fmt.Fprintf(w, "      %s pending repo invite: %s (%s): %s%s\n", paint(c, ansiYellow, "~"), inv.Repo, scope, inv.Permission, formatInviteDate(inv.CreatedAt))
 			}
 		}
-		for _, note := range rep.Notes {
+		for _, note := range e.Notes {
 			if !seenNotes[note] {
 				seenNotes[note] = true
 				sharedNotes = append(sharedNotes, note)
@@ -376,35 +250,4 @@ func renderOffboarding(w io.Writer, reports []OffboardingReport, opts RenderOpti
 	for _, note := range sharedNotes {
 		fmt.Fprintf(w, "    %s %s\n", paint(c, ansiDim, "Note:"), paint(c, ansiDim, note))
 	}
-}
-
-func offboardingHeadline(rep OffboardingReport) string {
-	var parts []string
-	if rep.ActiveMember {
-		parts = append(parts, "still an active organisation member")
-	}
-	if rep.Summary.Repositories > 0 {
-		detail := plural(rep.Summary.Repositories, "repository", "repositories")
-		var sub []string
-		if rep.Summary.UndeclaredRepositories > 0 {
-			sub = append(sub, fmt.Sprintf("%d undeclared", rep.Summary.UndeclaredRepositories))
-		}
-		if rep.Summary.AdminRepositories > 0 {
-			sub = append(sub, fmt.Sprintf("%d admin", rep.Summary.AdminRepositories))
-		}
-		if len(sub) > 0 {
-			detail += fmt.Sprintf(" (%s)", strings.Join(sub, ", "))
-		}
-		parts = append(parts, "retains access on "+detail)
-	}
-	if rep.Summary.PendingOrgInvitation {
-		parts = append(parts, "pending organisation invitation")
-	}
-	if rep.Summary.PendingRepoInvitations > 0 {
-		parts = append(parts, plural(rep.Summary.PendingRepoInvitations, "pending repo invitation", "pending repo invitations"))
-	}
-	if len(parts) == 0 {
-		return "observed access remains"
-	}
-	return strings.Join(parts, ", ")
 }
