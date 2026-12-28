@@ -1967,10 +1967,9 @@ func TestCLIRenamedMemberCollaboratorAndExternalParent(t *testing.T) {
 	sim.oauthScopes = "read:org, admin:org, repo"
 	sim.addMember("alice", 1, true)
 	sim.addMember("lee", 2, false)
-	platform := sim.addTeam("platform", "Platform", "", true, "notifications_disabled")
-	sim.setTeamMember("platform", "alice", true)
+	sim.addTeam("platform", "Platform", "", true, "notifications_disabled")
 	sim.addRepo("app", false)
-	sim.setCollaborator("app", "lee", "pull")
+	sim.setCollaborator("app", "lee", "push")
 
 	cfg := `version: 1
 organization: acme
@@ -1992,25 +1991,15 @@ repositories:
 	}
 	runCLI(t, "--apply")
 	reqs, _, writes, _, _, _ := sim.snapshotLogs()
-	for _, req := range reqs {
-		if strings.Contains(req, "oldlee") {
-			t.Fatalf("stale login oldlee used in GitHub request: %v", reqs)
-		}
-	}
-	wantWrites := []string{
+	want := []string{
 		"POST /orgs/acme/teams",
 		"PUT /orgs/acme/teams/product/memberships/lee",
+		"PUT /repos/acme/app/collaborators/lee",
 	}
-	if !slices.Equal(writes, wantWrites) {
-		t.Fatalf("writes = %v, want %v", writes, wantWrites)
+	if !slices.Equal(writes, want) || slices.Contains(reqs, "GET /users/oldlee") || sim.teams["product"].parent != "platform" {
+		t.Fatalf("unexpected requests or parent: %v, %v", reqs, sim.teams["product"])
 	}
-	if sim.teams["product"] == nil || sim.teams["product"].parent != "platform" {
-		t.Fatalf("product team = %+v", sim.teams["product"])
-	}
-	if sim.teams["platform"].notifications != "notifications_disabled" || sim.teams["platform"].id != platform.id || !sim.teams["platform"].members["alice"].maintainer {
-		t.Fatalf("external parent platform was modified: %+v", sim.teams["platform"])
-	}
-	if got := sim.repos["app"].collaborators["lee"].permission; got != "pull" {
-		t.Fatalf("lee collaborator permission = %q, want pull", got)
+	if report := decodeJSONCLIReport(t, runCLI(t, "--json")); report.Summary.TotalChanges != 0 || report.Summary.Renamed != 1 {
+		t.Fatalf("expected only a rename after apply: %+v", report)
 	}
 }

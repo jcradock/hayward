@@ -347,30 +347,20 @@ func (o *Org) validate() error {
 				return fmt.Errorf("team %s: undeclared member %s", slug, login)
 			}
 		}
-		if t.Parent != "" {
-			if t.Privacy == "secret" || !identifier.MatchString(t.Parent) {
-				return fmt.Errorf("team %s: invalid parent %s", slug, t.Parent)
-			}
-			seen := map[string]bool{slug: true}
-			for parent := t.Parent; parent != ""; {
-				if seen[parent] {
-					return fmt.Errorf("team %s: parent cycle", slug)
-				}
-				seen[parent] = true
-				p, ok := o.Teams[parent]
-				if !ok {
-					if o.Management.Teams != Partial || !identifier.MatchString(parent) || parent != Key(parent) {
-						return fmt.Errorf("team %s: invalid parent %s", slug, parent)
-					}
-					t.Depth++
-					break
-				}
-				if p.Privacy == "secret" {
-					return fmt.Errorf("team %s: invalid parent %s", slug, parent)
-				}
+		for parent := t.Parent; parent != ""; {
+			p, ok := o.Teams[parent]
+			if !ok && o.Management.Teams == Partial && t.Privacy != "secret" && identifier.MatchString(parent) && parent == Key(parent) {
 				t.Depth++
-				parent = p.Parent
+				break
 			}
+			if !ok || p.Privacy == "secret" || t.Privacy == "secret" {
+				return fmt.Errorf("team %s: invalid parent %s", slug, parent)
+			}
+			t.Depth++
+			if t.Depth >= len(o.Teams) {
+				return fmt.Errorf("team %s: parent cycle", slug)
+			}
+			parent = p.Parent
 		}
 		o.Teams[slug] = t
 	}

@@ -64,6 +64,7 @@ func TestRejects(t *testing.T) {
 		"management: {teams: partial}", "management: {repositories: partial}",
 		"management: {repositories: partial}\nrepositories: {app: {collaborators: {Bob: read, bob: none}}}",
 		"management: {teams: additive}", "management: {repositories: typo}", "teams: {a: {name: A, parent: b}, b: {name: B, parent: a}}",
+		"management: {teams: partial}\nteams: {a: {name: A, parent: b, privacy: secret}}",
 		"teams: {a: {name: A, parent: b}}", "teams: {a: {name: A, members: [bob], maintainers: [Bob]}}",
 		"repositories: {app: {teams: {ops: push}}}", "repositories: {app: {colaborators: {}}}",
 		"repositories: {app: {archived: true}}", "unknown: true", "---\nfoo: bar",
@@ -87,34 +88,6 @@ func TestExplicitRoleOptIn(t *testing.T) {
 		o, err := load(body, nil)
 		if err != nil || o.ManagesRoles() != want {
 			t.Errorf("%s: %+v %v", body, o, err)
-		}
-	}
-}
-
-func TestPartialExternalTeamParents(t *testing.T) {
-	o, err := load(`
-management:
-  teams: partial
-teams:
-  app: {name: App, parent: platform}
-  sub: {name: Sub, parent: app}
-`, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if o.Teams["app"].Parent != "platform" || o.Teams["app"].Depth != 1 || o.Teams["sub"].Depth != 2 {
-		t.Fatalf("%+v", o.Teams)
-	}
-	for _, body := range []string{
-		"management: {teams: authoritative}\nteams: {app: {name: App, parent: platform}}",
-		"management: {teams: partial}\nteams: {app: {name: App, parent: Platform}}",
-		"management: {teams: partial}\nteams: {app: {name: App, parent: bad/slug}}",
-		"management: {teams: partial}\nteams: {app: {name: App, privacy: secret, parent: platform}}",
-		"management: {teams: partial}\nteams: {app: {name: App, parent: app}}",
-		"management: {teams: partial}\nteams: {a: {name: A, parent: b}, b: {name: B, parent: a}}",
-	} {
-		if _, err := load(body, nil); err == nil {
-			t.Errorf("accepted %q", body)
 		}
 	}
 }

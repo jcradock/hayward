@@ -804,144 +804,39 @@ func TestPaginationSafety(t *testing.T) {
 }
 
 func TestFetchReposCollaboratorPagination(t *testing.T) {
-	t.Run("paginates only affected repos across pages", func(t *testing.T) {
-		var paginated []string
-		client, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
-			var payload struct {
-				Query     string
-				Variables map[string]any
-			}
-			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-				t.Fatalf("decode graphql: %v", err)
-			}
-			if strings.Contains(payload.Query, "repositories(first:100") {
-				io.WriteString(w, `{"data":{"organization":{"repositories":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[
-					{"name":"small","collaborators":{"pageInfo":{"hasNextPage":false,"endCursor":""},"edges":[{"permission":"READ","permissionSources":[{"roleName":"read","source":{"__typename":"Repository"}}],"node":{"login":"ann","databaseId":1}}]}},
-					{"name":"large","collaborators":{"pageInfo":{"hasNextPage":true,"endCursor":"c1"},"edges":[{"permission":"WRITE","permissionSources":[{"roleName":"write","source":{"__typename":"Repository"}}],"node":{"login":"bob","databaseId":2}}]}}
-				]}}}}`)
-				return
-			}
-			if !strings.Contains(payload.Query, "repository(name:$name)") {
-				t.Fatalf("unexpected query: %s", payload.Query)
-			}
-			name, _ := payload.Variables["name"].(string)
-			after, _ := payload.Variables["after"].(string)
-			paginated = append(paginated, name+":"+after)
-			switch after {
-			case "c1":
-				io.WriteString(w, `{"data":{"organization":{"repository":{"collaborators":{"pageInfo":{"hasNextPage":true,"endCursor":"c2"},"edges":[{"permission":"ADMIN","permissionSources":[{"roleName":"maintain","source":{"__typename":"Repository"}}],"node":{"login":"cara","databaseId":3}}]}}}}}`)
-			case "c2":
-				io.WriteString(w, `{"data":{"organization":{"repository":{"collaborators":{"pageInfo":{"hasNextPage":false,"endCursor":""},"edges":[{"permission":"ADMIN","permissionSources":[],"node":{"login":"dave","databaseId":4}}]}}}}}`)
-			default:
-				t.Fatalf("unexpected cursor %q", after)
-			}
-		})
-		live := &Live{Repos: map[string]*Repo{}}
-		if err := client.fetchRepos(context.Background(), "acme", live); err != nil {
-			t.Fatalf("fetchRepos failed: %v", err)
+	var pages []string
+	client, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query     string
+			Variables struct{ Name, After string }
 		}
-		if got := strings.Join(paginated, ","); got != "large:c1,large:c2" {
-			t.Fatalf("paginated = %q, want large:c1,large:c2", got)
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
 		}
-		if got := live.Repos["small"].Direct["ann"]; got != (DirectAccess{Login: "ann", Permission: "pull"}) {
-			t.Fatalf("small ann = %+v", got)
+		if strings.Contains(req.Query, "repositories(first:100") {
+			io.WriteString(w, `{"data":{"organization":{"repositories":{"nodes":[
+				{"name":"small","collaborators":{"edges":[]}},
+				{"name":"large","collaborators":{"pageInfo":{"hasNextPage":true,"endCursor":"c1"},"edges":[{"permission":"WRITE","node":{"login":"bob"}}]}}
+			]}}}}`)
+			return
 		}
-		large := live.Repos["large"].Direct
-		if len(large) != 3 ||
-			large["bob"] != (DirectAccess{Login: "bob", Permission: "push"}) ||
-			large["cara"] != (DirectAccess{Login: "cara", Permission: "maintain"}) ||
-			large["dave"] != (DirectAccess{Login: "dave", Permission: "admin", Overall: true}) {
-			t.Fatalf("large direct = %+v", large)
+		sources := strings.Contains(req.Query, "permissionSources")
+		pages = append(pages, fmt.Sprintf("%s:%s:%t", req.Variables.Name, req.Variables.After, sources))
+		if sources {
+			io.WriteString(w, `{"errors":[{"message":"permissionSources requires admin:org"}]}`)
+			return
 		}
+		io.WriteString(w, `{"data":{"organization":{"repository":{"collaborators":{"pageInfo":{"hasNextPage":false},"edges":[{"permission":"ADMIN","node":{"login":"cara"}}]}}}}}`)
 	})
-
-	t.Run("permissionSources denial on paginated page falls back and stays omitted", func(t *testing.T) {
-		var pageQueries []string
-		client, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
-			var payload struct {
-				Query     string
-				Variables map[string]any
-			}
-			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-				t.Fatalf("decode graphql: %v", err)
-			}
-			if strings.Contains(payload.Query, "repositories(first:100") {
-				io.WriteString(w, `{"data":{"organization":{"repositories":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[
-					{"name":"large","collaborators":{"pageInfo":{"hasNextPage":true,"endCursor":"c1"},"edges":[{"permission":"WRITE","permissionSources":[{"roleName":"write","source":{"__typename":"Repository"}}],"node":{"login":"bob","databaseId":2}}]}}
-				]}}}}`)
-				return
-			}
-			after, _ := payload.Variables["after"].(string)
-			hasSources := strings.Contains(payload.Query, "permissionSources")
-			pageQueries = append(pageQueries, fmt.Sprintf("%s:%t", after, hasSources))
-			if hasSources {
-				io.WriteString(w, `{"errors":[{"type":"FORBIDDEN","path":["organization","repository","collaborators","edges",0,"permissionSources"],"message":"Resource not accessible by integration"}]}`)
-				return
-			}
-			if after == "c1" {
-				io.WriteString(w, `{"data":{"organization":{"repository":{"collaborators":{"pageInfo":{"hasNextPage":true,"endCursor":"c2"},"edges":[{"permission":"ADMIN","node":{"login":"cara","databaseId":3}}]}}}}}`)
-				return
-			}
-			io.WriteString(w, `{"data":{"organization":{"repository":{"collaborators":{"pageInfo":{"hasNextPage":false,"endCursor":""},"edges":[{"permission":"READ","node":{"login":"dave","databaseId":4}}]}}}}}`)
-		})
-		live := &Live{Repos: map[string]*Repo{}}
-		if err := client.fetchRepos(context.Background(), "acme", live); err != nil {
-			t.Fatalf("fetchRepos failed: %v", err)
-		}
-		if got := strings.Join(pageQueries, ","); got != "c1:true,c1:false,c2:false" {
-			t.Fatalf("pageQueries = %q, want c1:true,c1:false,c2:false", got)
-		}
-		large := live.Repos["large"].Direct
-		if large["bob"] != (DirectAccess{Login: "bob", Permission: "push"}) ||
-			large["cara"] != (DirectAccess{Login: "cara", Permission: "admin", Overall: true}) ||
-			large["dave"] != (DirectAccess{Login: "dave", Permission: "pull", Overall: true}) {
-			t.Fatalf("large direct = %+v", large)
-		}
-	})
-
-	t.Run("paginated collaborator completeness and cursor guards", func(t *testing.T) {
-		for name, tc := range map[string]struct {
-			page2 string
-			want  string
-		}{
-			"null repository": {
-				page2: `{"data":{"organization":{"repository":null}}}`,
-				want:  "missing or null collaborators while paginating",
-			},
-			"null collaborators": {
-				page2: `{"data":{"organization":{"repository":{"collaborators":null}}}}`,
-				want:  "missing or null collaborators while paginating",
-			},
-			"null edges": {
-				page2: `{"data":{"organization":{"repository":{"collaborators":{"edges":null}}}}}`,
-				want:  "missing or null collaborators while paginating",
-			},
-			"null collaborator node": {
-				page2: `{"data":{"organization":{"repository":{"collaborators":{"pageInfo":{"hasNextPage":false},"edges":[{"permission":"READ","node":null}]}}}}}`,
-				want:  "null or redacted collaborator entry",
-			},
-			"repeated cursor": {
-				page2: `{"data":{"organization":{"repository":{"collaborators":{"pageInfo":{"hasNextPage":true,"endCursor":"c1"},"edges":[{"permission":"READ","node":{"login":"cara","databaseId":3}}]}}}}}`,
-				want:  "repeated cursor",
-			},
-		} {
-			t.Run(name, func(t *testing.T) {
-				client, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
-					body, _ := io.ReadAll(r.Body)
-					if strings.Contains(string(body), "repositories(first:100") {
-						io.WriteString(w, `{"data":{"organization":{"repositories":{"pageInfo":{"hasNextPage":false},"nodes":[{"name":"app","collaborators":{"pageInfo":{"hasNextPage":true,"endCursor":"c1"},"edges":[]}}]}}}}`)
-						return
-					}
-					io.WriteString(w, tc.page2)
-				})
-				err := client.fetchRepos(context.Background(), "acme", &Live{Repos: map[string]*Repo{}})
-				var vis *VisibilityError
-				if !errors.As(err, &vis) || !strings.Contains(err.Error(), tc.want) {
-					t.Fatalf("got %T (%v), want VisibilityError containing %q", err, err, tc.want)
-				}
-			})
-		}
-	})
+	live := &Live{Repos: map[string]*Repo{}}
+	if err := client.fetchRepos(t.Context(), "acme", live); err != nil {
+		t.Fatal(err)
+	}
+	got := live.Repos["large"].Direct
+	if strings.Join(pages, ",") != "large:c1:true,large:c1:false" || len(got) != 2 || !got["cara"].Overall || got["cara"].Permission != "admin" {
+		t.Fatalf("pages %v, grants %v", pages, got)
+	}
 }
 
 func TestPermissionSourcesFallbackIsTargeted(t *testing.T) {

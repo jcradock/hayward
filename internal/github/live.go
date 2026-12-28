@@ -837,20 +837,6 @@ func (c *Client) Resolve(ctx context.Context, live *Live, org *config.Org, allIn
 			byID[member.ID] = key
 		}
 	}
-	renamed := map[string]string{}
-	conflicted := map[string]bool{}
-	if org.Management.Members != config.Unmanaged {
-		for key, member := range org.Members {
-			if current, exists := byID[member.ID]; member.ID != 0 && exists && current != key {
-				if _, both := org.Members[current]; both {
-					conflicted[key] = true
-					conflicted[current] = true
-					continue
-				}
-				renamed[key] = current
-			}
-		}
-	}
 	for key, member := range org.Members {
 		if !active[key] && (member.ID == 0 || byID[member.ID] == "") {
 			if err := c.resolveUser(ctx, live, member.Login); err != nil {
@@ -868,16 +854,16 @@ func (c *Client) Resolve(ctx context.Context, live *Live, org *config.Org, allIn
 			continue
 		}
 		for login, collaborator := range declared.Collaborators {
-			if conflicted[login] {
-				continue
-			}
 			target := login
-			if current, ok := renamed[login]; ok {
+			if current := byID[org.Members[login].ID]; current != "" && current != login {
+				if _, conflict := org.Members[current]; conflict {
+					continue
+				}
 				target = current
 			}
 			if _, has := repo.Direct[target]; !has {
 				check[key] = true
-				if !active[target] {
+				if _, member := live.Members[target]; !member {
 					if err := c.resolveUser(ctx, live, collaborator.Login); err != nil {
 						return withOrg(org.Name, err)
 					}
