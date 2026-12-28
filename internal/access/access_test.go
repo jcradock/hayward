@@ -130,6 +130,29 @@ func TestBuild(t *testing.T) {
 			live.Repos["app"].Archived = true
 			live.Repos["app"].Direct["zed"] = github.DirectAccess{Login: "zed", Permission: "pull"}
 		}, []string{"! app: zed has pull"}},
+		"partial teams do not restrict authoritative repository management": {func(head *config.Org, live *github.Live) {
+			head.Management.Teams = config.Partial
+			live.Teams["external"] = &github.Team{Slug: "external", Repos: map[string]string{"app": "admin"}}
+		}, []string{"! team external", "- take admin on app from team external"}},
+		"partial repositories preserve converted access unless revoked": {func(head *config.Org, live *github.Live) {
+			head.Management.Repositories = config.Partial
+			live.Members["guest"] = github.Member{Login: "guest", ID: 6}
+			live.Teams["core"].Members["guest"] = github.TeamMember{Login: "guest"}
+			for _, name := range []string{"keep", "drop"} {
+				live.Repos[name] = &github.Repo{Name: name}
+				live.Teams["core"].Repos[name] = "admin"
+			}
+			head.Repos["keep"] = config.Repo{Name: "keep", Teams: map[string]string{"core": "admin"}}
+			head.Repos["drop"] = config.Repo{
+				Name: "drop", Teams: map[string]string{"core": "admin"},
+				RevokedCollaborators: map[string]bool{"guest": true},
+			}
+			head.Repos["app"].Collaborators["guest"] = config.Collaborator{Login: "guest", Permission: "push"}
+		}, []string{
+			"- make guest an outside collaborator instead of a member",
+			"- take direct access to drop from guest, retained from team access (admin)",
+			"! keep: guest would retain admin after conversion",
+		}},
 		"unlisted team member is removed": {func(_ *config.Org, live *github.Live) {
 			live.Teams["core"].Members["boss"] = github.TeamMember{Login: "boss", Maintainer: true}
 		}, []string{"- remove boss from team core"}},
@@ -169,6 +192,24 @@ func TestBuild(t *testing.T) {
 				t.Errorf("got:\n  %s\nwant:\n  %s", strings.Join(got, "\n  "), strings.Join(want, "\n  "))
 			}
 		})
+	}
+}
+
+func TestPartialInheritedGrant(t *testing.T) {
+	head, live := declared(), matching()
+	head.Management.Teams, head.Management.Repositories = config.Partial, config.Partial
+	head.Teams = nil
+	live.Teams["engineering"].Repos["app"] = "push"
+	if plan := Build(head, live); len(plan.Changes)+len(plan.Blocked) != 0 {
+		t.Fatalf("preserved parent already covers core: %v", lines(plan))
+	}
+	app := head.Repos["app"]
+	app.RevokedTeams = map[string]bool{"engineering": true}
+	head.Repos["app"] = app
+	plan := Build(head, live)
+	if len(plan.Changes) != 2 || plan.Changes[0].Op != SetTeamRepo || plan.Changes[1].Op != RemoveTeamRepo ||
+		!slices.Contains(plan.Changes[1].requires, changeKey(plan.Changes[0])) {
+		t.Fatalf("parent revocation must depend on granting core access: %+v", plan.Changes)
 	}
 }
 

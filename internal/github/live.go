@@ -813,6 +813,9 @@ func (c *Client) Resolve(ctx context.Context, live *Live, org *config.Org, allIn
 				}
 			}
 		}
+		if len(declared.RevokedCollaborators) > 0 {
+			check[key] = true
+		}
 	}
 	if allInvitations {
 		for key, repo := range live.Repos {

@@ -14,7 +14,7 @@ Hayward previews changes by default and writes to GitHub only when `--apply` is 
 | `--org` | `""` | Organisation to export (only valid with `--import`) |
 | `--include-roles` | `false` | Include direct organisation role assignments during `--import` |
 | `--all` | `false` | Show full details for effective access and undeclared items in text output |
-| `--strict` | `false` | Exit non-zero in preview mode if any changes or renames are detected |
+| `--strict` | `false` | Exit non-zero in preview mode if any managed changes or renames are detected (informational `UNDECLARED` findings alone do not fail) |
 | `--only-invites` | `false` | Plan and apply only organisation invitations using actual free seats and existing teams |
 | `--check-invitations` | `false` | Check every active repository for pending invitations |
 | `--max-changes` | `25` | Maximum total planned changes per run |
@@ -171,7 +171,7 @@ Text output never relies on colour alone. Every line uses an ASCII prefix, and a
 | `BLOCKED` | `x` | Blocker that stops `--apply` before writes |
 | `RENAMED` | `>` | Detected user or repository rename |
 | `WAITING` | `~` | Matching pending invitation |
-| `UNDECLARED` | `!` | Unmanaged access observed on GitHub |
+| `UNDECLARED` | `!` | Unmanaged or preserved access observed on GitHub (informational) |
 
 High-impact changes are also tagged inline with `[risky: <reason>]`: deleting a team, removing or converting a member, promoting/demoting/inviting an organisation admin, granting an organisation role, or granting repository `admin`.
 

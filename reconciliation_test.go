@@ -506,16 +506,25 @@ func (s *simGitHub) handleLocked(method, path string, reqBody []byte) (int, stri
 		}
 		return http.StatusNotFound, `{"message":"Not Found"}`, nil
 
-	case strings.HasPrefix(path, reposPrefix) && strings.Contains(path, "/collaborators/"):
+	case strings.HasPrefix(path, reposPrefix):
 		rest := strings.TrimPrefix(path, reposPrefix)
 		parts := strings.Split(rest, "/")
-		if len(parts) == 3 && parts[1] == "collaborators" {
+		if len(parts) == 3 && (parts[1] == "collaborators" || parts[1] == "invitations" && method == http.MethodDelete) {
 			repo, ok := s.repos[config.Key(parts[0])]
 			if !ok {
 				return http.StatusNotFound, `{"message":"Not Found"}`, nil
 			}
 			if repo.archived {
 				return http.StatusForbidden, `{"message":"Repository was archived so is read-only."}`, nil
+			}
+			if parts[1] == "invitations" {
+				for i, inv := range repo.invitations {
+					if fmt.Sprint(inv.id) == parts[2] {
+						repo.invitations = slices.Delete(repo.invitations, i, i+1)
+						return http.StatusNoContent, "", nil
+					}
+				}
+				return http.StatusNotFound, `{"message":"Not Found"}`, nil
 			}
 			login := parts[2]
 			key := config.Key(login)
@@ -1894,5 +1903,61 @@ repositories:
 	runCLI(t, "--apply")
 	if _, writes, _, _, _, _ := sim.snapshotLogs(); len(writes) != 0 {
 		t.Fatalf("second run repeated writes after convergence: %v", writes)
+	}
+}
+
+func TestCLIPartialManagement(t *testing.T) {
+	sim := newSimGitHub(t, "acme")
+	sim.oauthScopes = "read:org, admin:org, repo"
+	sim.addMember("alice", 1, true)
+	sim.addMember("bob", 2, false)
+	sim.addTeam("core", "Core", "", true, "notifications_enabled")
+	sim.addTeam("ops", "Ops", "", true, "notifications_enabled")
+	sim.setTeamMember("core", "bob", false)
+	sim.addRepo("app", false)
+	sim.addRepo("other", false)
+	sim.setTeamGrant("core", "app", "admin")
+	sim.setTeamGrant("core", "other", "admin")
+	sim.setTeamGrant("ops", "app", "push")
+	sim.setCollaborator("app", "guest", "pull")
+	sim.setCollaborator("app", "bob", "push")
+	sim.repos["app"].invitations = []simRepoInvitation{
+		{id: 10, login: "old", permission: "push"},
+		{id: 11, login: "keep", permission: "pull"},
+	}
+
+	cfg := `version: 1
+organization: acme
+management: {teams: partial, repositories: partial}
+teams:
+  core: {name: Core}
+defaults:
+  repositories:
+    teams: {ops: read}
+repositories:
+  app:
+    teams: {core: write, ops: none}
+    collaborators: {bob: none, old: none}
+`
+	if err := os.WriteFile("hayward.yaml", []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "--apply")
+	_, _, writes, _, _, _ := sim.snapshotLogs()
+	want := []string{
+		"DELETE /orgs/acme/teams/core/memberships/bob",
+		"PUT /orgs/acme/teams/core/repos/acme/app",
+		"DELETE /orgs/acme/teams/ops/repos/acme/app",
+		"DELETE /repos/acme/app/collaborators/bob",
+		"DELETE /repos/acme/app/invitations/10",
+	}
+	slices.Sort(writes)
+	slices.Sort(want)
+	if !slices.Equal(writes, want) || sim.effectiveTeamRepo("core", "app") != "push" {
+		t.Fatalf("unexpected writes or grant: %v", writes)
+	}
+	after := decodeJSONCLIReport(t, runCLI(t, "--strict", "--json"))
+	if after.Summary.TotalChanges != 0 || after.Summary.Undeclared != 4 {
+		t.Fatalf("expected preserved team, grant, collaborator and invitation: %+v", after)
 	}
 }

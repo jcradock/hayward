@@ -18,6 +18,7 @@ type Mode string
 
 const (
 	Authoritative Mode = "authoritative"
+	Partial       Mode = "partial"
 	Unmanaged     Mode = "unmanaged"
 )
 
@@ -59,9 +60,11 @@ type Team struct {
 }
 
 type Repo struct {
-	Name          string
-	Teams         map[string]string
-	Collaborators map[string]Collaborator
+	Name                 string
+	Teams                map[string]string
+	Collaborators        map[string]Collaborator
+	RevokedTeams         map[string]bool
+	RevokedCollaborators map[string]bool
 }
 
 type Collaborator struct{ Login, Permission string }
@@ -174,13 +177,14 @@ func (m manifest) load(root fs.FS, file string) (*Org, error) {
 		}
 	}
 	for _, section := range []struct {
-		name    string
-		mode    *Mode
-		present bool
+		name         string
+		mode         *Mode
+		present      bool
+		allowPartial bool
 	}{
-		{"members", &o.Management.Members, o.Members != nil},
-		{"teams", &o.Management.Teams, o.Teams != nil},
-		{"repositories", &o.Management.Repositories, o.Repos != nil},
+		{"members", &o.Management.Members, o.Members != nil, false},
+		{"teams", &o.Management.Teams, o.Teams != nil, true},
+		{"repositories", &o.Management.Repositories, o.Repos != nil, true},
 	} {
 		switch *section.mode {
 		case "":
@@ -188,7 +192,10 @@ func (m manifest) load(root fs.FS, file string) (*Org, error) {
 			if section.present {
 				*section.mode = Authoritative
 			}
-		case Authoritative:
+		case Authoritative, Partial:
+			if *section.mode == Partial && !section.allowPartial {
+				return nil, fmt.Errorf("management.%s does not support partial mode", section.name)
+			}
 			if !section.present {
 				return nil, fmt.Errorf("management.%s requires an explicit %s section", section.name, section.name)
 			}
@@ -247,7 +254,7 @@ func (o *Org) merge(f fragment) error {
 	}
 	defaults := f.Defaults.Repositories.Teams
 	for slug, v := range defaults {
-		if permissions[v] == "" || !identifier.MatchString(slug) {
+		if (v != "none" && permissions[v] == "") || !identifier.MatchString(slug) {
 			return fmt.Errorf("invalid default for team %s", slug)
 		}
 	}
@@ -262,20 +269,37 @@ func (o *Org) merge(f fragment) error {
 		maps.Copy(r.Teams, defaults)
 		maps.Copy(r.Teams, g.Teams)
 		for slug, v := range r.Teams {
-			if v == "none" {
-				delete(r.Teams, slug)
+			if !identifier.MatchString(slug) || (o.Management.Repositories == Partial && slug != Key(slug)) {
+				return fmt.Errorf("%s: invalid team slug %s", name, slug)
+			}
+			if v != "none" {
+				if permissions[v] == "" {
+					return fmt.Errorf("%s: invalid permission for team %s: %s", name, slug, v)
+				}
+				r.Teams[slug] = permissions[v]
 				continue
 			}
-			if permissions[v] == "" || !identifier.MatchString(slug) {
-				return fmt.Errorf("%s: invalid permission or team %s: %s", name, slug, v)
+			delete(r.Teams, slug)
+			if o.Management.Repositories == Partial {
+				if r.RevokedTeams == nil {
+					r.RevokedTeams = map[string]bool{}
+				}
+				r.RevokedTeams[slug] = true
 			}
-			r.Teams[slug] = permissions[v]
 		}
 		for login, v := range g.Collaborators {
-			if _, ok := r.Collaborators[Key(login)]; ok || !identifier.MatchString(login) || permissions[v] == "" {
+			key := Key(login)
+			if _, ok := r.Collaborators[key]; ok || r.RevokedCollaborators[key] || !identifier.MatchString(login) || (v != "none" && permissions[v] == "") {
 				return fmt.Errorf("%s: invalid or duplicate collaborator %s", name, login)
 			}
-			r.Collaborators[Key(login)] = Collaborator{login, permissions[v]}
+			if v == "none" {
+				if r.RevokedCollaborators == nil {
+					r.RevokedCollaborators = map[string]bool{}
+				}
+				r.RevokedCollaborators[key] = true
+				continue
+			}
+			r.Collaborators[key] = Collaborator{login, permissions[v]}
 		}
 		o.Repos[Key(name)] = r
 	}

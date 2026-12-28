@@ -412,6 +412,10 @@ func (b *builder) teams() {
 		if _, wanted := desired[slug]; wanted {
 			continue
 		}
+		if b.head.Management.Teams == config.Partial {
+			b.undeclared("undeclared teams", "team %s", slug)
+			continue
+		}
 		b.change(Change{Op: DeleteTeam, Team: slug, Removal: true}, "delete team %s", slug)
 	}
 }
@@ -569,7 +573,7 @@ func (b *builder) repos() {
 			b.managedRepos[key] = repo
 		}
 		start := len(b.plan.Changes)
-		b.repoTeams(key, live, repo)
+		b.repoTeams(key, live, repo, wanted)
 		b.repoCollaborators(key, live, repo, wanted)
 		if count := len(b.plan.Changes) - start; live.Archived && count > 0 {
 			b.plan.Changes = b.plan.Changes[:start]
@@ -578,7 +582,7 @@ func (b *builder) repos() {
 	}
 }
 
-func (b *builder) repoTeams(key string, live *github.Repo, head config.Repo) {
+func (b *builder) repoTeams(key string, live *github.Repo, head config.Repo, managed bool) {
 	for team, want := range head.Teams {
 		if _, exists := b.live.Teams[team]; !exists {
 			if _, declared := b.head.Teams[team]; !declared {
@@ -612,10 +616,24 @@ func (b *builder) repoTeams(key string, live *github.Repo, head config.Repo) {
 		have, inherited := b.teamAccess(slug, key)
 		_, wanted := head.Teams[slug]
 		_, declared := b.head.Teams[slug]
-		if have == "" || wanted || have == inherited || (!declared && (head.Name == "" || b.head.Management.Teams == config.Authoritative)) {
+		if have == "" || wanted || have == inherited {
 			continue
 		}
-		if live.Archived {
+		if !declared && b.head.Management.Teams == config.Authoritative {
+			continue
+		}
+		if b.head.Management.Repositories == config.Partial {
+			if !managed {
+				b.undeclared("team access on undeclared repositories", "%s: team %s has %s", live.Name, slug, have)
+				continue
+			}
+			if !head.RevokedTeams[slug] {
+				b.undeclared("team access", "%s: team %s has %s", live.Name, slug, have)
+				continue
+			}
+		} else if !declared && !managed {
+			continue
+		} else if live.Archived {
 			b.undeclared("team access", "%s: team %s has %s", live.Name, slug, have)
 			continue
 		}
@@ -683,7 +701,9 @@ func (b *builder) targetParent(slug string) string {
 		if team, ok := b.head.Teams[slug]; ok {
 			return team.Parent
 		}
-		return ""
+		if b.head.Management.Teams == config.Authoritative {
+			return ""
+		}
 	}
 	if team, ok := b.live.Teams[slug]; ok {
 		return team.Parent
@@ -700,9 +720,9 @@ func (b *builder) targetTeamDirect(slug, repoKey string, live *github.Repo, head
 		}
 		return want
 	}
-	if live.Archived {
+	if live.Archived || (b.head.Management.Repositories == config.Partial && !head.RevokedTeams[slug]) {
 		have, inh := b.teamAccess(slug, repoKey)
-		if have != "" && have != inh {
+		if have != inh {
 			return have
 		}
 	}
@@ -777,6 +797,20 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 		}
 		invited[config.Key(invitation.Login)] = invitation
 	}
+	partial := b.head.Management.Repositories == config.Partial
+	revoked := head.RevokedCollaborators
+	if len(b.users) > 0 && len(revoked) > 0 {
+		revoked = make(map[string]bool, len(head.RevokedCollaborators))
+		for login := range head.RevokedCollaborators {
+			revoked[b.user(login)] = true
+		}
+		for login := range head.Collaborators {
+			if revoked[b.user(login)] {
+				b.blocked("repository %s: conflicting grant and revocation for renamed user %s", live.Name, b.user(login))
+				return
+			}
+		}
+	}
 	for login, want := range head.Collaborators {
 		have, active := live.Direct[login]
 		if active && have.Overall {
@@ -823,11 +857,12 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 		}, "give collaborator %s %s on %s%s", want.Login, want.Permission, live.Name, wasOther(retained, want.Permission))
 	}
 	for login, have := range live.Direct {
-		if managed && have.Overall {
+		_, wanted := head.Collaborators[login]
+		if managed && have.Overall && (!partial || wanted || revoked[login]) {
 			b.blocked("repository %s: cannot verify direct access for %s (classic tokens require admin:org)", live.Name, have.Login)
 			continue
 		}
-		if _, wanted := head.Collaborators[login]; wanted || b.leaving[login] {
+		if wanted || b.leaving[login] {
 			continue
 		}
 		text := have.Permission
@@ -841,9 +876,9 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 		switch {
 		case !managed:
 			b.undeclared("direct access on undeclared repositories", "%s: %s has %s", live.Name, have.Login, text)
-		case live.Archived:
+		case (partial || live.Archived) && !revoked[login]:
 			b.undeclared("direct access", "%s: %s has %s", live.Name, have.Login, text)
-		case !b.hold(have.Login):
+		case revoked[login] || !b.hold(have.Login):
 			b.change(Change{Op: RemoveCollaborator, User: have.Login, Repo: live.Name, Removal: true}, "take direct access to %s from %s, who has %s", live.Name, have.Login, text)
 		}
 	}
@@ -862,7 +897,9 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 		switch {
 		case !managed:
 			b.undeclared("direct access on undeclared repositories", "%s: %s would retain %s after conversion", live.Name, memberLogin, retained)
-		case !b.hold(memberLogin):
+		case partial && !revoked[login]:
+			b.undeclared("direct access", "%s: %s would retain %s after conversion", live.Name, memberLogin, retained)
+		case revoked[login] || !b.hold(memberLogin):
 			b.change(Change{Op: RemoveCollaborator, User: memberLogin, Repo: live.Name, Removal: true}, "take direct access to %s from %s, retained from team access (%s)", live.Name, memberLogin, retained)
 		}
 	}
@@ -873,7 +910,9 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 		switch {
 		case !managed:
 			b.undeclared("invitations to undeclared repositories", "%s: %s is invited with %s", live.Name, invitation.Login, invitation.Permission)
-		case !b.hold(invitation.Login):
+		case partial && !revoked[login]:
+			b.undeclared("repository invitations", "%s: %s is invited with %s", live.Name, invitation.Login, invitation.Permission)
+		case revoked[login] || !b.hold(invitation.Login):
 			b.change(Change{Op: CancelRepoInvitation, User: invitation.Login, Repo: live.Name, InvitationID: invitation.ID, Removal: true}, "cancel the invitation for %s to %s", invitation.Login, live.Name)
 		}
 	}

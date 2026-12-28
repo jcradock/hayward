@@ -13,8 +13,8 @@
       "additionalProperties": false,
       "properties": {
         "members": { "$ref": "#/$defs/mode" },
-        "teams": { "$ref": "#/$defs/mode" },
-        "repositories": { "$ref": "#/$defs/mode" }
+        "teams": { "$ref": "#/$defs/scoped_mode" },
+        "repositories": { "$ref": "#/$defs/scoped_mode" }
       }
     },
     "members": {
@@ -69,11 +69,7 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
-          "teams": {
-            "type": "object",
-            "propertyNames": { "$ref": "#/$defs/identifier" },
-            "additionalProperties": { "anyOf": [{ "$ref": "#/$defs/permission" }, { "const": "none" }] }
-          },
+          "teams": { "$ref": "#/$defs/grants" },
           "collaborators": { "$ref": "#/$defs/grants" }
         }
       }
@@ -82,13 +78,14 @@
   "$defs": {
     "roles": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true },
     "mode": { "enum": ["unmanaged", "authoritative"] },
+    "scoped_mode": { "enum": ["unmanaged", "partial", "authoritative"] },
     "identifier": { "type": "string", "pattern": "^[a-zA-Z0-9_][a-zA-Z0-9_-]*$" },
     "logins": { "type": "array", "items": { "$ref": "#/$defs/identifier" }, "uniqueItems": true },
     "permission": { "enum": ["read", "triage", "write", "maintain", "admin"] },
     "grants": {
       "type": "object",
       "propertyNames": { "$ref": "#/$defs/identifier" },
-      "additionalProperties": { "$ref": "#/$defs/permission" }
+      "additionalProperties": { "anyOf": [{ "$ref": "#/$defs/permission" }, { "const": "none" }] }
     }
   }
 }
