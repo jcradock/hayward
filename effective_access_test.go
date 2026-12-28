@@ -198,3 +198,63 @@ repositories:
 		t.Fatalf("expected clean rerun with zero effective access changes, got %+v", rerun)
 	}
 }
+
+func TestCLIEffectiveAccessJoinWhileDetachingMaskedAdmin(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		pending bool
+		wantTag string
+	}{
+		{"active member", false, "[possible masked admin path]"},
+		{"invited member", true, "[pending possible masked admin path]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sim := newSimGitHub(t, "acme")
+			sim.addMember("alice", 1, true)
+			if tc.pending {
+				sim.addExternalUser("lee", 2)
+			} else {
+				sim.addMember("lee", 2, false)
+			}
+			sim.addRepo("app", false)
+			sim.addTeam("parent", "Parent", "", true, "notifications_enabled")
+			sim.addTeam("leaf", "Leaf", "parent", true, "notifications_enabled")
+			sim.setTeamGrant("parent", "app", "admin")
+			sim.setTeamGrant("leaf", "app", "admin")
+
+			var cfg string
+			if tc.pending {
+				cfg = "version: 1\norganization: acme\nmembers:\n  alice: {role: admin}\n  lee: {}\nteams:\n  parent: {name: Parent}\n  leaf:\n    name: Leaf\n    members: [lee]\n"
+			} else {
+				cfg = "version: 1\norganization: acme\nteams:\n  parent: {name: Parent}\n  leaf:\n    name: Leaf\n    members: [lee]\n"
+			}
+			if err := os.WriteFile("hayward.yaml", []byte(cfg), 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			textOut := runCLI(t, "--no-color")
+			if strings.Contains(textOut, "uncertain  ->") {
+				t.Fatalf("broken empty text in preview:\n%s", textOut)
+			}
+			for _, want := range []string{
+				"EFFECTIVE ACCESS (1 person, 1 repository; 1 possible masked admin path)",
+				tc.wantTag,
+				"Review the 1 possible masked admin path in EFFECTIVE ACCESS before applying.",
+			} {
+				if !strings.Contains(textOut, want) {
+					t.Errorf("missing %q in:\n%s", want, textOut)
+				}
+			}
+
+			rep := decodeJSONCLIReport(t, runCLI(t, "--json"))
+			s := rep.EffectiveAccess.Summary
+			if s.AdminExposures != 0 || s.PossibleAdminPaths != 1 || len(rep.EffectiveAccess.Changes) != 1 {
+				t.Fatalf("unexpected JSON summary/changes: %+v", rep.EffectiveAccess)
+			}
+			ch := rep.EffectiveAccess.Changes[0]
+			if ch.Direction != access.AccessChange || ch.After != "" || ch.AdminExposure || !ch.PossibleAdminExposure || ch.Pending != tc.pending {
+				t.Fatalf("unexpected JSON entry: %+v", ch)
+			}
+		})
+	}
+}

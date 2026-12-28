@@ -68,8 +68,8 @@ hayward --json --apply
 - `changes`: ordered list with `op`, `kind` (`"addition"`, `"modification"`, `"removal"`), `removal` (boolean), `risky`, optional `risk_reason`, `text`, and target fields (`team`, `user`, `repo`, `permission`, `teams`) when applicable.
   - Operations (`op`): `create_team`, `update_team`, `remove_member`, `convert_member`, `set_member_role`, `invite`, `set_team_member`, `remove_team_member`, `add_team_role`, `remove_team_role`, `add_user_role`, `remove_user_role`, `set_team_repo`, `remove_team_repo`, `set_collaborator`, `remove_collaborator`, `cancel_repo_invitation`, `delete_team`.
 - `effective_access`: projected person-by-repository impact of the planned operations across known direct, immediate team, inherited ancestor, and organisation owner paths (including unmanaged repositories). Always included in preview and `--apply` JSON output with all entries, regardless of `--all`:
-  - `summary`: `people`, `repositories`, `total`, `gains`, `upgrades`, `downgrades`, `losses`, `retained`, `changes`, `pending`, `admin_exposures`, `definite_admin_escalations`, `known_admin_paths`, `pending_admin_paths`.
-  - `changes`: deterministic list of person-repository projections (`user`, `repo`, `direction`, optional `before`, optional `after`, `pending`, `admin_exposure`, `certainty`, `before_sources`, `after_sources`, `uncertainties`).
+  - `summary`: `people`, `repositories`, `total`, `gains`, `upgrades`, `downgrades`, `losses`, `retained`, `changes`, `pending`, `admin_exposures`, `definite_admin_escalations`, `known_admin_paths`, `pending_admin_paths`, `possible_admin_paths`.
+  - `changes`: deterministic list of person-repository projections (`user`, `repo`, `direction`, optional `before`, optional `after`, `pending`, `admin_exposure`, `possible_admin_exposure`, `certainty`, `before_sources`, `after_sources`, `uncertainties`).
     - `direction`: `"gain"`, `"upgrade"`, `"downgrade"`, `"loss"`, `"retained"`, or `"change"` (when rank cannot be compared or direct access is ambiguous).
     - `certainty`: `"definite"`, `"known_path"`, or `"pending"`.
     - `before_sources` / `after_sources`: source objects with `kind` (`"org_owner"`, `"direct"`, `"direct_retained"`, `"direct_overall"`, `"team"`, `"inherited_team"`, `"masked_team"`), optional `team`, `grant_team`, `path`, and human-readable `label`.
@@ -144,7 +144,8 @@ hayward --json --apply
       "admin_exposures": 0,
       "definite_admin_escalations": 0,
       "known_admin_paths": 0,
-      "pending_admin_paths": 0
+      "pending_admin_paths": 0,
+      "possible_admin_paths": 0
     },
     "changes": [],
     "notes": []
@@ -206,6 +207,7 @@ Hayward separates verified privilege escalations from newly created paths whose 
 - **`[definite admin escalation]` (`certainty: "definite"`):** verified increase to `admin` where unobserved organisation permissions cannot apply (for example, upgrading an existing outside collaborator from verified direct `pull` to `admin`).
 - **`[known admin path]` (`certainty: "known_path"`):** a planned change creates a known `admin` route, but prior access through unobserved organisation base permissions or organisation roles cannot be ruled out (for example, adding an active organisation member to an admin team).
 - **`[pending admin path]` (`certainty: "pending"`):** an invitation (`invite` or new outside collaborator) would grant `admin` only after acceptance.
+- **`[possible masked admin path]` / `[pending possible masked admin path]` (`possible_admin_exposure: true`):** a user without known prior `admin` joins (or is invited to) a surviving child team whose ancestor's `admin` grant is removed or detached in the same plan without an explicit repository update on the child, so an unobserved direct `admin` grant on the child could remain. Unlike `admin_exposure`, this is not a confirmed `admin` route and does not invent a confirmed role.
 - **`retains`:** a planned removal, downgrade, team move, or member conversion leaves the user with the same known role through another surviving route (such as a second team, organisation ownership, or direct access retained on conversion).
 
 ### Limitations
@@ -215,6 +217,6 @@ Effective access previews are bounded to ordinary GitHub account repository role
 - **Projected final state only:** projections reflect the expected final result assuming every planned write succeeds, not intermediate access during `--apply` or actual post-apply state verified from GitHub. For example, if a plan adds a member to a team that currently holds `admin` and downgrades that team's repository grant later in the same run, the member may temporarily hold `admin` between writes even though the projected final role is lower; a partial apply failure or concurrent change on GitHub can also leave actual access different from the projection.
 - **Organisation base permissions and organisation roles** are not observed (Hayward reads organisation role names and IDs only when configured, never their repository permission definitions), so member gains are reported as known paths rather than definite escalations, and member removals cannot prove zero remaining access.
 - **Repository visibility** is not fetched, so public repositories remain readable regardless of account grants.
-- **Shadowed child-team grants:** GitHub's GraphQL `team.repositories` returns a team's effective permission, so an equal or lower direct grant on a child team hidden beneath an ancestor's grant cannot be distinguished beforehand. When an inherited grant is removed or reduced and the child team survives without an explicit repository update, Hayward marks the entry uncertain (`masked_team_grant`) rather than claiming a confirmed loss or downgrade.
+- **Shadowed child-team grants:** GitHub's GraphQL `team.repositories` returns a team's effective permission, so an equal or lower direct grant on a child team hidden beneath an ancestor's grant cannot be distinguished beforehand. When an inherited grant is removed or reduced and the child team survives without an explicit repository update, Hayward marks affected entries uncertain (`masked_team_grant`) rather than claiming a confirmed loss, downgrade, or confirmed role, and flags potential new `admin` exposure via `possible_admin_exposure` for both active and invited members joining that child team.
 - **Ambiguous direct grants and custom repository roles:** repositories with overall-only collaborator data (`permissionSources` unavailable) or custom unranked roles are reported as uncertain changes rather than definite gains, losses, or retentions.
 - **Non-account access** such as deploy keys, GitHub Apps, and enterprise owners is outside scope.

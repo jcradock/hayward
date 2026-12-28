@@ -39,17 +39,18 @@ type AccessSource struct {
 }
 
 type EffectiveAccessChange struct {
-	User          string          `json:"user"`
-	Repo          string          `json:"repo"`
-	Direction     AccessDirection `json:"direction"`
-	Before        string          `json:"before,omitempty"`
-	After         string          `json:"after,omitempty"`
-	Pending       bool            `json:"pending"`
-	AdminExposure bool            `json:"admin_exposure"`
-	Certainty     AccessCertainty `json:"certainty"`
-	BeforeSources []AccessSource  `json:"before_sources"`
-	AfterSources  []AccessSource  `json:"after_sources"`
-	Uncertainties []string        `json:"uncertainties"`
+	User                  string          `json:"user"`
+	Repo                  string          `json:"repo"`
+	Direction             AccessDirection `json:"direction"`
+	Before                string          `json:"before,omitempty"`
+	After                 string          `json:"after,omitempty"`
+	Pending               bool            `json:"pending"`
+	AdminExposure         bool            `json:"admin_exposure"`
+	PossibleAdminExposure bool            `json:"possible_admin_exposure"`
+	Certainty             AccessCertainty `json:"certainty"`
+	BeforeSources         []AccessSource  `json:"before_sources"`
+	AfterSources          []AccessSource  `json:"after_sources"`
+	Uncertainties         []string        `json:"uncertainties"`
 }
 
 type EffectiveAccessSummary struct {
@@ -67,6 +68,7 @@ type EffectiveAccessSummary struct {
 	DefiniteAdminEscalations int `json:"definite_admin_escalations"`
 	KnownAdminPaths          int `json:"known_admin_paths"`
 	PendingAdminPaths        int `json:"pending_admin_paths"`
+	PossibleAdminPaths       int `json:"possible_admin_paths"`
 }
 
 type EffectiveAccess struct {
@@ -349,7 +351,7 @@ func projectEffectiveAccess(live *github.Live, changes []Change) EffectiveAccess
 				}
 				for rk := range after.teamAllRepos(slug) {
 					k := userRepoKey{uk, rk}
-					pendingByPair[k] = append(pendingByPair[k], after.teamRoutes(slug, rk, false)...)
+					pendingByPair[k] = append(pendingByPair[k], after.teamRoutes(slug, rk, true)...)
 				}
 			}
 		}
@@ -364,7 +366,10 @@ func projectEffectiveAccess(live *github.Live, changes []Change) EffectiveAccess
 			login := firstNonEmpty(after.logins[pair.user], before.logins[pair.user], pair.user)
 			repo := firstNonEmpty(after.repos[pair.repo], before.repos[pair.repo], pair.repo)
 			_, memberBefore := before.members[pair.user]
-			if ch, ok := comparePending(login, repo, after.evaluate(pair.user, pair.repo, false), combineRoutes(routes, false), memberBefore); ok {
+			activeRoutes := after.routes(pair.user, pair.repo, true)
+			activeAfter := combineRoutes(activeRoutes, true)
+			ifAccepted := combineRoutes(append(slices.Clone(activeRoutes), routes...), true)
+			if ch, ok := comparePending(login, repo, activeAfter, ifAccepted, memberBefore); ok {
 				results = append(results, ch)
 			}
 		}
@@ -673,7 +678,7 @@ func (s *accessState) bestTeamPerm(uk, rk string) string {
 	return combineRoutes(routes, false).perm
 }
 
-func (s *accessState) evaluate(uk, rk string, postPlan bool) evaluatedAccess {
+func (s *accessState) routes(uk, rk string, postPlan bool) []routeGrant {
 	var routes []routeGrant
 	if m, ok := s.members[uk]; ok && m.Admin {
 		routes = append(routes, routeGrant{perm: "admin", source: AccessSource{Kind: "org_owner", Label: "org owner"}})
@@ -690,7 +695,11 @@ func (s *accessState) evaluate(uk, rk string, postPlan bool) evaluatedAccess {
 	for slug := range s.userTeams[uk] {
 		routes = append(routes, s.teamRoutes(slug, rk, postPlan)...)
 	}
-	return combineRoutes(routes, postPlan)
+	return routes
+}
+
+func (s *accessState) evaluate(uk, rk string, postPlan bool) evaluatedAccess {
+	return combineRoutes(s.routes(uk, rk, postPlan), postPlan)
 }
 
 func combineRoutes(routes []routeGrant, postPlan bool) evaluatedAccess {
@@ -855,9 +864,10 @@ func compareEffective(login, repo string, before, after evaluatedAccess, memberB
 		return EffectiveAccessChange{
 			User: login, Repo: repo, Direction: AccessChange,
 			Before: before.perm, After: after.perm,
-			AdminExposure: after.perm == "admin" && before.perm != "admin",
-			Certainty:     CertaintyKnownPath,
-			BeforeSources: before.sources, AfterSources: after.sources,
+			AdminExposure:         after.perm == "admin" && before.perm != "admin",
+			PossibleAdminExposure: after.perm != "admin" && before.perm != "admin" && after.uncertainBound == "admin",
+			Certainty:             CertaintyKnownPath,
+			BeforeSources:         before.sources, AfterSources: after.sources,
 			Uncertainties: collectUncertainties(AccessChange, before, after, memberBefore, memberAfter),
 		}, true
 	}
@@ -894,23 +904,42 @@ func compareEffective(login, repo string, before, after evaluatedAccess, memberB
 	}, true
 }
 
-func comparePending(login, repo string, activeAfter, pendingEval evaluatedAccess, memberBefore bool) (EffectiveAccessChange, bool) {
-	if pendingEval.perm == "" || (activeAfter.perm != "" && permCovers(activeAfter.perm, pendingEval.perm)) {
+func comparePending(login, repo string, activeAfter, ifAccepted evaluatedAccess, memberBefore bool) (EffectiveAccessChange, bool) {
+	if ifAccepted.uncertainAfter {
+		if activeAfter.perm != "" && permCovers(activeAfter.perm, ifAccepted.uncertainBound) {
+			return EffectiveAccessChange{}, false
+		}
+		if activeAfter.uncertainAfter && activeAfter.perm == ifAccepted.perm && activeAfter.uncertainBound == ifAccepted.uncertainBound && len(activeAfter.sources) == len(ifAccepted.sources) {
+			return EffectiveAccessChange{}, false
+		}
+		unc := collectUncertainties(AccessChange, activeAfter, ifAccepted, memberBefore, false)
+		unc = append(unc, "pending_invitation")
+		slices.Sort(unc)
+		return EffectiveAccessChange{
+			User: login, Repo: repo, Direction: AccessChange,
+			Before: activeAfter.perm, After: ifAccepted.perm, Pending: true,
+			AdminExposure:         ifAccepted.perm == "admin" && activeAfter.perm != "admin",
+			PossibleAdminExposure: ifAccepted.perm != "admin" && activeAfter.perm != "admin" && activeAfter.uncertainBound != "admin" && ifAccepted.uncertainBound == "admin",
+			Certainty:             CertaintyPending,
+			BeforeSources:         activeAfter.sources, AfterSources: ifAccepted.sources, Uncertainties: unc,
+		}, true
+	}
+	if ifAccepted.perm == "" || (activeAfter.perm != "" && permCovers(activeAfter.perm, ifAccepted.perm)) {
 		return EffectiveAccessChange{}, false
 	}
-	dir := directionBetween(activeAfter, pendingEval)
+	dir := directionBetween(activeAfter, ifAccepted)
 	if dir == AccessDowngrade || dir == AccessLoss {
 		return EffectiveAccessChange{}, false
 	}
-	unc := collectUncertainties(dir, activeAfter, pendingEval, memberBefore, false)
+	unc := collectUncertainties(dir, activeAfter, ifAccepted, memberBefore, false)
 	unc = append(unc, "pending_invitation")
 	slices.Sort(unc)
 	return EffectiveAccessChange{
 		User: login, Repo: repo, Direction: dir,
-		Before: activeAfter.perm, After: pendingEval.perm, Pending: true,
-		AdminExposure: pendingEval.perm == "admin" && activeAfter.perm != "admin",
+		Before: activeAfter.perm, After: ifAccepted.perm, Pending: true,
+		AdminExposure: ifAccepted.perm == "admin" && activeAfter.perm != "admin",
 		Certainty:     CertaintyPending,
-		BeforeSources: activeAfter.sources, AfterSources: pendingEval.sources, Uncertainties: unc,
+		BeforeSources: activeAfter.sources, AfterSources: ifAccepted.sources, Uncertainties: unc,
 	}, true
 }
 
@@ -938,7 +967,7 @@ func collectUncertainties(dir AccessDirection, before, after evaluatedAccess, me
 			unc["org_base_permission"] = true
 			unc["org_roles"] = true
 		}
-		if after.perm == "" {
+		if after.perm == "" && (before.perm != "" || after.uncertainBound == "pull") {
 			unc["repo_visibility"] = true
 		}
 	}
@@ -990,20 +1019,26 @@ func effectivePriority(c EffectiveAccessChange) int {
 			return 2
 		}
 	}
-	switch c.Direction {
-	case AccessGain, AccessUpgrade:
+	if c.PossibleAdminExposure {
 		if c.Pending {
 			return 4
 		}
 		return 3
-	case AccessChange:
+	}
+	switch c.Direction {
+	case AccessGain, AccessUpgrade:
+		if c.Pending {
+			return 6
+		}
 		return 5
-	case AccessDowngrade, AccessLoss:
-		return 6
-	case AccessRetained:
+	case AccessChange:
 		return 7
-	default:
+	case AccessDowngrade, AccessLoss:
 		return 8
+	case AccessRetained:
+		return 9
+	default:
+		return 10
 	}
 }
 
@@ -1040,6 +1075,9 @@ func summarizeEffectiveAccess(changes []EffectiveAccessChange) EffectiveAccessSu
 			case CertaintyPending:
 				s.PendingAdminPaths++
 			}
+		}
+		if c.PossibleAdminExposure {
+			s.PossibleAdminPaths++
 		}
 	}
 	s.People, s.Repositories = len(people), len(repos)

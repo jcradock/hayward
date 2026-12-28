@@ -787,6 +787,9 @@ func TestEffectiveAccessMaskedChildTeamGrants(t *testing.T) {
 		if !ok || ch.Direction != AccessChange || ch.Before != "admin" || ch.After != "" || ch.Certainty != CertaintyKnownPath {
 			t.Fatalf("unexpected disconnect entry: %+v", ch)
 		}
+		if ch.AdminExposure || ch.PossibleAdminExposure || plan.EffectiveAccess.Summary.PossibleAdminPaths != 0 {
+			t.Fatalf("existing admin losing inherited grant must not be flagged as possible admin gain: %+v (summary=%+v)", ch, plan.EffectiveAccess.Summary)
+		}
 		if !slices.Contains(ch.Uncertainties, "masked_team_grant") {
 			t.Fatalf("missing masked_team_grant uncertainty: %+v", ch.Uncertainties)
 		}
@@ -900,6 +903,173 @@ func TestEffectiveAccessMaskedChildTeamGrants(t *testing.T) {
 		ch2, ok := findEffective(planDelete.EffectiveAccess.Changes, "lee", "app", false)
 		if !ok || ch2.Direction != AccessLoss || slices.Contains(ch2.Uncertainties, "masked_team_grant") {
 			t.Fatalf("deleting leaf must report loss without masked_team_grant: %+v", ch2)
+		}
+	})
+
+	t.Run("active and invited joins to detaching or reparented leaf surface possible admin gain", func(t *testing.T) {
+		live := baseEffectiveLive()
+		live.Repos["app"] = &github.Repo{
+			Name:   "app",
+			Direct: map[string]github.DirectAccess{"sam": {Login: "sam", Permission: "pull"}},
+		}
+		live.Teams["parent"] = &github.Team{
+			ID: 10, Slug: "parent", Name: "Parent", Closed: true, Notifications: "notifications_enabled",
+			Members: map[string]github.TeamMember{},
+			Repos:   map[string]string{"app": "admin"},
+		}
+		live.Teams["other"] = &github.Team{
+			ID: 12, Slug: "other", Name: "Other", Closed: true, Notifications: "notifications_enabled",
+			Members: map[string]github.TeamMember{},
+			Repos:   map[string]string{"app": "push"},
+		}
+		live.Teams["leaf"] = &github.Team{
+			ID: 11, Slug: "leaf", Name: "Leaf", Parent: "parent", Closed: true, Notifications: "notifications_enabled",
+			Members: map[string]github.TeamMember{},
+			Repos:   map[string]string{"app": "admin"},
+		}
+
+		headDetach := &config.Org{
+			Name:       "acme",
+			Management: config.Management{Members: config.Authoritative, Teams: config.Authoritative, Repositories: config.Unmanaged},
+			Members: map[string]config.Member{
+				"alice":   {Login: "alice", Admin: true},
+				"lee":     {Login: "lee"},
+				"sam":     {Login: "sam"},
+				"newuser": {Login: "newuser"},
+			},
+			Teams: map[string]config.Team{
+				"parent": {Name: "Parent"},
+				"other":  {Name: "Other"},
+				"leaf":   {Name: "Leaf", Members: []string{"lee", "sam", "newuser"}},
+			},
+		}
+		planDetach := Build(headDetach, live)
+		s := planDetach.EffectiveAccess.Summary
+		if s.AdminExposures != 0 || s.PossibleAdminPaths != 3 || s.Pending != 1 {
+			t.Fatalf("unexpected detach-and-join summary: %+v (changes=%+v)", s, planDetach.EffectiveAccess.Changes)
+		}
+
+		leeCh, ok := findEffective(planDetach.EffectiveAccess.Changes, "lee", "app", false)
+		if !ok || leeCh.Direction != AccessChange || leeCh.Before != "" || leeCh.After != "" || leeCh.AdminExposure || !leeCh.PossibleAdminExposure || leeCh.Certainty != CertaintyKnownPath {
+			t.Fatalf("unexpected active lee detach-and-join entry: %+v", leeCh)
+		}
+		samCh, ok := findEffective(planDetach.EffectiveAccess.Changes, "sam", "app", false)
+		if !ok || samCh.Direction != AccessChange || samCh.Before != "pull" || samCh.After != "pull" || samCh.AdminExposure || !samCh.PossibleAdminExposure {
+			t.Fatalf("unexpected active sam weaker-path entry: %+v", samCh)
+		}
+		invCh, ok := findEffective(planDetach.EffectiveAccess.Changes, "newuser", "app", true)
+		if !ok || invCh.Direction != AccessChange || invCh.Before != "" || invCh.After != "" || !invCh.Pending || invCh.AdminExposure || !invCh.PossibleAdminExposure || invCh.Certainty != CertaintyPending || !slices.Contains(invCh.Uncertainties, "masked_team_grant") || !slices.Contains(invCh.Uncertainties, "pending_invitation") {
+			t.Fatalf("unexpected pending detach-and-join entry: %+v", invCh)
+		}
+
+		var out strings.Builder
+		planDetach.Render(&out, false, Limits{Changes: 25, Removals: 10})
+		rendered := out.String()
+		if strings.Contains(rendered, "uncertain  ->") {
+			t.Fatalf("rendered broken empty before text:\n%s", rendered)
+		}
+		for _, want := range []string{
+			"EFFECTIVE ACCESS (3 people, 1 repository; 3 possible masked admin paths)",
+			"lee: possible access on app via team:leaf (at most admin) [possible masked admin path]",
+			"sam: uncertain pull -> at least pull on app via direct, team:leaf (at most admin) [possible masked admin path]",
+			"newuser: pending possible access on app via team:leaf (at most admin) [pending possible masked admin path]",
+			"Review the 3 possible masked admin paths in EFFECTIVE ACCESS before applying.",
+		} {
+			if !strings.Contains(rendered, want) {
+				t.Errorf("missing %q in:\n%s", want, rendered)
+			}
+		}
+
+		headReparent := &config.Org{
+			Name:       "acme",
+			Management: config.Management{Members: config.Authoritative, Teams: config.Authoritative, Repositories: config.Unmanaged},
+			Members: map[string]config.Member{
+				"alice":   {Login: "alice", Admin: true},
+				"lee":     {Login: "lee"},
+				"sam":     {Login: "sam"},
+				"newuser": {Login: "newuser"},
+			},
+			Teams: map[string]config.Team{
+				"parent": {Name: "Parent"},
+				"other":  {Name: "Other"},
+				"leaf":   {Name: "Leaf", Parent: "other", Members: []string{"lee", "newuser"}},
+			},
+		}
+		planReparent := Build(headReparent, live)
+		leeRep, ok := findEffective(planReparent.EffectiveAccess.Changes, "lee", "app", false)
+		if !ok || leeRep.Before != "" || leeRep.After != "push" || leeRep.AdminExposure || !leeRep.PossibleAdminExposure {
+			t.Fatalf("unexpected active reparent-and-join entry: %+v", leeRep)
+		}
+		invRep, ok := findEffective(planReparent.EffectiveAccess.Changes, "newuser", "app", true)
+		if !ok || invRep.Before != "" || invRep.After != "push" || !invRep.Pending || invRep.AdminExposure || !invRep.PossibleAdminExposure {
+			t.Fatalf("unexpected pending reparent-and-join entry: %+v", invRep)
+		}
+		out.Reset()
+		planReparent.Render(&out, false, Limits{Changes: 25, Removals: 10})
+		for _, want := range []string{
+			"lee: gains at least push on app via team:leaf (inherited from other), team:leaf (at most admin) [possible masked admin path]",
+			"newuser: pending at least push on app via team:leaf (inherited from other), team:leaf (at most admin) [pending possible masked admin path]",
+		} {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("missing %q in:\n%s", want, out.String())
+			}
+		}
+	})
+
+	t.Run("possible masked admin gains stay visible above compact truncation", func(t *testing.T) {
+		live := baseEffectiveLive()
+		live.Repos["app"] = &github.Repo{Name: "app", Direct: map[string]github.DirectAccess{}}
+		live.Repos["docs"] = &github.Repo{Name: "docs", Direct: map[string]github.DirectAccess{}}
+		live.Teams["parent"] = &github.Team{
+			ID: 10, Slug: "parent", Name: "Parent", Closed: true, Notifications: "notifications_enabled",
+			Members: map[string]github.TeamMember{},
+			Repos:   map[string]string{"app": "admin"},
+		}
+		live.Teams["leaf"] = &github.Team{
+			ID: 11, Slug: "leaf", Name: "Leaf", Parent: "parent", Closed: true, Notifications: "notifications_enabled",
+			Members: map[string]github.TeamMember{},
+			Repos:   map[string]string{"app": "admin"},
+		}
+		live.Teams["readers"] = &github.Team{
+			ID: 12, Slug: "readers", Name: "Readers", Closed: true, Notifications: "notifications_enabled",
+			Members: map[string]github.TeamMember{},
+			Repos:   map[string]string{"docs": "pull"},
+		}
+		readerMembers := make([]string, 0, 15)
+		headMembers := map[string]config.Member{
+			"alice":   {Login: "alice", Admin: true},
+			"lee":     {Login: "lee"},
+			"sam":     {Login: "sam"},
+			"newuser": {Login: "newuser"},
+		}
+		for i := 1; i <= 15; i++ {
+			login := fmt.Sprintf("aaa-reader-%02d", i)
+			live.Members[login] = github.Member{Login: login, ID: int64(200 + i)}
+			headMembers[login] = config.Member{Login: login}
+			readerMembers = append(readerMembers, login)
+		}
+		head := &config.Org{
+			Name:       "acme",
+			Management: config.Management{Members: config.Authoritative, Teams: config.Authoritative, Repositories: config.Unmanaged},
+			Members:    headMembers,
+			Teams: map[string]config.Team{
+				"parent":  {Name: "Parent"},
+				"leaf":    {Name: "Leaf", Members: []string{"lee", "newuser"}},
+				"readers": {Name: "Readers", Members: readerMembers},
+			},
+		}
+		plan := Build(head, live)
+		var compact strings.Builder
+		plan.Render(&compact, false, Limits{Changes: 25, Removals: 10})
+		for _, want := range []string{
+			"lee: possible access on app via team:leaf (at most admin) [possible masked admin path]",
+			"newuser: pending possible access on app via team:leaf (at most admin) [pending possible masked admin path]",
+			"... 7 more entries omitted.",
+			"Review the 2 possible masked admin paths in EFFECTIVE ACCESS before applying.",
+		} {
+			if !strings.Contains(compact.String(), want) {
+				t.Errorf("missing %q in compact truncated output:\n%s", want, compact.String())
+			}
 		}
 	})
 }
