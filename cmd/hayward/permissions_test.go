@@ -131,7 +131,7 @@ func checkReadQuery(query string) error {
 func TestLeastPrivilegeWorkflows(t *testing.T) {
 	// Only the dependency updater needs PR writes; the release workflow
 	// separates release uploads from provenance attestations.
-	paths, err := filepath.Glob(".github/workflows/*")
+	paths, err := filepath.Glob(filepath.Join("..", "..", ".github", "workflows", "*"))
 	if err != nil || len(paths) == 0 {
 		t.Fatalf("cannot find workflows: %v", err)
 	}
@@ -175,7 +175,7 @@ func TestLeastPrivilegeWorkflows(t *testing.T) {
 }
 
 func TestLeastPrivilegeReleaseWorkflow(t *testing.T) {
-	data, err := os.ReadFile(".github/workflows/release.yml")
+	data, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "release.yml"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +255,7 @@ func TestLeastPrivilegeReleaseWorkflow(t *testing.T) {
 }
 
 func TestLeastPrivilegeAction(t *testing.T) {
-	data, err := os.ReadFile("action.yml")
+	data, err := os.ReadFile(filepath.Join("..", "..", "action.yml"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -6,7 +6,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 echo 'Checking GitHub permissions'
-go test -count=1 -run '^TestLeastPrivilege' .
+go test -count=1 -run '^TestLeastPrivilege' ./cmd/hayward
 echo 'Checking formatting and modules'
 gofmt -l . > "$tmp/unformatted"
 if [[ -s $tmp/unformatted ]]; then
@@ -23,5 +23,5 @@ echo 'Testing the release script offline'
 echo 'Checking Go code and running the race detector'
 go vet ./...
 go test -race -count=1 ./...
-go build -o "$tmp/hayward" .
+go build -o "$tmp/hayward" ./cmd/hayward
 echo 'Checks passed'

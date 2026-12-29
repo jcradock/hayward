@@ -5,7 +5,7 @@ project_name: hayward
 
 builds:
   - id: hayward
-    main: .
+    main: ./cmd/hayward
     binary: hayward
     env:
       - CGO_ENABLED=0

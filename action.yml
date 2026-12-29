@@ -72,7 +72,7 @@ runs:
         set -o pipefail
         report=$(mktemp "$RUNNER_TEMP/hayward.XXXXXXXX")
         echo "report=$report" >> "$GITHUB_OUTPUT"
-        go build -C "$ACTION_PATH" -o "$RUNNER_TEMP/hayward" .
+        go build -C "$ACTION_PATH" -o "$RUNNER_TEMP/hayward" ./cmd/hayward
 
         if [ "$APPLY" = true ]; then
           arguments=(apply --verify="$VERIFY")
