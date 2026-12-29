@@ -8,7 +8,7 @@ version = "2022-11-28"
 digest = "cd5e8999815ddd9e98e711615dce3003cf3a2bf1fda851f11e607829c42fe809"
 base = f"https://raw.githubusercontent.com/github/rest-api-description/{revision}"
 source = f"{base}/descriptions/api.github.com/api.github.com.{version}.json"
-target = Path(__file__).resolve().parents[1] / "testdata" / "github"
+target = Path(__file__).resolve().parents[1] / "cmd" / "hayward" / "testdata" / "github"
 
 operations = set("""
 orgs/get

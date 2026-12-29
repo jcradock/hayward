@@ -12,7 +12,7 @@ Hayward previews changes with `hayward plan` and writes to GitHub only when you 
 **Go:** install from source using the Go version in [go.mod](go.mod):
 
 ```sh
-go install github.com/jcradock/hayward@latest
+go install github.com/jcradock/hayward/cmd/hayward@latest
 ```
 
 ## Quick start

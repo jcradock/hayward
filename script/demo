@@ -12,11 +12,12 @@ FINAL_HOLD = 7
 
 def record(folder):
     binary = folder / "hayward.test"
-    subprocess.run(["go", "test", "-c", "-o", binary, "."], check=True)
+    subprocess.run(["go", "test", "-c", "-o", binary, "./cmd/hayward"], check=True)
     log = folder / "stderr"
     command = f"{quote(str(binary))} -test.run '^TestReadmeDemo$' 2>{quote(str(log))}"
     result = subprocess.run(
         ["script", "-qec", command, "/dev/null"],
+        cwd="cmd/hayward",
         env=dict(os.environ, SHELL="/bin/sh", TERM="xterm-256color", NO_COLOR=""),
         stdout=subprocess.PIPE,
     )
