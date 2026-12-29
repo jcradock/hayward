@@ -200,3 +200,52 @@ func TestCLIEnforceOffboarding(t *testing.T) {
 		})
 	}
 }
+
+func TestVerifyMemberRemoval(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		staleReads int
+		wantOK     bool
+		wantReads  int
+	}{
+		{"immediate", 0, true, 2},
+		{"delayed", 1, true, 3},
+		{"persistent", 2, false, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sim := newSimGitHub(t, "acme")
+			sim.addMember("alice", 1, true)
+			sim.addMember("lee", 2, false)
+			sim.addRepo("app", false)
+			if err := os.WriteFile("hayward.yaml", []byte("version: 1\norganization: acme\nmembers: {alice: {role: admin}}\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			reads := 0
+			sim.failOnce(func(method, path string, body []byte) bool {
+				if path == "/graphql" && strings.Contains(string(body), "membersWithRole(") {
+					reads++
+				}
+				return false
+			}, 0, nil, "")
+			for range tc.staleReads {
+				sim.failOnce(func(method, path string, body []byte) bool {
+					return path == "/graphql" && reads > 1 && strings.Contains(string(body), "membersWithRole(")
+				}, http.StatusOK, nil, `{"data":{"organization":{"membersWithRole":{"pageInfo":{"hasNextPage":false},"edges":[
+					{"role":"ADMIN","node":{"login":"alice","databaseId":1}},
+					{"role":"MEMBER","node":{"login":"lee","databaseId":2}}
+				]}}}}`)
+			}
+			var out strings.Builder
+			err := run(t.Context(), []string{"apply", "--json", "--verify", "--enforce-offboarding"}, &out)
+			rep := decodeJSONCLIReport(t, out.String())
+			_, attempts, _, _, _, _ := sim.snapshotLogs()
+			if len(attempts) != 1 || reads != tc.wantReads || (err == nil) != tc.wantOK || rep.OK != tc.wantOK {
+				t.Fatalf("writes=%v membership reads=%d err=%v", attempts, reads, err)
+			}
+			v := rep.Verification
+			if v == nil || v.OK != tc.wantOK || len(v.Offboarding) != 1 || v.Offboarding[0].ActiveMember == tc.wantOK {
+				t.Fatalf("unexpected verification: %+v", v)
+			}
+		})
+	}
+}

@@ -163,6 +163,14 @@ func executePlan(ctx context.Context, client *github.Client, head *config.Org, p
 
 func verifyAfterApply(ctx context.Context, client *github.Client, head *config.Org, appliedPlan *access.Plan, onlyInvites, invitations, enforceOffboarding bool) (*access.Verification, error) {
 	postLive, err := client.Fetch(ctx, head.Name, head.ManagesRoles())
+	if err == nil && removedMemberStillPresent(appliedPlan, postLive) {
+		select {
+		case <-ctx.Done():
+			err = ctx.Err()
+		case <-time.After(2 * time.Second):
+			postLive, err = client.Fetch(ctx, head.Name, head.ManagesRoles())
+		}
+	}
 	if err != nil {
 		v, readErr := access.FailedVerificationRead(err)
 		v.OffboardingEnforced = enforceOffboarding
@@ -181,4 +189,16 @@ func verifyAfterApply(ctx context.Context, client *github.Client, head *config.O
 		return v, readErr
 	}
 	return access.VerifyPostApply(head, appliedPlan, postLive, access.BuildOptions{OnlyInvites: onlyInvites}, enforceOffboarding)
+}
+
+func removedMemberStillPresent(plan *access.Plan, live *github.Live) bool {
+	for _, change := range plan.Changes {
+		if change.Op != access.RemoveMember || change.InvitationID != 0 {
+			continue
+		}
+		if member, ok := live.Members[config.Key(change.User)]; ok && member.ID == change.UserID {
+			return true
+		}
+	}
+	return false
 }
