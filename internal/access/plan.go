@@ -39,6 +39,7 @@ type Change struct {
 	Text         string
 	Removal      bool
 	Team         string
+	FromTeam     string
 	User         string
 	UserID       int64
 	Repo         string
@@ -65,6 +66,7 @@ type Plan struct {
 	Scope           PlanScope
 	Changes         []Change
 	EffectiveAccess EffectiveAccess
+	Warnings        []string
 	Waiting         []string
 	Undeclared      []Finding
 	Renamed         []string
@@ -89,21 +91,24 @@ func (p *Plan) AdminExposures() int {
 }
 
 type builder struct {
-	head         *config.Org
-	live         *github.Live
-	plan         *Plan
-	users        map[string]string
-	conflicted   map[string]bool
-	blockedTeams map[string]bool
-	known        map[string]bool
-	missing      []string
-	held         map[string]bool
-	leaving      map[string]bool
-	converted    map[string]bool
-	managedRepos map[string]config.Repo
-	seats        int
-	limited      bool
-	onlyInvites  bool
+	head             *config.Org
+	live             *github.Live
+	plan             *Plan
+	users            map[string]string
+	conflicted       map[string]bool
+	teamLive         map[string]string
+	teamTarget       map[string]string
+	blockedTeams     map[string]bool
+	blockedLiveTeams map[string]bool
+	known            map[string]bool
+	missing          []string
+	held             map[string]bool
+	leaving          map[string]bool
+	converted        map[string]bool
+	managedRepos     map[string]config.Repo
+	seats            int
+	limited          bool
+	onlyInvites      bool
 }
 
 func Build(head *config.Org, live *github.Live) *Plan {
@@ -134,6 +139,9 @@ func BuildWithOptions(head *config.Org, live *github.Live, opts BuildOptions) *P
 		onlyInvites:  opts.OnlyInvites,
 	}
 
+	if head.Management.Teams != config.Unmanaged {
+		b.resolveTeams()
+	}
 	if head.Management.Members != config.Unmanaged {
 		b.members()
 	}
@@ -151,6 +159,7 @@ func BuildWithOptions(head *config.Org, live *github.Live, opts BuildOptions) *P
 	}
 
 	b.orderChanges()
+	b.recordRenameWarnings()
 	slices.Sort(b.plan.Waiting)
 	slices.Sort(b.plan.Renamed)
 	b.plan.EffectiveAccess = projectEffectiveAccess(b.live, b.plan.Changes)

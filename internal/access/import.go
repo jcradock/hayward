@@ -74,7 +74,7 @@ func Import(org string, live *github.Live) ([]byte, error) {
 		doc.Repositories[repo.Name] = r
 	}
 	for slug, t := range live.Teams {
-		team := config.Team{Name: t.Name, Parent: t.Parent, Description: t.Description, Notifications: t.Notifications}
+		team := config.Team{ID: t.ID, Name: t.Name, Parent: t.Parent, Description: t.Description, Notifications: t.Notifications}
 		if !t.Closed {
 			team.Privacy = "secret"
 		}

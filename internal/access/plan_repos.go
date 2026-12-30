@@ -60,10 +60,14 @@ func (b *builder) repos() {
 
 func (b *builder) repoTeams(key string, live *github.Repo, head config.Repo, managed bool) {
 	for team, want := range head.Teams {
-		if _, exists := b.live.Teams[team]; !exists {
-			if b.blockedTeams[team] {
-				continue
-			}
+		if target, renamed := b.teamTarget[team]; renamed {
+			b.blocked("repository %s: team %s is being renamed to %s", live.Name, team, target)
+			continue
+		}
+		if b.blockedTeams[team] || b.blockedLiveTeams[team] {
+			continue
+		}
+		if b.liveTeam(team) == nil {
 			if _, declared := b.head.Teams[team]; !declared {
 				b.blocked("repository %s: missing team %s", live.Name, team)
 				continue
@@ -91,7 +95,24 @@ func (b *builder) repoTeams(key string, live *github.Repo, head config.Repo, man
 			depth:      b.liveTeamDepth(team),
 		}, "give team %s %s on %s%s", team, want, live.Name, wasOther(have, want))
 	}
-	for slug := range b.live.Teams {
+	for slug := range head.RevokedTeams {
+		if target, renamed := b.teamTarget[slug]; renamed {
+			b.blocked("repository %s: team %s is being renamed to %s", live.Name, slug, target)
+		}
+	}
+	for liveSlug := range b.live.Teams {
+		if b.blockedLiveTeams[liveSlug] {
+			continue
+		}
+		slug := b.targetTeamSlug(liveSlug)
+		if b.blockedTeams[slug] {
+			continue
+		}
+		if liveSlug != slug {
+			if _, staleGrant := head.Teams[liveSlug]; staleGrant || head.RevokedTeams[liveSlug] {
+				continue
+			}
+		}
 		have, inherited := b.teamAccess(slug, key)
 		_, wanted := head.Teams[slug]
 		_, declared := b.head.Teams[slug]
@@ -121,15 +142,15 @@ func (b *builder) repoTeams(key string, live *github.Repo, head config.Repo, man
 }
 
 func (b *builder) teamAccess(slug, repo string) (have, inherited string) {
-	team, exists := b.live.Teams[slug]
-	if !exists {
+	team := b.liveTeam(slug)
+	if team == nil {
 		return "", ""
 	}
 	return team.Repos[repo], b.liveInherited(slug, repo)
 }
 
 func (b *builder) liveInherited(slug, repo string) string {
-	return liveInherited(b.live, slug, repo)
+	return liveInherited(b.live, b.liveTeamSlug(slug), repo)
 }
 
 func liveInherited(live *github.Live, slug, repo string) string {
@@ -158,7 +179,7 @@ func (b *builder) liveTeamEffective(slug, repo string) string {
 
 func (b *builder) targetTeamDirect(slug, repoKey string, live *github.Repo, head config.Repo) string {
 	if want, wanted := head.Teams[slug]; wanted {
-		if _, exists := b.live.Teams[slug]; !exists {
+		if b.liveTeam(slug) == nil {
 			if _, declared := b.head.Teams[slug]; !declared {
 				return ""
 			}
@@ -187,9 +208,9 @@ func (b *builder) targetInherited(slug, repoKey string, live *github.Repo, head 
 
 func (b *builder) convertedTeamAccess(userKey, repoKey string) string {
 	best := ""
-	for slug, team := range b.live.Teams {
+	for liveSlug, team := range b.live.Teams {
 		if _, member := team.Members[userKey]; member {
-			best = maxPerm(best, b.liveTeamEffective(slug, repoKey))
+			best = maxPerm(best, b.liveTeamEffective(b.targetTeamSlug(liveSlug), repoKey))
 		}
 	}
 	return best

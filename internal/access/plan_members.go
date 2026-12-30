@@ -182,18 +182,29 @@ func (b *builder) members() {
 			b.blocked("user %s could not be resolved to a GitHub account id", member.Login)
 			continue
 		}
-		var teams, missingTeams []string
+		var teams, missingTeams, renamingTeams []string
 		for _, slug := range slices.Sorted(maps.Keys(b.head.Teams)) {
 			if !slices.ContainsFunc(slices.Concat(b.head.Teams[slug].Members, b.head.Teams[slug].Maintainers), func(login string) bool { return b.user(login) == key }) {
 				continue
 			}
+			if b.blockedTeams[slug] {
+				continue
+			}
 			if b.onlyInvites {
-				if _, exists := b.live.Teams[slug]; !exists {
+				if liveSlug, renamed := b.teamLive[slug]; renamed {
+					renamingTeams = append(renamingTeams, fmt.Sprintf("%s (from %s)", slug, liveSlug))
+					continue
+				}
+				if b.liveTeam(slug) == nil {
 					missingTeams = append(missingTeams, slug)
 					continue
 				}
 			}
 			teams = append(teams, slug)
+		}
+		if len(renamingTeams) > 0 {
+			b.blocked("cannot invite %s with --only-invites: team %s is being renamed (apply team changes without --only-invites first)", member.Login, strings.Join(renamingTeams, ", "))
+			continue
 		}
 		if len(missingTeams) == 1 {
 			b.blocked("cannot invite %s with --only-invites: team %s does not exist on GitHub yet (create it without --only-invites first)", member.Login, missingTeams[0])

@@ -52,6 +52,7 @@ type Team struct {
 	Privacy       string   `yaml:"privacy,omitempty"`
 	Maintainers   []string `yaml:"maintainers,omitempty"`
 	Depth         int      `yaml:"-"`
+	ID            int64    `yaml:"id,omitempty"`
 	Name          string   `yaml:"name"`
 	Description   string   `yaml:"description,omitempty"`
 	Notifications string   `yaml:"notification_setting,omitempty"`
@@ -258,7 +259,7 @@ func (o *Org) merge(f fragment) error {
 		if _, ok := o.Teams[slug]; ok {
 			return fmt.Errorf("duplicate team %s", slug)
 		}
-		if !identifier.MatchString(slug) || t.Name == "" || !slices.Contains([]string{"", "closed", "secret"}, t.Privacy) || !slices.Contains([]string{"", "notifications_enabled", "notifications_disabled"}, t.Notifications) {
+		if !identifier.MatchString(slug) || t.ID < 0 || t.Name == "" || !slices.Contains([]string{"", "closed", "secret"}, t.Privacy) || !slices.Contains([]string{"", "notifications_enabled", "notifications_disabled"}, t.Notifications) {
 			return fmt.Errorf("invalid settings for team %s", slug)
 		}
 		if expected := slugify(t.Name); expected != slug {
@@ -361,7 +362,17 @@ func (o *Org) validate() error {
 	if o.Management.Members == Authoritative && !admin {
 		return errors.New("authoritative members require an admin")
 	}
+	var teamIDs map[int64]bool
 	for slug, t := range o.Teams {
+		if t.ID != 0 {
+			if teamIDs[t.ID] {
+				return fmt.Errorf("duplicate team id %d", t.ID)
+			}
+			if teamIDs == nil {
+				teamIDs = map[int64]bool{}
+			}
+			teamIDs[t.ID] = true
+		}
 		if !validRoles(t.OrgRoles) || (t.OrgRole != "" && len(t.OrgRoles) > 0) {
 			return fmt.Errorf("team %s: invalid or conflicting organisation roles", slug)
 		}

@@ -101,22 +101,60 @@ func projectEffectiveAccess(live *github.Live, changes []Change) EffectiveAccess
 
 	var pendingInvites, pendingCollabs []Change
 	orgRoleSet := map[string]bool{}
+	var pendingRename map[string]string
+	for _, c := range changes {
+		if c.Op == UpdateTeam && c.FromTeam != "" {
+			if pendingRename == nil {
+				pendingRename = map[string]string{}
+			}
+			pendingRename[c.Team] = c.FromTeam
+		}
+	}
+	resolveTeam := func(slug string) string {
+		if liveSlug, ok := pendingRename[slug]; ok {
+			return liveSlug
+		}
+		return slug
+	}
 
 	for _, c := range changes {
 		switch c.Op {
 		case CreateTeam:
-			after.teams[c.Team] = &simTeam{parent: c.Settings.Parent}
+			after.teams[c.Team] = &simTeam{parent: resolveTeam(c.Settings.Parent)}
 
 		case UpdateTeam:
-			team := after.teams[c.Team]
-			if team == nil || team.parent == c.Settings.Parent {
+			slug := resolveTeam(c.Team)
+			team := after.teams[slug]
+			if team == nil {
 				continue
 			}
-			members := after.subtreeMembers(c.Team)
+			if c.FromTeam != "" {
+				delete(after.teams, slug)
+				after.teams[c.Team] = team
+				for mk := range team.members {
+					delete(after.userTeams[mk], slug)
+					if after.userTeams[mk] == nil {
+						after.userTeams[mk] = map[string]bool{}
+					}
+					after.userTeams[mk][c.Team] = true
+				}
+				for _, other := range after.teams {
+					if other.parent == slug {
+						other.parent = c.Team
+					}
+				}
+				delete(pendingRename, c.Team)
+				slug = c.Team
+			}
+			wantParent := resolveTeam(c.Settings.Parent)
+			if team.parent == wantParent {
+				continue
+			}
+			members := after.subtreeMembers(slug)
 			if team.parent != "" {
 				markMany(members, after.teamAllRepos(team.parent), true)
 			}
-			team.parent = c.Settings.Parent
+			team.parent = wantParent
 			if team.parent != "" {
 				markMany(members, after.teamAllRepos(team.parent), false)
 			}
@@ -191,7 +229,8 @@ func projectEffectiveAccess(live *github.Live, changes []Change) EffectiveAccess
 			pendingInvites = append(pendingInvites, c)
 
 		case SetTeamMember:
-			team := after.teams[c.Team]
+			slug := resolveTeam(c.Team)
+			team := after.teams[slug]
 			if team == nil {
 				continue
 			}
@@ -200,25 +239,27 @@ func projectEffectiveAccess(live *github.Live, changes []Change) EffectiveAccess
 			if team.members[uk] {
 				continue
 			}
-			after.addTeamMember(c.Team, uk)
-			for rk := range after.teamAllRepos(c.Team) {
+			after.addTeamMember(slug, uk)
+			for rk := range after.teamAllRepos(slug) {
 				mark(uk, rk, false)
 			}
 
 		case RemoveTeamMember:
-			team := after.teams[c.Team]
+			slug := resolveTeam(c.Team)
+			team := after.teams[slug]
 			if team == nil {
 				continue
 			}
 			uk := config.Key(c.User)
-			for rk := range after.teamAllRepos(c.Team) {
+			for rk := range after.teamAllRepos(slug) {
 				mark(uk, rk, true)
 			}
 			delete(team.members, uk)
-			delete(after.userTeams[uk], c.Team)
+			delete(after.userTeams[uk], slug)
 
 		case SetTeamRepo:
-			team := after.teams[c.Team]
+			slug := resolveTeam(c.Team)
+			team := after.teams[slug]
 			if team == nil {
 				continue
 			}
@@ -226,7 +267,7 @@ func projectEffectiveAccess(live *github.Live, changes []Change) EffectiveAccess
 			after.ensureRepo(rk, c.Repo)
 			oldPerm := team.direct[rk]
 			downgrade := oldPerm != "" && isPermissionDowngrade(oldPerm, c.Permission)
-			for _, mk := range after.subtreeMembers(c.Team) {
+			for _, mk := range after.subtreeMembers(slug) {
 				mark(mk, rk, downgrade)
 			}
 			if team.direct == nil {
@@ -236,12 +277,13 @@ func projectEffectiveAccess(live *github.Live, changes []Change) EffectiveAccess
 			delete(team.masked, rk)
 
 		case RemoveTeamRepo:
-			team := after.teams[c.Team]
+			slug := resolveTeam(c.Team)
+			team := after.teams[slug]
 			if team == nil {
 				continue
 			}
 			rk := config.Key(c.Repo)
-			for _, mk := range after.subtreeMembers(c.Team) {
+			for _, mk := range after.subtreeMembers(slug) {
 				mark(mk, rk, true)
 			}
 			delete(team.direct, rk)

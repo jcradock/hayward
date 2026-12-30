@@ -457,7 +457,7 @@ func TestImportRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if head.Members["boss"].ID != 2 || !head.Members["boss"].Admin || head.Teams["core"].Parent != "engineering" || head.Repos["app"].Teams["core"] != "" || head.Repos["app"].Teams["engineering"] != "push" || head.Repos["app"].Collaborators["vendor"].Permission != "pull" {
+	if head.Members["boss"].ID != 2 || !head.Members["boss"].Admin || head.Teams["engineering"].ID != 10 || head.Teams["core"].ID != 11 || head.Teams["core"].Parent != "engineering" || head.Repos["app"].Teams["core"] != "" || head.Repos["app"].Teams["engineering"] != "push" || head.Repos["app"].Collaborators["vendor"].Permission != "pull" {
 		t.Fatalf("bad import: %s", data)
 	}
 	if p := Build(head, live); len(p.Blocked)+len(p.Changes) != 0 || len(p.Waiting) != 2 {

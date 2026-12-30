@@ -2,6 +2,7 @@ package access
 
 import (
 	"cmp"
+	"maps"
 	"slices"
 	"strings"
 
@@ -78,11 +79,13 @@ func (b *builder) linkDependencies() {
 		}
 	}
 
-	for slug, liveTeam := range b.live.Teams {
+	for liveSlug, liveTeam := range b.live.Teams {
 		if liveTeam.Parent == "" {
 			continue
 		}
-		if delIdx, deleting := deleteTeam[liveTeam.Parent]; deleting {
+		slug := b.targetTeamSlug(liveSlug)
+		parent := b.targetTeamSlug(liveTeam.Parent)
+		if delIdx, deleting := deleteTeam[parent]; deleting {
 			if updIdx, updating := updateTeam[slug]; updating {
 				b.requireChange(updIdx, delIdx)
 			}
@@ -90,8 +93,12 @@ func (b *builder) linkDependencies() {
 	}
 
 	for slug, idx := range updateTeam {
+		liveTeam := b.liveTeam(slug)
+		if liveTeam == nil {
+			continue
+		}
 		parent := b.targetParent(slug)
-		if parent == b.live.Teams[slug].Parent {
+		if parent == b.targetTeamSlug(liveTeam.Parent) {
 			continue
 		}
 		detachIdx := -1
@@ -102,14 +109,15 @@ func (b *builder) linkDependencies() {
 				break
 			}
 			seen[cur] = true
-			live := b.live.Teams[cur]
+			live := b.liveTeam(cur)
 			if live == nil {
 				break
 			}
-			if step, ok := updateTeam[cur]; ok && detachIdx < 0 && live.Parent != b.targetParent(cur) {
+			liveParent := b.targetTeamSlug(live.Parent)
+			if step, ok := updateTeam[cur]; ok && detachIdx < 0 && liveParent != b.targetParent(cur) {
 				detachIdx = step
 			}
-			cur = live.Parent
+			cur = liveParent
 		}
 	}
 
@@ -118,7 +126,8 @@ func (b *builder) linkDependencies() {
 		if liveRepo == nil || liveRepo.Archived {
 			continue
 		}
-		for slug, liveTeam := range b.live.Teams {
+		for liveSlug, liveTeam := range b.live.Teams {
+			slug := b.targetTeamSlug(liveSlug)
 			have := liveTeam.Repos[repoKey]
 			liveInh := b.liveInherited(slug, repoKey)
 			if have == "" || have != liveInh {
@@ -178,14 +187,16 @@ func (b *builder) linkDependencies() {
 
 			seenLive := map[string]bool{slug: true}
 			step := slug
-			for anc := liveTeam.Parent; anc != "" && !seenLive[anc]; {
+			for anc := b.targetTeamSlug(liveTeam.Parent); anc != "" && !seenLive[anc]; {
 				seenLive[anc] = true
 				if b.liveTeamEffective(anc, repoKey) == "" {
 					break
 				}
 				if providerIdx >= 0 {
-					if updIdx, ok := updateTeam[step]; ok && b.losesTeamParent(b.live.Teams[step].Parent, b.targetParent(step)) {
-						guard(updIdx, false)
+					if updIdx, ok := updateTeam[step]; ok {
+						if stepLive := b.liveTeam(step); stepLive != nil && b.losesTeamParent(b.targetTeamSlug(stepLive.Parent), b.targetParent(step)) {
+							guard(updIdx, false)
+						}
 					}
 				}
 				if remIdx, ok := removeTeamRepo[anc+"\x00"+repoKey]; ok {
@@ -198,8 +209,8 @@ func (b *builder) linkDependencies() {
 					guard(delIdx, true)
 				}
 				step = anc
-				if t, ok := b.live.Teams[anc]; ok {
-					anc = t.Parent
+				if t := b.liveTeam(anc); t != nil {
+					anc = b.targetTeamSlug(t.Parent)
 				} else {
 					break
 				}
@@ -208,9 +219,10 @@ func (b *builder) linkDependencies() {
 	}
 
 	liveChildren := map[string][]string{}
-	for slug, t := range b.live.Teams {
+	for liveSlug, t := range b.live.Teams {
 		if t != nil && t.Parent != "" {
-			liveChildren[t.Parent] = append(liveChildren[t.Parent], slug)
+			parent := b.targetTeamSlug(t.Parent)
+			liveChildren[parent] = append(liveChildren[parent], b.targetTeamSlug(liveSlug))
 		}
 	}
 
@@ -232,10 +244,11 @@ func (b *builder) linkDependencies() {
 			for _, idx := range teamReductions[slug] {
 				b.requireChange(idx, targetIdx)
 			}
-			if t := b.live.Teams[slug]; t != nil && t.Parent != "" {
-				if idx, ok := updateTeam[slug]; ok && b.losesTeamParent(t.Parent, b.targetParent(slug)) {
+			if t := b.liveTeam(slug); t != nil && t.Parent != "" {
+				liveParent := b.targetTeamSlug(t.Parent)
+				if idx, ok := updateTeam[slug]; ok && b.losesTeamParent(liveParent, b.targetParent(slug)) {
 					b.requireChange(idx, targetIdx)
-				} else if idx, ok := deleteTeam[t.Parent]; ok {
+				} else if idx, ok := deleteTeam[liveParent]; ok {
 					b.requireChange(idx, targetIdx)
 				}
 			}
@@ -247,7 +260,7 @@ func (b *builder) linkDependencies() {
 		seen := map[string]bool{root: true}
 		for queue := []string{root}; len(queue) > 0; queue = queue[1:] {
 			cur := queue[0]
-			t := b.live.Teams[cur]
+			t := b.liveTeam(cur)
 			if t == nil {
 				continue
 			}
@@ -288,12 +301,12 @@ func (b *builder) linkDependencies() {
 				requireTeamReductions(slug, i)
 			}
 		case UpdateTeam:
-			liveTeam := b.live.Teams[c.Team]
+			liveTeam := b.liveTeam(c.Team)
 			if liveTeam == nil {
 				continue
 			}
 			targetParent := b.targetParent(c.Team)
-			if targetParent == "" || targetParent == liveTeam.Parent {
+			if targetParent == "" || targetParent == b.targetTeamSlug(liveTeam.Parent) {
 				continue
 			}
 			if !b.liveAncestors(c.Team)[targetParent] && requireDepartingBeforeExpansion(c.Team, i) {
@@ -305,6 +318,52 @@ func (b *builder) linkDependencies() {
 			}
 		case AddTeamRole:
 			requireDepartingBeforeExpansion(c.Team, i)
+		}
+	}
+
+	if len(b.teamLive) > 0 {
+		keyToIdx := make(map[string]int, len(b.plan.Changes))
+		for i, c := range b.plan.Changes {
+			if k := changeKey(c); k != "" {
+				keyToIdx[k] = i
+			}
+		}
+		var dependsOn func(from int, targetKey string, visited map[int]bool) bool
+		dependsOn = func(from int, targetKey string, visited map[int]bool) bool {
+			if visited[from] {
+				return false
+			}
+			visited[from] = true
+			for _, req := range b.plan.Changes[from].requires {
+				if req == targetKey {
+					return true
+				}
+				if next, ok := keyToIdx[req]; ok && dependsOn(next, targetKey, visited) {
+					return true
+				}
+			}
+			return false
+		}
+		for _, targetSlug := range slices.Sorted(maps.Keys(b.teamLive)) {
+			updIdx, ok := updateTeam[targetSlug]
+			if !ok {
+				continue
+			}
+			for i, c := range b.plan.Changes {
+				if i == updIdx {
+					continue
+				}
+				touches := c.Team == targetSlug ||
+					(c.Op == Invite && slices.Contains(c.Teams, targetSlug)) ||
+					((c.Op == CreateTeam || c.Op == UpdateTeam) && c.Settings.Parent == targetSlug)
+				if !touches {
+					continue
+				}
+				if ck := changeKey(c); ck != "" && dependsOn(updIdx, ck, map[int]bool{}) {
+					continue
+				}
+				b.requireChange(updIdx, i)
+			}
 		}
 	}
 }

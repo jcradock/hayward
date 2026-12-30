@@ -36,7 +36,7 @@ func TestTeamParentPayload(t *testing.T) {
 			if tc.method == "POST" {
 				_, _, err = client.CreateTeam(t.Context(), "acme", settings)
 			} else {
-				err = client.UpdateTeam(t.Context(), "acme", "core", settings)
+				_, _, err = client.UpdateTeam(t.Context(), "acme", "core", settings)
 			}
 			if err != nil {
 				t.Fatal(err)

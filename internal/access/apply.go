@@ -61,10 +61,29 @@ func Apply(ctx context.Context, client *github.Client, plan *Plan, live *github.
 			a.teams[slug] = team.ID
 		}
 	}
+	for _, change := range plan.Changes {
+		if change.Op == UpdateTeam && change.FromTeam != "" {
+			id := change.Settings.ID
+			if live != nil {
+				if lt := live.Teams[change.FromTeam]; lt != nil && lt.ID > 0 {
+					id = lt.ID
+				}
+			}
+			a.teams[change.Team] = id
+			if a.teamSlugs == nil {
+				a.teamSlugs = map[string]string{}
+			}
+			a.teamSlugs[change.Team] = change.FromTeam
+		}
+	}
 	failedOps := map[string]string{}
 	recordFailure := func(c Change) {
 		if k := changeKey(c); k != "" {
 			failedOps[k] = changeLabel(c)
+		}
+		if c.Op == UpdateTeam && c.FromTeam != "" {
+			delete(a.teams, c.Team)
+			delete(a.teamSlugs, c.Team)
 		}
 	}
 	observer, _ := out.(applyObserver)
@@ -287,11 +306,12 @@ func changeLabel(c Change) string {
 }
 
 type applier struct {
-	client *github.Client
-	org    string
-	live   *github.Live
-	teams  map[string]int64
-	owners *ownerState
+	client    *github.Client
+	org       string
+	live      *github.Live
+	teams     map[string]int64
+	teamSlugs map[string]string
+	owners    *ownerState
 }
 
 func (a *applier) apply(ctx context.Context, c Change) error {
@@ -318,7 +338,29 @@ func (a *applier) apply(ctx context.Context, c Change) error {
 		if err != nil {
 			return err
 		}
-		return a.client.UpdateTeam(ctx, a.org, c.Team, settings)
+		targetSlug := c.Team
+		if c.FromTeam != "" {
+			targetSlug = c.FromTeam
+		}
+		id, slug, err := a.client.UpdateTeam(ctx, a.org, targetSlug, settings)
+		if err != nil {
+			return err
+		}
+		if c.FromTeam != "" {
+			if slug != c.Team {
+				return fmt.Errorf("GitHub gave the renamed team the slug %q, expected %q", slug, c.Team)
+			}
+			expectedID := a.teams[c.Team]
+			if id <= 0 || (expectedID > 0 && id != expectedID) {
+				return fmt.Errorf("GitHub returned team id %d for renamed team %s, expected %d", id, c.Team, expectedID)
+			}
+			delete(a.teams, c.FromTeam)
+			a.teams[c.Team] = id
+			delete(a.teamSlugs, c.Team)
+		} else if slug != "" && slug != c.Team {
+			return fmt.Errorf("GitHub gave the team the slug %s", slug)
+		}
+		return nil
 	case RemoveMember:
 		return a.client.RemoveMember(ctx, a.org, c.User)
 	case ConvertMember:
@@ -343,39 +385,45 @@ func (a *applier) apply(ctx context.Context, c Change) error {
 		}
 		return a.client.Invite(ctx, a.org, c.UserID, c.Permission, ids)
 	case SetTeamMember:
-		if _, err := a.teamID(c.Team); err != nil {
+		slug, err := a.teamSlug(c.Team)
+		if err != nil {
 			return err
 		}
-		return a.client.SetTeamMember(ctx, a.org, c.Team, c.User, c.Permission)
+		return a.client.SetTeamMember(ctx, a.org, slug, c.User, c.Permission)
 	case RemoveTeamMember:
-		if _, err := a.teamID(c.Team); err != nil {
+		slug, err := a.teamSlug(c.Team)
+		if err != nil {
 			return err
 		}
-		return a.client.RemoveTeamMember(ctx, a.org, c.Team, c.User)
+		return a.client.RemoveTeamMember(ctx, a.org, slug, c.User)
 	case AddTeamRole:
-		if _, err := a.teamID(c.Team); err != nil {
+		slug, err := a.teamSlug(c.Team)
+		if err != nil {
 			return err
 		}
-		return a.client.AddTeamRole(ctx, a.org, c.Team, a.live.RoleIDs[c.Permission])
+		return a.client.AddTeamRole(ctx, a.org, slug, a.live.RoleIDs[c.Permission])
 	case RemoveTeamRole:
-		if _, err := a.teamID(c.Team); err != nil {
+		slug, err := a.teamSlug(c.Team)
+		if err != nil {
 			return err
 		}
-		return a.client.RemoveTeamRole(ctx, a.org, c.Team, a.live.RoleIDs[c.Permission])
+		return a.client.RemoveTeamRole(ctx, a.org, slug, a.live.RoleIDs[c.Permission])
 	case AddUserRole:
 		return a.client.AddUserRole(ctx, a.org, c.User, a.live.RoleIDs[c.Permission])
 	case RemoveUserRole:
 		return a.client.RemoveUserRole(ctx, a.org, c.User, a.live.RoleIDs[c.Permission])
 	case SetTeamRepo:
-		if _, err := a.teamID(c.Team); err != nil {
+		slug, err := a.teamSlug(c.Team)
+		if err != nil {
 			return err
 		}
-		return a.client.SetTeamRepo(ctx, a.org, c.Team, c.Repo, c.Permission)
+		return a.client.SetTeamRepo(ctx, a.org, slug, c.Repo, c.Permission)
 	case RemoveTeamRepo:
-		if _, err := a.teamID(c.Team); err != nil {
+		slug, err := a.teamSlug(c.Team)
+		if err != nil {
 			return err
 		}
-		return a.client.RemoveTeamRepo(ctx, a.org, c.Team, c.Repo)
+		return a.client.RemoveTeamRepo(ctx, a.org, slug, c.Repo)
 	case SetCollaborator:
 		return a.client.SetCollaborator(ctx, a.org, c.Repo, c.User, c.Permission)
 	case RemoveCollaborator:
@@ -413,4 +461,14 @@ func (a *applier) teamID(slug string) (int64, error) {
 		return 0, fmt.Errorf("team %s was not created", slug)
 	}
 	return id, nil
+}
+
+func (a *applier) teamSlug(slug string) (string, error) {
+	if _, err := a.teamID(slug); err != nil {
+		return "", err
+	}
+	if liveSlug, ok := a.teamSlugs[slug]; ok {
+		return liveSlug, nil
+	}
+	return slug, nil
 }

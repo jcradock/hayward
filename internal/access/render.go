@@ -172,6 +172,7 @@ func renderPlanFindings(w io.Writer, p *Plan, opts RenderOptions, indent string)
 		lines             []string
 	}{
 		{"BLOCKED", "x", ansiBoldRed, p.Blocked},
+		{"WARNING", "!", ansiYellow, p.Warnings},
 		{"RENAMED", ">", ansiCyan, p.Renamed},
 		{"WAITING", "~", ansiYellow, p.Waiting},
 	} {
