@@ -48,6 +48,7 @@ type UserAudit struct {
 	User                   string                `json:"user"`
 	ActiveMember           bool                  `json:"active_member"`
 	OrgRole                string                `json:"org_role"`
+	BasePermission         string                `json:"base_permission,omitempty"`
 	DeclaredInConfig       bool                  `json:"declared_in_config"`
 	Teams                  []AuditTeam           `json:"teams"`
 	OrgRoles               []string              `json:"org_roles"`
@@ -61,10 +62,11 @@ type UserAudit struct {
 }
 
 type JSONAuditReport struct {
-	SchemaVersion int    `json:"schema_version"`
-	Mode          string `json:"mode"`
-	Organization  string `json:"organization"`
-	OK            bool   `json:"ok"`
+	SchemaVersion         int    `json:"schema_version"`
+	Mode                  string `json:"mode"`
+	Organization          string `json:"organization"`
+	DefaultRepoPermission string `json:"default_repository_permission,omitempty"`
+	OK                    bool   `json:"ok"`
 	UserAudit
 }
 
@@ -123,11 +125,12 @@ func AuditUser(head *config.Org, live *github.Live, login string) JSONAuditRepor
 		}
 	}
 	return JSONAuditReport{
-		SchemaVersion: JSONSchemaVersion,
-		Mode:          "audit",
-		Organization:  head.Name,
-		OK:            true,
-		UserAudit:     audit,
+		SchemaVersion:         JSONSchemaVersion,
+		Mode:                  "audit",
+		Organization:          head.Name,
+		DefaultRepoPermission: displayBasePermission(live.DefaultRepoPermission),
+		OK:                    true,
+		UserAudit:             audit,
 	}
 }
 
@@ -256,8 +259,8 @@ func (c *auditContext) auditUser(login string) UserAudit {
 		})
 	}
 	slices.SortFunc(repos, func(a, b AuditRepoAccess) int {
-		aExplicit := slices.ContainsFunc(a.Sources, func(s AccessSource) bool { return s.Kind != "org_owner" })
-		bExplicit := slices.ContainsFunc(b.Sources, func(s AccessSource) bool { return s.Kind != "org_owner" })
+		aExplicit := slices.ContainsFunc(a.Sources, func(s AccessSource) bool { return s.Kind != "org_owner" && s.Kind != "org_base" })
+		bExplicit := slices.ContainsFunc(b.Sources, func(s AccessSource) bool { return s.Kind != "org_owner" && s.Kind != "org_base" })
 		if aExplicit != bExplicit {
 			if aExplicit {
 				return -1
@@ -269,11 +272,22 @@ func (c *auditContext) auditUser(login string) UserAudit {
 
 	canonical = firstNonEmpty(canonical, c.head.Members[uk].Login, login)
 
+	basePerm := ""
 	unknownSet := map[string]bool{"repo_visibility": true}
 	notes := []string{}
 	if activeMember {
-		unknownSet["org_base_permission"] = true
-		notes = append(notes, "Active organisation members may also have repository access through organisation base permissions, which Hayward does not read.")
+		basePerm = c.state.basePerm
+		if !c.state.basePermKnown {
+			unknownSet["org_base_permission"] = true
+			notes = append(notes, "Active organisation members may also have repository access through organisation base permissions, which were not observed or could not be recognised.")
+		}
+	} else if pendingOrg != nil {
+		if c.state.basePerm != "" {
+			notes = append(notes, fmt.Sprintf("Accepting the pending organisation invitation grants baseline %s access to all organisation repositories.", c.state.basePerm))
+		} else if !c.state.basePermKnown {
+			unknownSet["org_base_permission"] = true
+			notes = append(notes, "Organisation base permissions were not observed or could not be recognised, so accepting the pending organisation invitation may grant additional repository access.")
+		}
 	}
 	if !c.rolesChecked {
 		unknownSet["org_roles_not_read"] = true
@@ -311,6 +325,7 @@ func (c *auditContext) auditUser(login string) UserAudit {
 		User:                   canonical,
 		ActiveMember:           activeMember,
 		OrgRole:                orgRole,
+		BasePermission:         basePerm,
 		DeclaredInConfig:       userDeclaredInConfig(c.head, uk, member.ID),
 		Teams:                  teams,
 		OrgRoles:               orgRoles,
@@ -374,7 +389,20 @@ func RenderUserAudit(w io.Writer, report JSONAuditReport, opts RenderOptions) {
 	if report.DeclaredInConfig {
 		declaredText = "yes"
 	}
-	fmt.Fprintf(w, "  Organisation role: %s\n  Declared in config: %s\n", roleLine, declaredText)
+	fmt.Fprintf(w, "  Organisation role: %s\n", roleLine)
+	if report.ActiveMember {
+		switch {
+		case report.BasePermission != "":
+			fmt.Fprintf(w, "  Organisation base permission: %s (all organisation repositories)\n", report.BasePermission)
+		case report.DefaultRepoPermission == "none":
+			fmt.Fprintf(w, "  Organisation base permission: none\n")
+		default:
+			fmt.Fprintf(w, "  Organisation base permission: unknown\n")
+		}
+	} else if report.DefaultRepoPermission != "" {
+		fmt.Fprintf(w, "  Organisation base permission: %s (does not apply to non-members)\n", report.DefaultRepoPermission)
+	}
+	fmt.Fprintf(w, "  Declared in config: %s\n", declaredText)
 	if len(report.OrgRoles) > 0 {
 		fmt.Fprintf(w, "  Organisation roles: %s\n", strings.Join(report.OrgRoles, ", "))
 	}

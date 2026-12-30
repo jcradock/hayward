@@ -149,7 +149,7 @@ func ComparePlans(baseConfig string, basePlan, headPlan *Plan) *PlanComparison {
 		}
 	}
 
-	comp.EffectiveAccess = compareEffectiveAccess(basePlan.EffectiveAccess, headPlan.EffectiveAccess)
+	comp.EffectiveAccess = compareEffectiveAccess(basePlan, headPlan)
 	comp.Blocked = compareBlocked(basePlan.Blocked, headPlan.Blocked)
 	comp.BaseOnlyRenamed = diffStrings(basePlan.Renamed, headPlan.Renamed)
 	comp.BaseOnlyWaiting = diffStrings(basePlan.Waiting, headPlan.Waiting)
@@ -300,20 +300,22 @@ type effectiveAccessKey struct {
 	pending bool
 }
 
-func compareEffectiveAccess(baseEA, headEA EffectiveAccess) EffectiveAccessComparison {
+func compareEffectiveAccess(basePlan, headPlan *Plan) EffectiveAccessComparison {
+	baseEA, headEA := basePlan.EffectiveAccess, headPlan.EffectiveAccess
 	if len(baseEA.Changes) == 0 && len(headEA.Changes) == 0 {
 		return EffectiveAccessComparison{Notes: slices.Clone(headEA.Notes)}
 	}
-	baseByKey := make(map[effectiveAccessKey]EffectiveAccessChange, len(baseEA.Changes))
-	for _, ch := range baseEA.Changes {
+	baseChanges, headChanges := alignCompactedBaseline(basePlan, headPlan)
+	baseByKey := make(map[effectiveAccessKey]EffectiveAccessChange, len(baseChanges))
+	for _, ch := range baseChanges {
 		baseByKey[effectiveAccessKey{config.Key(ch.User), config.Key(ch.Repo), ch.Pending}] = ch
 	}
-	matched := make(map[effectiveAccessKey]bool, len(baseEA.Changes))
+	matched := make(map[effectiveAccessKey]bool, len(baseChanges))
 
 	var introduced, cancelled, preExisting []EffectiveAccessChange
 	var changed []ChangedEffectiveAccess
 
-	for _, ch := range headEA.Changes {
+	for _, ch := range headChanges {
 		k := effectiveAccessKey{config.Key(ch.User), config.Key(ch.Repo), ch.Pending}
 		baseCh, existed := baseByKey[k]
 		if !existed {
@@ -327,29 +329,40 @@ func compareEffectiveAccess(baseEA, headEA EffectiveAccess) EffectiveAccessCompa
 		}
 		changed = append(changed, ChangedEffectiveAccess{Before: baseCh, After: ch})
 	}
-	for _, ch := range baseEA.Changes {
+	for _, ch := range baseChanges {
 		k := effectiveAccessKey{config.Key(ch.User), config.Key(ch.Repo), ch.Pending}
 		if !matched[k] {
 			cancelled = append(cancelled, ch)
 		}
 	}
 
+	var introducedCount, changedCount, cancelledCount, preExistingCount int
 	adminExposures, possibleAdminPaths := 0, 0
 	for _, ch := range introduced {
+		w := effectiveChangeWeight(ch)
+		introducedCount += w
 		if ch.AdminExposure {
-			adminExposures++
+			adminExposures += w
 		}
 		if ch.PossibleAdminExposure {
-			possibleAdminPaths++
+			possibleAdminPaths += w
 		}
 	}
 	for _, ch := range changed {
+		w := effectiveChangeWeight(ch.After)
+		changedCount += w
 		if ch.After.AdminExposure {
-			adminExposures++
+			adminExposures += w
 		}
 		if ch.After.PossibleAdminExposure {
-			possibleAdminPaths++
+			possibleAdminPaths += w
 		}
+	}
+	for _, ch := range cancelled {
+		cancelledCount += effectiveChangeWeight(ch)
+	}
+	for _, ch := range preExisting {
+		preExistingCount += effectiveChangeWeight(ch)
 	}
 
 	notes := slices.Clone(headEA.Notes)
@@ -363,10 +376,10 @@ func compareEffectiveAccess(baseEA, headEA EffectiveAccess) EffectiveAccessCompa
 
 	return EffectiveAccessComparison{
 		Summary: EffectiveAccessComparisonSummary{
-			Introduced:         len(introduced),
-			Changed:            len(changed),
-			Cancelled:          len(cancelled),
-			PreExisting:        len(preExisting),
+			Introduced:         introducedCount,
+			Changed:            changedCount,
+			Cancelled:          cancelledCount,
+			PreExisting:        preExistingCount,
 			AdminExposures:     adminExposures,
 			PossibleAdminPaths: possibleAdminPaths,
 		},
@@ -378,8 +391,120 @@ func compareEffectiveAccess(baseEA, headEA EffectiveAccess) EffectiveAccessCompa
 	}
 }
 
+func alignCompactedBaseline(basePlan, headPlan *Plan) ([]EffectiveAccessChange, []EffectiveAccessChange) {
+	baseChanges, headChanges := basePlan.EffectiveAccess.Changes, headPlan.EffectiveAccess.Changes
+	baseCompact := compactBaselineUsers(baseChanges)
+	headCompact := compactBaselineUsers(headChanges)
+	if len(baseCompact) == 0 && len(headCompact) == 0 {
+		return baseChanges, headChanges
+	}
+	repoKeys := planIdentityRepos(headPlan.identities, basePlan.identities)
+	if len(repoKeys) == 0 {
+		return baseChanges, headChanges
+	}
+	if len(headCompact) > 0 {
+		baseChanges = compactMatchingUsers(baseChanges, headCompact, repoKeys)
+	}
+	if len(baseCompact) > 0 {
+		headChanges = compactMatchingUsers(headChanges, baseCompact, repoKeys)
+	}
+	return baseChanges, headChanges
+}
+
+type userPendingKey struct {
+	user    string
+	pending bool
+}
+
+func compactBaselineUsers(changes []EffectiveAccessChange) map[userPendingKey]bool {
+	var out map[userPendingKey]bool
+	for _, ch := range changes {
+		if ch.Repo == "" && ch.RepoCount > 0 {
+			if out == nil {
+				out = map[userPendingKey]bool{}
+			}
+			out[userPendingKey{config.Key(ch.User), ch.Pending}] = true
+		}
+	}
+	return out
+}
+
+func planIdentityRepos(mapsList ...map[string]int64) []string {
+	seen := map[string]bool{}
+	for _, ids := range mapsList {
+		for k := range ids {
+			if rk, ok := strings.CutPrefix(k, "repo:"); ok && rk != "" {
+				seen[rk] = true
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for rk := range seen {
+		out = append(out, rk)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func isBaselineOnlyRow(ch EffectiveAccessChange) bool {
+	if ch.Repo == "" {
+		return false
+	}
+	if ch.Pending {
+		return ch.Direction == AccessGain && len(ch.BeforeSources) == 0 && len(ch.AfterSources) == 1 && ch.AfterSources[0].Kind == "org_base"
+	}
+	return ch.Direction == AccessLoss && len(ch.AfterSources) == 0 && len(ch.BeforeSources) == 1 && ch.BeforeSources[0].Kind == "org_base"
+}
+
+func compactMatchingUsers(changes []EffectiveAccessChange, targets map[userPendingKey]bool, allRepoKeys []string) []EffectiveAccessChange {
+	covered := map[userPendingKey]map[string]bool{}
+	template := map[userPendingKey]EffectiveAccessChange{}
+	for _, ch := range changes {
+		k := userPendingKey{config.Key(ch.User), ch.Pending}
+		if !targets[k] || !isBaselineOnlyRow(ch) {
+			continue
+		}
+		if covered[k] == nil {
+			covered[k] = map[string]bool{}
+			template[k] = ch
+		}
+		covered[k][config.Key(ch.Repo)] = true
+	}
+	if len(covered) == 0 {
+		return changes
+	}
+	out := make([]EffectiveAccessChange, 0, len(changes))
+	for _, ch := range changes {
+		k := userPendingKey{config.Key(ch.User), ch.Pending}
+		if covered[k] != nil && isBaselineOnlyRow(ch) {
+			continue
+		}
+		out = append(out, ch)
+	}
+	for k, repos := range covered {
+		ch := template[k]
+		ch.Repo = ""
+		ch.RepoCount = len(repos)
+		var excl []string
+		for _, rk := range allRepoKeys {
+			if !repos[rk] {
+				excl = append(excl, rk)
+			}
+		}
+		ch.ExcludedRepos = excl
+		out = append(out, ch)
+	}
+	sortEffectiveChanges(out)
+	return out
+}
+
 func effectiveAccessEqual(a, b EffectiveAccessChange) bool {
-	return a.Direction == b.Direction &&
+	return a.RepoCount == b.RepoCount &&
+		slices.Equal(canonicalKeys(a.ExcludedRepos), canonicalKeys(b.ExcludedRepos)) &&
+		a.Direction == b.Direction &&
 		a.Before == b.Before &&
 		a.After == b.After &&
 		a.Pending == b.Pending &&
@@ -491,6 +616,9 @@ func (c *PlanComparison) ToJSON() *JSONBaseComparison {
 }
 
 func normalizeEffectiveChange(ch EffectiveAccessChange) EffectiveAccessChange {
+	if len(ch.ExcludedRepos) > 0 {
+		ch.ExcludedRepos = nonNilSlice(ch.ExcludedRepos)
+	}
 	ch.BeforeSources = nonNilSlice(ch.BeforeSources)
 	ch.AfterSources = nonNilSlice(ch.AfterSources)
 	ch.Uncertainties = nonNilSlice(ch.Uncertainties)
@@ -512,6 +640,13 @@ func RenderComparisonWithOptions(w io.Writer, comp *PlanComparison, opts RenderO
 	baseSummary := comp.BasePlan.summarize(classifyPreview)
 
 	fmt.Fprintf(w, "%s %s\n", paint(c, ansiBold, head.Org), paint(c, ansiDim, fmt.Sprintf("(comparing against %s)", comp.BaseConfig)))
+	if head.DefaultRepoPermission != "" && head.DefaultRepoPermission != "none" {
+		baseColor := ansiDim
+		if head.DefaultRepoPermission == "admin" {
+			baseColor = ansiBoldRed
+		}
+		fmt.Fprintf(w, "%s\n", paint(c, baseColor, fmt.Sprintf("Organisation base permission: %s (active members)", head.DefaultRepoPermission)))
+	}
 
 	if headSummary.InSync && baseSummary.InSync {
 		fmt.Fprintf(w, "\n%s\n", paint(c, ansiGreen, "GitHub matches both the base and proposed configurations."))
@@ -586,18 +721,11 @@ func summarizeChanges(changes []Change, classify func(Change) Classification) Su
 func renderComparisonEffectiveAccess(w io.Writer, comp *PlanComparison, opts RenderOptions) {
 	ea := comp.EffectiveAccess
 	proposed := make([]EffectiveAccessChange, 0, len(ea.Introduced)+len(ea.Changed))
-	proposedKeys := make(map[effectiveAccessKey]bool, len(ea.Introduced)+len(ea.Changed))
-	for _, ch := range ea.Introduced {
-		proposedKeys[effectiveAccessKey{config.Key(ch.User), config.Key(ch.Repo), ch.Pending}] = true
-	}
+	proposed = append(proposed, ea.Introduced...)
 	for _, ch := range ea.Changed {
-		proposedKeys[effectiveAccessKey{config.Key(ch.After.User), config.Key(ch.After.Repo), ch.After.Pending}] = true
+		proposed = append(proposed, ch.After)
 	}
-	for _, ch := range comp.HeadPlan.EffectiveAccess.Changes {
-		if proposedKeys[effectiveAccessKey{config.Key(ch.User), config.Key(ch.Repo), ch.Pending}] {
-			proposed = append(proposed, ch)
-		}
-	}
+	sortEffectiveChanges(proposed)
 
 	renderedAny := false
 	for _, block := range []struct {

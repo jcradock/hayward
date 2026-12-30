@@ -79,6 +79,7 @@ type simGitHub struct {
 
 	token                 string
 	oauthScopes           string
+	defaultRepoPermission string
 	denyPermissionSources bool
 	rateLimitRemaining    int
 	seats                 int
@@ -375,10 +376,15 @@ func (s *simGitHub) handleLocked(method, path string, reqBody []byte) (int, stri
 
 	switch {
 	case method == http.MethodGet && path == orgPrefix:
+		resp := map[string]any{"plan": map[string]any{"name": "free"}}
 		if s.seats > 0 {
-			return http.StatusOK, fmt.Sprintf(`{"plan":{"name":"team","seats":%d,"filled_seats":%d}}`, s.seats, s.filledSeats), nil
+			resp["plan"] = map[string]any{"name": "team", "seats": s.seats, "filled_seats": s.filledSeats}
 		}
-		return http.StatusOK, `{"plan":{"name":"free"}}`, nil
+		if s.defaultRepoPermission != "" {
+			resp["default_repository_permission"] = s.defaultRepoPermission
+		}
+		data, err := json.Marshal(resp)
+		return http.StatusOK, string(data), err
 
 	case method == http.MethodGet && path == "/rate_limit":
 		s.rateLimitReads++

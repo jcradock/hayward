@@ -1,8 +1,10 @@
 package access
 
 import (
+	"cmp"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/jcradock/hayward/internal/config"
 	"github.com/jcradock/hayward/internal/github"
@@ -37,7 +39,9 @@ type AccessSource struct {
 
 type EffectiveAccessChange struct {
 	User                  string          `json:"user"`
-	Repo                  string          `json:"repo"`
+	Repo                  string          `json:"repo,omitempty"`
+	RepoCount             int             `json:"repo_count,omitempty"`
+	ExcludedRepos         []string        `json:"excluded_repos,omitempty"`
 	Direction             AccessDirection `json:"direction"`
 	Before                string          `json:"before,omitempty"`
 	After                 string          `json:"after,omitempty"`
@@ -74,6 +78,8 @@ type EffectiveAccess struct {
 	Notes   []string                `json:"notes"`
 }
 
+const maxExpandedBaselineRows = 250
+
 func projectEffectiveAccess(live *github.Live, changes []Change) EffectiveAccess {
 	if live == nil || len(changes) == 0 {
 		return EffectiveAccess{}
@@ -100,6 +106,7 @@ func projectEffectiveAccess(live *github.Live, changes []Change) EffectiveAccess
 	}
 
 	var pendingInvites, pendingCollabs []Change
+	baselineLosses := map[string]bool{}
 	orgRoleSet := map[string]bool{}
 
 	for _, c := range changes {
@@ -143,8 +150,17 @@ func projectEffectiveAccess(live *github.Live, changes []Change) EffectiveAccess
 			if !active {
 				continue
 			}
-			for rk := range after.userRepos(uk, member.Admin) {
-				mark(uk, rk, true)
+			if member.Admin {
+				for rk := range after.repos {
+					mark(uk, rk, true)
+				}
+			} else {
+				for rk := range after.userExplicitRepos(uk) {
+					mark(uk, rk, true)
+				}
+				if after.basePerm != "" {
+					baselineLosses[uk] = true
+				}
 			}
 			delete(after.members, uk)
 			after.dropUserTeams(uk)
@@ -157,7 +173,14 @@ func projectEffectiveAccess(live *github.Live, changes []Change) EffectiveAccess
 				continue
 			}
 			after.recordLogin(uk, member.Login)
-			for rk := range after.userRepos(uk, member.Admin) {
+			if member.Admin {
+				for rk := range after.repos {
+					mark(uk, rk, true)
+				}
+			} else if after.basePerm != "" {
+				baselineLosses[uk] = true
+			}
+			for rk := range after.userExplicitRepos(uk) {
 				mark(uk, rk, true)
 				teamPerm := after.bestTeamPerm(uk, rk)
 				if teamPerm == "" {
@@ -275,6 +298,10 @@ func projectEffectiveAccess(live *github.Live, changes []Change) EffectiveAccess
 	}
 
 	var results []EffectiveAccessChange
+	var explicitLossRepos map[string]map[string]bool
+	if len(baselineLosses) > 0 && len(candidates) > 0 {
+		explicitLossRepos = map[string]map[string]bool{}
+	}
 	for pair := range candidates {
 		login := firstNonEmpty(after.logins[pair.user], before.logins[pair.user], pair.user)
 		repo := firstNonEmpty(after.repos[pair.repo], before.repos[pair.repo], pair.repo)
@@ -282,15 +309,28 @@ func projectEffectiveAccess(live *github.Live, changes []Change) EffectiveAccess
 		_, memberAfter := after.members[pair.user]
 		bEval := before.evaluate(pair.user, pair.repo, false)
 		aEval := after.evaluate(pair.user, pair.repo, true)
-		if ch, ok := compareEffective(login, repo, bEval, aEval, memberBefore, memberAfter, touched[pair]); ok {
+		if ch, ok := compareEffective(login, repo, bEval, aEval, memberBefore, memberAfter, touched[pair], before.basePermKnown); ok {
 			results = append(results, ch)
+		}
+		if baselineLosses[pair.user] {
+			if _, inBase := before.repos[pair.repo]; inBase {
+				if explicitLossRepos[pair.user] == nil {
+					explicitLossRepos[pair.user] = map[string]bool{}
+				}
+				explicitLossRepos[pair.user][pair.repo] = true
+			}
 		}
 	}
 
+	hasPendingNonAdminInvite := false
+	baselineInvites := map[string]bool{}
+	var explicitInviteRepos map[string]map[string]bool
 	if len(pendingInvites) > 0 || len(pendingCollabs) > 0 {
 		pendingByPair := map[userRepoKey][]routeGrant{}
+		pendingOrgMember := map[string]bool{}
 		for _, inv := range pendingInvites {
 			uk := config.Key(inv.User)
+			pendingOrgMember[uk] = true
 			if inv.Permission == "admin" {
 				for rk := range after.repos {
 					k := userRepoKey{uk, rk}
@@ -298,6 +338,17 @@ func projectEffectiveAccess(live *github.Live, changes []Change) EffectiveAccess
 						perm:   "admin",
 						source: AccessSource{Kind: "org_owner", Label: "org owner"},
 					})
+					if after.basePerm == "admin" {
+						pendingByPair[k] = append(pendingByPair[k], routeGrant{
+							perm:   "admin",
+							source: orgBaseSource(),
+						})
+					}
+				}
+			} else {
+				hasPendingNonAdminInvite = true
+				if after.basePerm != "" {
+					baselineInvites[uk] = true
 				}
 			}
 			for _, slug := range inv.Teams {
@@ -317,15 +368,137 @@ func projectEffectiveAccess(live *github.Live, changes []Change) EffectiveAccess
 				source: AccessSource{Kind: "direct", Label: "direct"},
 			})
 		}
+		for uk := range baselineInvites {
+			for rk, d := range after.direct[uk] {
+				if d.perm != "" {
+					k := userRepoKey{uk, rk}
+					if _, exists := pendingByPair[k]; !exists {
+						pendingByPair[k] = nil
+					}
+				}
+			}
+		}
+		if len(baselineInvites) > 0 && len(pendingByPair) > 0 {
+			explicitInviteRepos = map[string]map[string]bool{}
+		}
 		for pair, routes := range pendingByPair {
 			login := firstNonEmpty(after.logins[pair.user], before.logins[pair.user], pair.user)
 			repo := firstNonEmpty(after.repos[pair.repo], before.repos[pair.repo], pair.repo)
 			_, memberBefore := before.members[pair.user]
+			if baselineInvites[pair.user] {
+				routes = append(routes, routeGrant{perm: after.basePerm, source: orgBaseSource()})
+			}
 			activeRoutes := after.routes(pair.user, pair.repo, true)
 			activeAfter := combineRoutes(activeRoutes, true)
 			ifAccepted := combineRoutes(append(slices.Clone(activeRoutes), routes...), true)
-			if ch, ok := comparePending(login, repo, activeAfter, ifAccepted, memberBefore); ok {
+			if ch, ok := comparePending(login, repo, activeAfter, ifAccepted, memberBefore, before.basePermKnown, pendingOrgMember[pair.user]); ok {
 				results = append(results, ch)
+			}
+			if baselineInvites[pair.user] {
+				if _, inBase := after.repos[pair.repo]; inBase {
+					if explicitInviteRepos[pair.user] == nil {
+						explicitInviteRepos[pair.user] = map[string]bool{}
+					}
+					explicitInviteRepos[pair.user][pair.repo] = true
+				}
+			}
+		}
+	}
+
+	compactedBaseline := false
+	if len(baselineLosses) > 0 || len(baselineInvites) > 0 {
+		totalBaselineRows := 0
+		for uk := range baselineLosses {
+			totalBaselineRows += len(before.repos) - len(explicitLossRepos[uk])
+		}
+		for uk := range baselineInvites {
+			totalBaselineRows += len(after.repos) - len(explicitInviteRepos[uk])
+		}
+		compactedBaseline = totalBaselineRows > maxExpandedBaselineRows
+		lossSources := []AccessSource{orgBaseSource()}
+		lossUnc := []string{"repo_visibility"}
+		inviteSources := []AccessSource{orgBaseSource()}
+		inviteUnc := []string{"pending_invitation"}
+		if after.basePerm == "pull" {
+			inviteUnc = []string{"pending_invitation", "repo_visibility"}
+		}
+		if compactedBaseline {
+			results = slices.Grow(results, len(baselineLosses)+len(baselineInvites))
+			for uk := range baselineLosses {
+				remaining := len(before.repos) - len(explicitLossRepos[uk])
+				if remaining <= 0 {
+					continue
+				}
+				login := firstNonEmpty(after.logins[uk], before.logins[uk], uk)
+				results = append(results, EffectiveAccessChange{
+					User:          login,
+					RepoCount:     remaining,
+					ExcludedRepos: sortedExcludedRepos(explicitLossRepos[uk], before.repos),
+					Direction:     AccessLoss,
+					Before:        before.basePerm,
+					Certainty:     CertaintyKnownPath,
+					BeforeSources: lossSources,
+					Uncertainties: lossUnc,
+				})
+			}
+			for uk := range baselineInvites {
+				remaining := len(after.repos) - len(explicitInviteRepos[uk])
+				if remaining <= 0 {
+					continue
+				}
+				login := firstNonEmpty(after.logins[uk], before.logins[uk], uk)
+				results = append(results, EffectiveAccessChange{
+					User:          login,
+					RepoCount:     remaining,
+					ExcludedRepos: sortedExcludedRepos(explicitInviteRepos[uk], after.repos),
+					Direction:     AccessGain,
+					After:         after.basePerm,
+					Pending:       true,
+					AdminExposure: after.basePerm == "admin",
+					Certainty:     CertaintyPending,
+					AfterSources:  inviteSources,
+					Uncertainties: inviteUnc,
+				})
+			}
+		} else if totalBaselineRows > 0 {
+			results = slices.Grow(results, totalBaselineRows)
+			for uk := range baselineLosses {
+				login := firstNonEmpty(after.logins[uk], before.logins[uk], uk)
+				excl := explicitLossRepos[uk]
+				for rk, repoName := range before.repos {
+					if excl[rk] {
+						continue
+					}
+					results = append(results, EffectiveAccessChange{
+						User:          login,
+						Repo:          repoName,
+						Direction:     AccessLoss,
+						Before:        before.basePerm,
+						Certainty:     CertaintyKnownPath,
+						BeforeSources: lossSources,
+						Uncertainties: lossUnc,
+					})
+				}
+			}
+			for uk := range baselineInvites {
+				login := firstNonEmpty(after.logins[uk], before.logins[uk], uk)
+				excl := explicitInviteRepos[uk]
+				for rk, repoName := range after.repos {
+					if excl[rk] {
+						continue
+					}
+					results = append(results, EffectiveAccessChange{
+						User:          login,
+						Repo:          repoName,
+						Direction:     AccessGain,
+						After:         after.basePerm,
+						Pending:       true,
+						AdminExposure: after.basePerm == "admin",
+						Certainty:     CertaintyPending,
+						AfterSources:  inviteSources,
+						Uncertainties: inviteUnc,
+					})
+				}
 			}
 		}
 	}
@@ -334,6 +507,20 @@ func projectEffectiveAccess(live *github.Live, changes []Change) EffectiveAccess
 	return EffectiveAccess{
 		Summary: summarizeEffectiveAccess(results),
 		Changes: results,
-		Notes:   buildEffectiveNotes(results, slices.Sorted(maps.Keys(orgRoleSet))),
+		Notes:   buildEffectiveNotes(results, slices.Sorted(maps.Keys(orgRoleSet)), before.basePermKnown, hasPendingNonAdminInvite, compactedBaseline),
 	}
+}
+
+func sortedExcludedRepos(excl map[string]bool, repos map[string]string) []string {
+	if len(excl) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(excl))
+	for rk := range excl {
+		out = append(out, firstNonEmpty(repos[rk], rk))
+	}
+	slices.SortFunc(out, func(a, b string) int {
+		return cmp.Or(strings.Compare(config.Key(a), config.Key(b)), strings.Compare(a, b))
+	})
+	return out
 }

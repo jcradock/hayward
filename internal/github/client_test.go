@@ -315,3 +315,37 @@ func TestSetMemberRoleParsesMembership(t *testing.T) {
 		})
 	}
 }
+
+func TestFetchDefaultRepoPermission(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{"none", `{"type":"Organization","default_repository_permission":"none","plan":{"name":"free"}}`, "none"},
+		{"read", `{"type":"Organization","default_repository_permission":"read","plan":{"name":"free"}}`, "pull"},
+		{"write", `{"type":"Organization","default_repository_permission":"write","plan":{"name":"free"}}`, "push"},
+		{"admin", `{"type":"Organization","default_repository_permission":"admin","plan":{"name":"free"}}`, "admin"},
+		{"missing", `{"type":"Organization","plan":{"name":"free"}}`, ""},
+		{"null", `{"type":"Organization","default_repository_permission":null,"plan":{"name":"free"}}`, ""},
+		{"unknown", `{"type":"Organization","default_repository_permission":"triage","plan":{"name":"free"}}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			client, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				if r.Method != http.MethodGet || r.URL.Path != "/orgs/acme" {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				}
+				io.WriteString(w, tc.body)
+			})
+			live := &Live{}
+			if err := client.fetchSeats(context.Background(), "acme", live); err != nil {
+				t.Fatal(err)
+			}
+			if calls != 1 || live.DefaultRepoPermission != tc.want {
+				t.Fatalf("calls=%d DefaultRepoPermission=%q, want 1 and %q", calls, live.DefaultRepoPermission, tc.want)
+			}
+		})
+	}
+}
