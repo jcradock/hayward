@@ -52,17 +52,17 @@ func TestTeamRenamePreservesStateAndBindsReview(t *testing.T) {
 	if plan.EffectiveAccess.Summary.Total != 0 {
 		t.Fatalf("expected no effective access drift on pure rename: %+v", plan.EffectiveAccess)
 	}
-	if len(plan.Warnings) != 1 || !strings.Contains(plan.Warnings[0], "CODEOWNERS") || !strings.Contains(plan.Warnings[0], "@acme/engineering to @acme/platform-eng") || !strings.Contains(plan.Warnings[0], "@acme/core to @acme/core-api") {
+	if len(plan.Warnings) != 2 || !strings.Contains(plan.Warnings[0], "CODEOWNERS") || !strings.Contains(plan.Warnings[0], "@acme/core to @acme/core-api") || !strings.Contains(plan.Warnings[1], "@acme/engineering to @acme/platform-eng") {
 		t.Fatalf("unexpected warnings: %v", plan.Warnings)
 	}
 
 	var rendered strings.Builder
 	plan.Render(&rendered, false, Limits{Changes: 25, Removals: 10})
-	if !strings.Contains(rendered.String(), "WARNING (1)") || !strings.Contains(rendered.String(), "CODEOWNERS") {
+	if !strings.Contains(rendered.String(), "WARNING (2)") || !strings.Contains(rendered.String(), "CODEOWNERS") {
 		t.Fatalf("missing CODEOWNERS warning in rendered plan:\n%s", rendered.String())
 	}
 	rep := BuildJSONReport(plan, JSONOptions{Limits: Limits{Changes: 25, Removals: 10}}, nil, nil)
-	if len(rep.Warnings) != 1 || rep.Changes[0].FromTeam == "" {
+	if len(rep.Warnings) != 2 || rep.Changes[0].FromTeam == "" {
 		t.Fatalf("unexpected JSON report: %+v", rep)
 	}
 
@@ -497,5 +497,76 @@ func TestTeamRenameFailureRefusesDependents(t *testing.T) {
 				t.Fatalf("unexpected apply report: %+v", report)
 			}
 		})
+	}
+}
+
+func TestComparePlansTeamRenamesWarningsAndIdentity(t *testing.T) {
+	live := matching()
+	live.Teams["legacy"] = &github.Team{ID: 12, Slug: "legacy", Name: "Legacy", Closed: true, Notifications: "notifications_enabled", Repos: map[string]string{}}
+
+	baseCfg := declared()
+	baseCfg.Teams["engineering"] = config.Team{ID: 10, Name: "Engineering"}
+	baseCfg.Teams["core"] = config.Team{ID: 11, Name: "Core", Parent: "engineering", Depth: 1, Description: "Base desc", Members: []string{"ann", "boss"}}
+	baseCfg.Teams["legacy-renamed"] = config.Team{ID: 12, Name: "Legacy Renamed"}
+
+	headCfg := declared()
+	headCfg.Teams = map[string]config.Team{
+		"platform-eng": {ID: 10, Name: "Platform Eng"},
+		"core-api":     {ID: 11, Name: "Core API", Parent: "platform-eng", Depth: 1, Description: "Head desc", Members: []string{"ann", "boss"}},
+		"legacy":       {ID: 12, Name: "Legacy"},
+	}
+	setRepoTeams(headCfg, "app", map[string]string{"core-api": "push"})
+
+	basePlan := Build(baseCfg, live)
+	headPlan := Build(headCfg, live)
+	comp := ComparePlans("base.yaml", basePlan, headPlan)
+
+	if comp.Summary.Introduced != 1 || comp.Summary.Changed != 2 || comp.Summary.Cancelled != 1 || comp.Summary.PreExisting != 0 {
+		t.Fatalf("unexpected summary: %+v (intro=%v changed=%+v cancel=%v)", comp.Summary, comp.Introduced, comp.Changed, comp.Cancelled)
+	}
+	if comp.Introduced[0].Op != UpdateTeam || comp.Introduced[0].FromTeam != "engineering" || comp.Introduced[0].Team != "platform-eng" {
+		t.Fatalf("unexpected introduced rename: %+v", comp.Introduced)
+	}
+	if comp.Cancelled[0].Op != UpdateTeam || comp.Cancelled[0].FromTeam != "legacy" || comp.Cancelled[0].Team != "legacy-renamed" {
+		t.Fatalf("unexpected cancelled rename: %+v", comp.Cancelled)
+	}
+	foundRenameChange, foundMemberChange := false, false
+	for _, ch := range comp.Changed {
+		if ch.Before.Op == UpdateTeam && ch.After.Op == UpdateTeam && ch.Before.Team == "core" && ch.After.FromTeam == "core" && ch.After.Team == "core-api" {
+			foundRenameChange = slices.Contains(ch.Details, "slug core -> core-api")
+		}
+		if ch.Before.Op == SetTeamMember && ch.After.Op == SetTeamMember && ch.Before.Team == "core" && ch.After.Team == "core-api" {
+			foundMemberChange = true
+		}
+	}
+	if !foundRenameChange || !foundMemberChange {
+		t.Fatalf("expected core update and member add matched by live team identity, got %+v", comp.Changed)
+	}
+	if len(comp.Warnings.Introduced) != 2 || len(comp.Warnings.PreExisting) != 0 || len(comp.Warnings.Resolved) != 1 {
+		t.Fatalf("unexpected warning comparison: %+v", comp.Warnings)
+	}
+
+	var out strings.Builder
+	RenderComparisonWithOptions(&out, comp, RenderOptions{Limits: Limits{Changes: 25, Removals: 10}})
+	text := out.String()
+	for _, want := range []string{
+		"rename team core to core-api",
+		"replaces base plan: update team core: description",
+		"replaces base plan: add boss to team core",
+		"WARNING (PROPOSED CONFIG) (2)",
+		"WARNINGS CLEARED FROM BASE PLAN (1)",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("comparison text missing %q:\n%s", want, text)
+		}
+	}
+
+	rep := BuildJSONReport(headPlan, JSONOptions{Limits: Limits{Changes: 25, Removals: 10}, Comparison: comp}, nil, nil)
+	bc := rep.BaseComparison
+	if bc == nil || bc.Warnings == nil || len(bc.Warnings.Introduced) != 2 || len(bc.Warnings.Resolved) != 1 {
+		t.Fatalf("unexpected JSON base_comparison warnings: %+v", bc)
+	}
+	if bc.Introduced[0].FromTeam != "engineering" || bc.Cancelled[0].FromTeam != "legacy" {
+		t.Fatalf("missing from_team in JSON base_comparison: intro=%+v cancel=%+v", bc.Introduced, bc.Cancelled)
 	}
 }

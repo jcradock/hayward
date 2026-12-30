@@ -132,21 +132,12 @@ func (b *builder) recordRenameWarnings() {
 	if len(b.teamLive) == 0 {
 		return
 	}
-	var pairs []string
 	for _, c := range b.plan.Changes {
 		if c.Op == UpdateTeam && c.FromTeam != "" {
-			pairs = append(pairs, fmt.Sprintf("@%s/%s to @%s/%s", b.head.Name, c.FromTeam, b.head.Name, c.Team))
+			b.plan.Warnings = append(b.plan.Warnings, fmt.Sprintf("Team rename changes @%s/%s to @%s/%s; check CODEOWNERS files for stale references (Hayward does not read repository contents).", b.head.Name, c.FromTeam, b.head.Name, c.Team))
 		}
 	}
-	if len(pairs) == 0 {
-		return
-	}
-	slices.Sort(pairs)
-	if len(pairs) == 1 {
-		b.plan.Warnings = append(b.plan.Warnings, fmt.Sprintf("Team rename changes %s; check CODEOWNERS files for stale references (Hayward does not read repository contents).", pairs[0]))
-		return
-	}
-	b.plan.Warnings = append(b.plan.Warnings, fmt.Sprintf("Team renames change %s; check CODEOWNERS files for stale references (Hayward does not read repository contents).", strings.Join(pairs, ", ")))
+	slices.Sort(b.plan.Warnings)
 }
 
 func (b *builder) teams() {

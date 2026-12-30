@@ -22,6 +22,7 @@ Run `hayward <command> --help` to see flags for a specific command.
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--config` | `hayward.yaml` | Path to the main configuration file |
+| `--base-config` | `""` | Base configuration file used to distinguish proposed changes from pre-existing drift (must be non-empty when set) |
 | `--strict` | `false` | Exit non-zero if any managed changes or renames are detected (informational `UNDECLARED` findings alone do not fail) |
 | `--only-invites` | `false` | Plan only organisation invitations using actual free seats and existing teams |
 | `--check-invitations` | `false` | Check every active repository for pending invitations |
@@ -73,6 +74,7 @@ Run `hayward <command> --help` to see flags for a specific command.
 Unknown commands, unknown flags, unexpected positional arguments, and invalid flag combinations fail before reading configuration or contacting GitHub (stdout stays empty; the error goes to stderr):
 
 - `--version` at the root accepts no other flags or arguments (neither does `hayward version`).
+- `--base-config` requires a non-empty path when passed to `hayward plan`, and both configurations must target the same organisation.
 - `--enforce-offboarding` requires `--verify` on `hayward apply`.
 - `--expect-review-id` requires a non-empty value when passed to `hayward apply`.
 - `--json` is available on `hayward plan`, `hayward apply`, and `hayward audit` (`--no-color` is accepted as a no-op).
@@ -112,7 +114,7 @@ hayward audit --user lee --json
   - `review_id` is a deterministic `sha256:...` digest of the semantic plan: organisation, management scope (including per-repository overrides and `--only-invites`), planned operations (including resolved account IDs, team rename source slugs and live team IDs, target fields, and prerequisites), projected effective-access changes (including identities, permissions, repositories, source/inheritance paths, and uncertainties), structured renames, waiting invitations, and blocker state. It does not depend on rendered prose or summary counts. Pass it back via `--expect-review-id` (or the `expect-review-id` Action input) to stop `hayward apply` before writes if the planned operations, targets or effective impact change after review. Keep the approved preview in a trusted location. For example, use <code>hayward apply --expect-review-id "$(jq -er '.review_id' approved.json)"</code>. Computing the expected ID from a new preview at apply time would bypass the review.
 - `limits`: `max_changes`, `max_removals`, optional `max_admin_exposures`, `changes`, `removals`, `admin_exposures`, `exceeded`, optional `error`. `limits.removals` counts every change with `removal: true` (which can exceed `summary.removals` when a modification such as a role downgrade counts towards `--max-removals`). `limits.admin_exposures` counts `effective_access.summary.admin_exposures + effective_access.summary.possible_admin_paths` (definite, known, pending, and possible masked admin paths).
 - `summary`: `total_changes`, `additions`, `modifications`, `removals`, `risky`, `blocked`, `renamed`, `waiting`, `undeclared`, `in_sync`. `additions`, `modifications`, and `removals` partition `total_changes` by semantic `kind`.
-- `changes`: ordered list with `op`, `kind` (`"addition"`, `"modification"`, `"removal"`), `removal` (boolean), `risky`, optional `risk_reason`, `text`, and target fields (`team`, optional `from_team` for in-place team renames, `user`, `repo`, `permission`, `teams`) when applicable.
+- `changes`: ordered list with `op`, `kind` (`"addition"`, `"modification"`, `"removal"`), optional `origin` (`"introduced"`, `"changed"`, or `"pre_existing"`, present only with `--base-config`), `removal` (boolean), `risky`, optional `risk_reason`, `text`, and target fields (`team`, optional `from_team` for in-place team renames, `user`, `repo`, `permission`, `teams`) when applicable.
   - Operations (`op`): `create_team`, `update_team`, `remove_member`, `convert_member`, `set_member_role`, `invite`, `set_team_member`, `remove_team_member`, `add_team_role`, `remove_team_role`, `add_user_role`, `remove_user_role`, `set_team_repo`, `remove_team_repo`, `set_collaborator`, `remove_collaborator`, `cancel_repo_invitation`, `delete_team`.
 - `effective_access`: projected person-by-repository impact of the planned operations across known direct, immediate team, inherited ancestor, and organisation owner paths (including unmanaged repositories). Always included in `hayward plan` and `hayward apply` JSON output with all entries, regardless of `--all`:
   - `summary`: `people`, `repositories`, `total`, `gains`, `upgrades`, `downgrades`, `losses`, `retained`, `changes`, `pending`, `admin_exposures`, `definite_admin_escalations`, `known_admin_paths`, `pending_admin_paths`, `possible_admin_paths`.
@@ -125,6 +127,15 @@ hayward audit --user lee --json
 - `warnings` (omitted when empty): advisory notices such as reminding you to check `CODEOWNERS` files when renaming a team (Hayward does not read repository contents).
 - `blocked`, `renamed`, `waiting`: string arrays.
 - `undeclared`: all undeclared findings (`kind`, `text`), regardless of `--all`.
+- `base_comparison` (present only for `hayward plan --base-config <path>`): additive comparison of the proposed configuration plan against the base configuration plan evaluated on the same live snapshot:
+  - `base_config`: the `--base-config` path.
+  - `base_review_id`: semantic `review_id` of the base configuration's plan.
+  - `summary`: `base_in_sync`, `introduced`, `changed`, `cancelled`, `pre_existing`, `risky` (risky operations among introduced and changed entries), `blocked_introduced`, `blocked_pre_existing`, `blocked_resolved`.
+  - `introduced`, `cancelled`, `pre_existing`: lists of `JSONChange` entries.
+  - `changed`: list of `{before, after, details?}` objects where an operation on the same target changed between the base and proposed plans (`details` lists changed team settings when the rendered operation text is unchanged).
+  - `effective_access`: `{summary, introduced, changed, cancelled, pre_existing, notes}` partitioning projected effective-access changes against the base plan (`summary.admin_exposures` and `summary.possible_admin_paths` count exposures introduced or changed by the proposed configuration).
+  - `warnings` (omitted when empty): `{introduced, pre_existing, resolved}` string arrays for advisory warnings such as `CODEOWNERS` notices on team renames.
+  - `blocked`: `{introduced, pre_existing, resolved}` string arrays.
 - `apply` (present only for `hayward apply`):
   - `attempted`: `true` once at least one write starts; `false` if preflight stops the run.
   - `applied`, `failed`, `skipped`: counts. Mid-flight errors or rate-limit stops mark the current change `"failed"` and untouched ones `"skipped"`. Owner-protection or failed-prerequisite refusals are recorded as `"skipped"` with an `error` explanation.
@@ -212,6 +223,21 @@ hayward audit --user lee --json
   "undeclared": []
 }
 ```
+
+## Comparing against a base configuration (`--base-config`)
+
+Pass `--base-config <path>` to `hayward plan` to review a proposed configuration change separately from pre-existing live drift:
+
+```sh
+hayward plan --config proposed/hayward.yaml --base-config base/hayward.yaml
+hayward plan --config proposed/hayward.yaml --base-config base/hayward.yaml --json
+```
+
+- **Relative includes and organisation check:** each configuration resolves `include` globs relative to its own directory. Mismatched organisations fail offline before contacting GitHub.
+- **Single live snapshot:** Hayward fetches the organisation snapshot once and evaluates both configurations against it (reusing resolved lookups without leaking base-only missing users or repository invitations into the proposed plan).
+- **Clear separation of outcomes:** text output separates `PROPOSED CONFIG CHANGES` (introduced operations and operations replacing a base-plan operation on the same target), `CANCELLED FROM BASE PLAN` (base-plan operations eliminated by the proposed configuration, such as codifying live drift), and `PRE-EXISTING DRIFT` (operations unchanged from the base plan), alongside split `EFFECTIVE ACCESS` and `BLOCKED` sections.
+- **Full reconciliation semantics preserved:** top-level `changes`, `effective_access`, `summary`, `review_id`, `--max-changes`, `--max-removals`, `--max-admin-exposures`, blockers, and `--strict` continue to reflect the full proposed reconciliation plan that `hayward apply` would execute. A `review_id` from `hayward plan --base-config ... --json` matches `hayward apply --expect-review-id` for the same proposed plan.
+- **Trusted environments only:** `hayward plan --base-config` requires an organisation-authorised `GITHUB_TOKEN`. Run it locally or in a trusted workflow; never expose organisation tokens on untrusted pull requests.
 
 ## Colour and readable summaries
 

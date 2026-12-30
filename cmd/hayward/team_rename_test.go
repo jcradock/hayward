@@ -39,6 +39,18 @@ func TestCLISafeTeamRenameImportApplyVerifyAndReview(t *testing.T) {
 
 	runCLI(t, "validate")
 
+	if err := os.WriteFile("base.yaml", imported, 0600); err != nil {
+		t.Fatal(err)
+	}
+	compReport := decodeJSONCLIReport(t, runCLI(t, "plan", "--base-config", "base.yaml", "--json"))
+	if compReport.BaseComparison == nil || compReport.BaseComparison.Summary.Introduced != 2 || compReport.BaseComparison.Introduced[0].FromTeam != "engineering" || compReport.BaseComparison.Warnings == nil || len(compReport.BaseComparison.Warnings.Introduced) != 1 {
+		t.Fatalf("unexpected comparison report: %+v", compReport.BaseComparison)
+	}
+	compText := runCLI(t, "plan", "--base-config", "base.yaml", "--no-color")
+	if !strings.Contains(compText, "WARNING (PROPOSED CONFIG) (1)") || !strings.Contains(compText, "CODEOWNERS") {
+		t.Fatalf("missing rename warning in comparison text:\n%s", compText)
+	}
+
 	planReport := decodeJSONCLIReport(t, runCLI(t, "plan", "--json"))
 	if !planReport.OK || len(planReport.Changes) != 2 || len(planReport.Warnings) != 1 {
 		t.Fatalf("unexpected plan report: %+v", planReport)
