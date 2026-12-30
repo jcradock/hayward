@@ -218,6 +218,7 @@ func renderUndeclaredFindings(w io.Writer, title string, findings []Finding, opt
 func renderPlanFindings(w io.Writer, p *Plan, opts RenderOptions, indent string) {
 	c := opts.Color
 	renderFindingGroup(w, "BLOCKED", "x", ansiBoldRed, p.Blocked, indent, c)
+	renderFindingGroup(w, "WARNING", "!", ansiYellow, p.Warnings, indent, c)
 	renderFindingGroup(w, "RENAMED", ">", ansiCyan, p.Renamed, indent, c)
 	renderFindingGroup(w, "WAITING", "~", ansiYellow, p.Waiting, indent, c)
 	renderUndeclaredFindings(w, "UNDECLARED", p.Undeclared, opts, indent)

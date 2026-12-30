@@ -42,6 +42,7 @@ type JSONReport struct {
 	Summary               JSONSummary         `json:"summary"`
 	Changes               []JSONChange        `json:"changes"`
 	EffectiveAccess       EffectiveAccess     `json:"effective_access"`
+	Warnings              []string            `json:"warnings,omitempty"`
 	Blocked               []string            `json:"blocked"`
 	Renamed               []string            `json:"renamed"`
 	Waiting               []string            `json:"waiting"`
@@ -87,6 +88,7 @@ type JSONChange struct {
 	RiskReason string       `json:"risk_reason,omitempty"`
 	Text       string       `json:"text"`
 	Team       string       `json:"team,omitempty"`
+	FromTeam   string       `json:"from_team,omitempty"`
 	User       string       `json:"user,omitempty"`
 	Repo       string       `json:"repo,omitempty"`
 	Permission string       `json:"permission,omitempty"`
@@ -150,6 +152,11 @@ func BuildJSONReport(plan *Plan, opts JSONOptions, apply *JSONApply, runErr erro
 		changes = append(changes, toJSONChange(change, origin))
 	}
 
+	var warnings []string
+	if len(plan.Warnings) > 0 {
+		warnings = make([]string, len(plan.Warnings))
+		copy(warnings, plan.Warnings)
+	}
 	blocked := make([]string, len(plan.Blocked))
 	copy(blocked, plan.Blocked)
 	renamed := make([]string, len(plan.Renamed))
@@ -208,6 +215,7 @@ func BuildJSONReport(plan *Plan, opts JSONOptions, apply *JSONApply, runErr erro
 			Changes: effectiveChanges,
 			Notes:   nonNilSlice(plan.EffectiveAccess.Notes),
 		},
+		Warnings:       warnings,
 		Blocked:        blocked,
 		Renamed:        renamed,
 		Waiting:        waiting,
@@ -236,6 +244,7 @@ func toJSONChange(change Change, origin ChangeOrigin) JSONChange {
 		RiskReason: cl.RiskReason,
 		Text:       change.Text,
 		Team:       change.Team,
+		FromTeam:   change.FromTeam,
 		User:       change.User,
 		Repo:       change.Repo,
 		Permission: change.Permission,

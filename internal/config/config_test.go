@@ -33,13 +33,13 @@ repositories:
     collaborators: {Guest: read}
 `, "parts/b.yaml": `
 teams:
-  core: {name: Core, parent: ops, maintainers: [alice]}
+  core: {id: 21, name: Core, parent: ops, maintainers: [alice]}
   ops: {name: Ops}
 `})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if o.Management != (Management{Authoritative, Authoritative, Authoritative}) || !o.Members["alice"].Admin || o.Members["alice"].ID != 12 || o.Teams["core"].Depth != 1 {
+	if o.Management != (Management{Authoritative, Authoritative, Authoritative}) || !o.Members["alice"].Admin || o.Members["alice"].ID != 12 || o.Teams["core"].Depth != 1 || o.Teams["core"].ID != 21 {
 		t.Fatalf("%+v", o)
 	}
 	lib := o.Repos["lib"]
@@ -68,6 +68,7 @@ func TestRejects(t *testing.T) {
 		"management: {teams: additive}", "management: {repositories: typo}", "teams: {a: {name: A, parent: b}, b: {name: B, parent: a}}",
 		"management: {teams: partial}\nteams: {a: {name: A, parent: b, privacy: secret}}",
 		"teams: {a: {name: A, parent: b}}", "teams: {a: {name: A, members: [bob], maintainers: [Bob]}}",
+		"teams: {a: {id: -1, name: A}}", "teams: {a: {id: 5, name: A}, b: {id: 5, name: B}}",
 		"repositories: {app: {teams: {ops: push}}}", "repositories: {app: {colaborators: {}}}",
 		"repositories: {app: {archived: true}}", "unknown: true", "---\nfoo: bar",
 	} {
@@ -77,6 +78,9 @@ func TestRejects(t *testing.T) {
 	}
 	if _, err := load("include: [extra.yaml]\nrepositories: {App: {}}", map[string]string{"extra.yaml": "repositories: {app: {}}"}); err == nil {
 		t.Error("accepted duplicate repository")
+	}
+	if _, err := load("include: [extra.yaml]\nteams: {a: {id: 7, name: A}}", map[string]string{"extra.yaml": "teams: {b: {id: 7, name: B}}"}); err == nil {
+		t.Error("accepted duplicate team id across includes")
 	}
 }
 

@@ -195,6 +195,14 @@ func (c *auditContext) auditUser(login string) UserAudit {
 			role = "maintainer"
 		}
 		declared := c.head.Teams[slug].Name != ""
+		if !declared && team.ID != 0 {
+			for _, t := range c.head.Teams {
+				if t.ID == team.ID {
+					declared = true
+					break
+				}
+			}
+		}
 		teams = append(teams, AuditTeam{Slug: slug, Role: role, Parent: team.Parent, Declared: declared})
 		seen := map[string]bool{}
 		for cur := slug; cur != "" && !seen[cur]; {

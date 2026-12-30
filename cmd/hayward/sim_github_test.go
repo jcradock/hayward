@@ -653,6 +653,15 @@ func (s *simGitHub) handleTeamWriteLocked(method, rest string, reqBody []byte) (
 		if err := json.Unmarshal(reqBody, &req); err != nil {
 			return http.StatusBadRequest, `{"message":"invalid json"}`, nil
 		}
+		newSlug := slug
+		if req.Name != "" {
+			newSlug = simSlugify(req.Name)
+		}
+		if newSlug != slug {
+			if _, exists := s.teams[newSlug]; exists {
+				return http.StatusUnprocessableEntity, `{"message":"team already exists"}`, nil
+			}
+		}
 		if req.ParentID == nil {
 			team.parent = ""
 		} else {
@@ -668,7 +677,17 @@ func (s *simGitHub) handleTeamWriteLocked(method, rest string, reqBody []byte) (
 		if req.Notifications != "" {
 			team.notifications = req.Notifications
 		}
-		return http.StatusOK, `{}`, nil
+		if newSlug != slug {
+			delete(s.teams, slug)
+			team.slug = newSlug
+			s.teams[newSlug] = team
+			for _, other := range s.teams {
+				if other.parent == slug {
+					other.parent = newSlug
+				}
+			}
+		}
+		return http.StatusOK, fmt.Sprintf(`{"id":%d,"slug":%q}`, team.id, team.slug), nil
 
 	case len(parts) == 3 && parts[1] == "memberships":
 		login := parts[2]

@@ -47,8 +47,16 @@ type waitingRecord struct {
 func (b *builder) recordReviewTargets() {
 	ids := map[string]int64{}
 	team := func(slug string) {
-		if t := b.live.Teams[slug]; t != nil {
+		if slug == "" {
+			return
+		}
+		if t := b.liveTeam(slug); t != nil {
 			ids["team:"+slug] = t.ID
+		}
+		if liveSlug := b.liveTeamSlug(slug); liveSlug != slug {
+			if t := b.live.Teams[liveSlug]; t != nil {
+				ids["team:"+liveSlug] = t.ID
+			}
 		}
 	}
 	repo := func(key string) {
@@ -70,6 +78,7 @@ func (b *builder) recordReviewTargets() {
 	}
 	for _, c := range b.plan.Changes {
 		team(c.Team)
+		team(c.FromTeam)
 		team(c.Settings.Parent)
 		for _, slug := range c.Teams {
 			team(slug)
@@ -120,6 +129,7 @@ type reviewChangePayload struct {
 	Op           string              `json:"op"`
 	Removal      bool                `json:"removal"`
 	Team         string              `json:"team,omitempty"`
+	FromTeam     string              `json:"from_team,omitempty"`
 	User         string              `json:"user,omitempty"`
 	UserID       int64               `json:"user_id,omitempty"`
 	Repo         string              `json:"repo,omitempty"`
@@ -169,7 +179,7 @@ func (p *Plan) ReviewID() string {
 			}
 		}
 		encoder.Encode(reviewChangePayload{
-			Op: c.Op.String(), Removal: c.Removal, Team: c.Team, User: config.Key(c.User),
+			Op: c.Op.String(), Removal: c.Removal, Team: c.Team, FromTeam: c.FromTeam, User: config.Key(c.User),
 			UserID: c.UserID, Repo: config.Key(c.Repo), Permission: c.Permission, Teams: c.Teams,
 			InvitationID: c.InvitationID, Settings: settings, Requires: c.requires,
 		})

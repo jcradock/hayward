@@ -8,10 +8,10 @@ import (
 
 func (b *builder) roles() {
 	for slug, team := range b.head.Teams {
-		if b.blockedTeams[slug] && b.live.Teams[slug] == nil {
+		if b.blockedTeams[slug] {
 			continue
 		}
-		have := b.live.TeamRoles[slug]
+		have := b.live.TeamRoles[b.liveTeamSlug(slug)]
 		want := team.OrgRoles
 		if team.OrgRole != "" {
 			want = []string{team.OrgRole}

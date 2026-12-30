@@ -31,8 +31,13 @@ func (c *Client) CreateTeam(ctx context.Context, org string, settings TeamSettin
 	return team.ID, team.Slug, err
 }
 
-func (c *Client) UpdateTeam(ctx context.Context, org, slug string, settings TeamSettings) error {
-	return c.write(ctx, "PATCH", "/orgs/"+org+"/teams/"+slug, settings)
+func (c *Client) UpdateTeam(ctx context.Context, org, slug string, settings TeamSettings) (id int64, newSlug string, err error) {
+	var team struct {
+		ID   int64  `json:"id"`
+		Slug string `json:"slug"`
+	}
+	_, err = c.send(ctx, "PATCH", "/orgs/"+org+"/teams/"+slug, settings, &team)
+	return team.ID, team.Slug, err
 }
 
 func (c *Client) DeleteTeam(ctx context.Context, org, slug string) error {

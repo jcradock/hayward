@@ -39,6 +39,7 @@ type JSONVerification struct {
 	DefaultRepoPermission string             `json:"default_repository_permission,omitempty"`
 	Summary               JSONSummary        `json:"summary"`
 	Changes               []JSONChange       `json:"changes"`
+	Warnings              []string           `json:"warnings,omitempty"`
 	Blocked               []string           `json:"blocked"`
 	Renamed               []string           `json:"renamed"`
 	Waiting               []string           `json:"waiting"`
@@ -278,6 +279,7 @@ func (v *Verification) ToJSON() *JSONVerification {
 		out.DefaultRepoPermission = rep.DefaultRepoPermission
 		out.Summary = rep.Summary
 		out.Changes = rep.Changes
+		out.Warnings = rep.Warnings
 		out.Blocked = rep.Blocked
 		out.Renamed = rep.Renamed
 		out.Waiting = rep.Waiting

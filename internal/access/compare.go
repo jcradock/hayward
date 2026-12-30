@@ -52,6 +52,12 @@ type BlockedComparison struct {
 	Resolved    []string `json:"resolved"`
 }
 
+type WarningComparison struct {
+	Introduced  []string `json:"introduced"`
+	PreExisting []string `json:"pre_existing"`
+	Resolved    []string `json:"resolved"`
+}
+
 type ComparisonSummary struct {
 	BaseInSync         bool `json:"base_in_sync"`
 	Introduced         int  `json:"introduced"`
@@ -73,6 +79,7 @@ type PlanComparison struct {
 	Cancelled          []Change
 	PreExisting        []Change
 	EffectiveAccess    EffectiveAccessComparison
+	Warnings           WarningComparison
 	Blocked            BlockedComparison
 	BaseOnlyRenamed    []string
 	BaseOnlyWaiting    []string
@@ -97,6 +104,7 @@ type JSONBaseComparison struct {
 	Cancelled       []JSONChange              `json:"cancelled"`
 	PreExisting     []JSONChange              `json:"pre_existing"`
 	EffectiveAccess EffectiveAccessComparison `json:"effective_access"`
+	Warnings        *WarningComparison        `json:"warnings,omitempty"`
 	Blocked         BlockedComparison         `json:"blocked"`
 }
 
@@ -109,14 +117,16 @@ func ComparePlans(baseConfig string, basePlan, headPlan *Plan) *PlanComparison {
 	}
 
 	if len(basePlan.Changes) > 0 || len(headPlan.Changes) > 0 {
+		baseLiveSlugs := planTeamLiveSlugs(basePlan)
+		headLiveSlugs := planTeamLiveSlugs(headPlan)
 		baseByTarget := make(map[string]Change, len(basePlan.Changes))
 		for _, c := range basePlan.Changes {
-			baseByTarget[changeTargetKey(c)] = c
+			baseByTarget[changeTargetKey(basePlan, c, baseLiveSlugs)] = c
 		}
 		matchedBase := make(map[string]bool, len(basePlan.Changes))
 
 		for i, c := range headPlan.Changes {
-			key := changeTargetKey(c)
+			key := changeTargetKey(headPlan, c, headLiveSlugs)
 			baseChange, existed := baseByTarget[key]
 			if !existed {
 				comp.Introduced = append(comp.Introduced, c)
@@ -131,7 +141,7 @@ func ComparePlans(baseConfig string, basePlan, headPlan *Plan) *PlanComparison {
 			}
 			var details []string
 			if baseChange.Op == c.Op && (c.Op == CreateTeam || c.Op == UpdateTeam) {
-				details = changedTeamSettings(baseChange.Settings, c.Settings)
+				details = changedTeamDetails(baseChange, c)
 			}
 			changed := ChangedOperation{Before: baseChange, After: c, Details: details}
 			comp.Changed = append(comp.Changed, changed)
@@ -143,13 +153,14 @@ func ComparePlans(baseConfig string, basePlan, headPlan *Plan) *PlanComparison {
 		}
 
 		for _, c := range basePlan.Changes {
-			if !matchedBase[changeTargetKey(c)] {
+			if !matchedBase[changeTargetKey(basePlan, c, baseLiveSlugs)] {
 				comp.Cancelled = append(comp.Cancelled, c)
 			}
 		}
 	}
 
 	comp.EffectiveAccess = compareEffectiveAccess(basePlan, headPlan)
+	comp.Warnings = compareWarnings(basePlan.Warnings, headPlan.Warnings)
 	comp.Blocked = compareBlocked(basePlan.Blocked, headPlan.Blocked)
 	comp.BaseOnlyRenamed = diffStrings(basePlan.Renamed, headPlan.Renamed)
 	comp.BaseOnlyWaiting = diffStrings(basePlan.Waiting, headPlan.Waiting)
@@ -214,10 +225,41 @@ func diffFindings(base, head []Finding) []Finding {
 	return only
 }
 
-func changeTargetKey(c Change) string {
+func planTeamLiveSlugs(plan *Plan) map[string]string {
+	var liveSlugs map[string]string
+	for _, c := range plan.Changes {
+		if c.Op == UpdateTeam && c.FromTeam != "" {
+			if liveSlugs == nil {
+				liveSlugs = map[string]string{}
+			}
+			liveSlugs[c.Team] = c.FromTeam
+		}
+	}
+	return liveSlugs
+}
+
+func teamIdentityKey(plan *Plan, teamSlug string, liveSlugs map[string]string) string {
+	liveSlug := teamSlug
+	if s, ok := liveSlugs[teamSlug]; ok {
+		liveSlug = s
+	}
+	if plan != nil {
+		if id := plan.identities["team:"+liveSlug]; id > 0 {
+			return fmt.Sprintf("id:%d", id)
+		}
+		if id := plan.identities["team:"+teamSlug]; id > 0 {
+			return fmt.Sprintf("id:%d", id)
+		}
+	}
+	return "slug:" + liveSlug
+}
+
+func changeTargetKey(plan *Plan, c Change, liveSlugs map[string]string) string {
 	switch c.Op {
-	case CreateTeam, UpdateTeam, DeleteTeam:
-		return "team:" + c.Team
+	case CreateTeam:
+		return "team:slug:" + c.Team
+	case UpdateTeam, DeleteTeam:
+		return "team:" + teamIdentityKey(plan, c.Team, liveSlugs)
 	case RemoveMember:
 		if c.InvitationID != 0 {
 			return fmt.Sprintf("org_invitation:%s:%d", config.Key(c.User), c.InvitationID)
@@ -226,13 +268,13 @@ func changeTargetKey(c Change) string {
 	case ConvertMember, SetMemberRole, Invite:
 		return "member:" + config.Key(c.User)
 	case SetTeamMember, RemoveTeamMember:
-		return "team_member:" + c.Team + ":" + config.Key(c.User)
+		return "team_member:" + teamIdentityKey(plan, c.Team, liveSlugs) + ":" + config.Key(c.User)
 	case AddTeamRole, RemoveTeamRole:
-		return "team_role:" + c.Team + ":" + c.Permission
+		return "team_role:" + teamIdentityKey(plan, c.Team, liveSlugs) + ":" + c.Permission
 	case AddUserRole, RemoveUserRole:
 		return "user_role:" + config.Key(c.User) + ":" + c.Permission
 	case SetTeamRepo, RemoveTeamRepo:
-		return "team_repo:" + c.Team + ":" + config.Key(c.Repo)
+		return "team_repo:" + teamIdentityKey(plan, c.Team, liveSlugs) + ":" + config.Key(c.Repo)
 	case SetCollaborator, RemoveCollaborator:
 		return "collaborator:" + config.Key(c.Repo) + ":" + config.Key(c.User)
 	case CancelRepoInvitation:
@@ -246,6 +288,7 @@ func changesEqual(a, b Change) bool {
 	if a.Op != b.Op ||
 		a.Removal != b.Removal ||
 		a.Team != b.Team ||
+		a.FromTeam != b.FromTeam ||
 		config.Key(a.User) != config.Key(b.User) ||
 		a.UserID != b.UserID ||
 		config.Key(a.Repo) != config.Key(b.Repo) ||
@@ -265,6 +308,16 @@ func changesEqual(a, b Change) bool {
 		return strings.EqualFold(a.Text, b.Text)
 	}
 	return true
+}
+
+func changedTeamDetails(before, after Change) []string {
+	var diffs []string
+	if before.Team != after.Team {
+		diffs = append(diffs, fmt.Sprintf("slug %s -> %s", before.Team, after.Team))
+	} else if before.FromTeam != after.FromTeam {
+		diffs = append(diffs, fmt.Sprintf("from_team %s -> %s", displayTeamParent(before.FromTeam), displayTeamParent(after.FromTeam)))
+	}
+	return append(diffs, changedTeamSettings(before.Settings, after.Settings)...)
 }
 
 func changedTeamSettings(before, after config.Team) []string {
@@ -528,30 +581,43 @@ func accessSourcesEqual(a, b []AccessSource) bool {
 	return true
 }
 
-func compareBlocked(baseBlocked, headBlocked []string) BlockedComparison {
-	if len(baseBlocked) == 0 && len(headBlocked) == 0 {
-		return BlockedComparison{}
+func compareStringSlices(base, head []string) (introduced, preExisting, resolved []string) {
+	if len(base) == 0 && len(head) == 0 {
+		return nil, nil, nil
 	}
-	baseSet := make(map[string]bool, len(baseBlocked))
-	for _, b := range baseBlocked {
-		baseSet[b] = true
+	baseSet := make(map[string]bool, len(base))
+	for _, item := range base {
+		baseSet[item] = true
 	}
-	headSet := make(map[string]bool, len(headBlocked))
-	var introduced, preExisting, resolved []string
-	for _, b := range headBlocked {
-		headSet[b] = true
-		if baseSet[b] {
-			preExisting = append(preExisting, b)
+	headSet := make(map[string]bool, len(head))
+	for _, item := range head {
+		headSet[item] = true
+		if baseSet[item] {
+			preExisting = append(preExisting, item)
 		} else {
-			introduced = append(introduced, b)
+			introduced = append(introduced, item)
 		}
 	}
-	for _, b := range baseBlocked {
-		if !headSet[b] {
-			resolved = append(resolved, b)
+	for _, item := range base {
+		if !headSet[item] {
+			resolved = append(resolved, item)
 		}
 	}
+	return introduced, preExisting, resolved
+}
+
+func compareBlocked(baseBlocked, headBlocked []string) BlockedComparison {
+	introduced, preExisting, resolved := compareStringSlices(baseBlocked, headBlocked)
 	return BlockedComparison{
+		Introduced:  introduced,
+		PreExisting: preExisting,
+		Resolved:    resolved,
+	}
+}
+
+func compareWarnings(baseWarnings, headWarnings []string) WarningComparison {
+	introduced, preExisting, resolved := compareStringSlices(baseWarnings, headWarnings)
+	return WarningComparison{
 		Introduced:  introduced,
 		PreExisting: preExisting,
 		Resolved:    resolved,
@@ -591,6 +657,15 @@ func (c *PlanComparison) ToJSON() *JSONBaseComparison {
 		}
 	}
 
+	var warnings *WarningComparison
+	if len(c.Warnings.Introduced) > 0 || len(c.Warnings.PreExisting) > 0 || len(c.Warnings.Resolved) > 0 {
+		warnings = &WarningComparison{
+			Introduced:  nonNilSlice(c.Warnings.Introduced),
+			PreExisting: nonNilSlice(c.Warnings.PreExisting),
+			Resolved:    nonNilSlice(c.Warnings.Resolved),
+		}
+	}
+
 	return &JSONBaseComparison{
 		BaseConfig:   c.BaseConfig,
 		BaseReviewID: c.BasePlan.ReviewID(),
@@ -607,6 +682,7 @@ func (c *PlanComparison) ToJSON() *JSONBaseComparison {
 			PreExisting: normalizeEffectiveChanges(c.EffectiveAccess.PreExisting),
 			Notes:       nonNilSlice(c.EffectiveAccess.Notes),
 		},
+		Warnings: warnings,
 		Blocked: BlockedComparison{
 			Introduced:  nonNilSlice(c.Blocked.Introduced),
 			PreExisting: nonNilSlice(c.Blocked.PreExisting),
@@ -701,6 +777,9 @@ func RenderComparisonWithOptions(w io.Writer, comp *PlanComparison, opts RenderO
 	renderFindingGroup(w, "BLOCKED BY PROPOSED CONFIG", "x", ansiBoldRed, comp.Blocked.Introduced, "", c)
 	renderFindingGroup(w, "BLOCKED (PRE-EXISTING)", "x", ansiBoldRed, comp.Blocked.PreExisting, "", c)
 	renderFindingGroup(w, "BLOCKERS RESOLVED FROM BASE PLAN", "+", ansiGreen, comp.Blocked.Resolved, "", c)
+	renderFindingGroup(w, "WARNING (PROPOSED CONFIG)", "!", ansiYellow, comp.Warnings.Introduced, "", c)
+	renderFindingGroup(w, "WARNING (PRE-EXISTING)", "!", ansiYellow, comp.Warnings.PreExisting, "", c)
+	renderFindingGroup(w, "WARNINGS CLEARED FROM BASE PLAN", "+", ansiGreen, comp.Warnings.Resolved, "", c)
 	renderFindingGroup(w, "RENAMED RESOLVED FROM BASE PLAN", ">", ansiCyan, comp.BaseOnlyRenamed, "", c)
 	renderFindingGroup(w, "WAITING CLEARED FROM BASE PLAN", "~", ansiYellow, comp.BaseOnlyWaiting, "", c)
 	renderUndeclaredFindings(w, "UNDECLARED CLEARED FROM BASE PLAN", comp.BaseOnlyUndeclared, opts, "")
