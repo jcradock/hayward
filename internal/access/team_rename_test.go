@@ -368,7 +368,8 @@ func TestTeamRenameOrderingAndPreRenameWrites(t *testing.T) {
 			Members: []string{"ann"},
 		}
 		head.Teams["child"] = config.Team{Name: "Child", Parent: "platform", Depth: 2}
-		setRepoTeams(head, "app", map[string]string{"platform": "push"})
+		head.Teams["leaf"] = config.Team{Name: "Leaf", Parent: "child", Depth: 3, Members: []string{"ann"}}
+		setRepoTeams(head, "app", map[string]string{"platform": "push", "leaf": "pull"})
 
 		plan := Build(head, live)
 		if len(plan.Blocked) != 0 {
@@ -378,13 +379,13 @@ func TestTeamRenameOrderingAndPreRenameWrites(t *testing.T) {
 		if err := checkOwnerSafety(plan, live); err != nil {
 			t.Fatalf("checkOwnerSafety failed: %v (order: %v)", err, lines(plan))
 		}
-		wantOps := []Op{SetMemberRole, RemoveMember, UpdateTeam, CreateTeam}
+		wantOps := []Op{SetMemberRole, RemoveMember, UpdateTeam, CreateTeam, CreateTeam, SetTeamMember, SetTeamRepo}
 		var gotOps []Op
 		for _, c := range plan.Changes {
 			gotOps = append(gotOps, c.Op)
 		}
-		if !slices.Equal(gotOps, wantOps) {
-			t.Fatalf("ops = %v (%v), want %v", gotOps, lines(plan), wantOps)
+		if !slices.Equal(gotOps, wantOps) || plan.Changes[3].Team != "child" || plan.Changes[4].Team != "leaf" {
+			t.Fatalf("ops = %v (%v), want %v (child before leaf)", gotOps, lines(plan), wantOps)
 		}
 
 		var calls []string

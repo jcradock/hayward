@@ -11,7 +11,7 @@ import (
 
 func changeKey(c Change) string {
 	switch c.Op {
-	case UpdateTeam, DeleteTeam:
+	case CreateTeam, UpdateTeam, DeleteTeam:
 		return c.Op.String() + ":" + c.Team
 	case RemoveMember, ConvertMember:
 		return c.Op.String() + ":" + config.Key(c.User)
@@ -39,6 +39,7 @@ func (b *builder) requireChange(prereq, dependent int) {
 func (b *builder) linkDependencies() {
 	setTeamRepo := map[string]int{}
 	removeTeamRepo := map[string]int{}
+	createTeam := map[string]int{}
 	updateTeam := map[string]int{}
 	deleteTeam := map[string]int{}
 	convertMember := map[string]int{}
@@ -48,6 +49,8 @@ func (b *builder) linkDependencies() {
 
 	for i, c := range b.plan.Changes {
 		switch c.Op {
+		case CreateTeam:
+			createTeam[c.Team] = i
 		case SetTeamRepo:
 			setTeamRepo[c.Team+"\x00"+config.Key(c.Repo)] = i
 			if c.Removal {
@@ -321,6 +324,27 @@ func (b *builder) linkDependencies() {
 		}
 	}
 
+	if len(createTeam) > 0 {
+		for i, c := range b.plan.Changes {
+			switch c.Op {
+			case CreateTeam, UpdateTeam:
+				if parentIdx, ok := createTeam[c.Settings.Parent]; ok {
+					b.requireChange(parentIdx, i)
+				}
+			case Invite:
+				for _, slug := range c.Teams {
+					if idx, ok := createTeam[slug]; ok {
+						b.requireChange(idx, i)
+					}
+				}
+			case SetTeamMember, AddTeamRole, SetTeamRepo:
+				if idx, ok := createTeam[c.Team]; ok {
+					b.requireChange(idx, i)
+				}
+			}
+		}
+	}
+
 	if len(b.teamLive) > 0 {
 		keyToIdx := make(map[string]int, len(b.plan.Changes))
 		for i, c := range b.plan.Changes {
@@ -349,6 +373,7 @@ func (b *builder) linkDependencies() {
 			if !ok {
 				continue
 			}
+			hasPrereqs := len(b.plan.Changes[updIdx].requires) > 0
 			for i, c := range b.plan.Changes {
 				if i == updIdx {
 					continue
@@ -359,8 +384,10 @@ func (b *builder) linkDependencies() {
 				if !touches {
 					continue
 				}
-				if ck := changeKey(c); ck != "" && dependsOn(updIdx, ck, map[int]bool{}) {
-					continue
+				if hasPrereqs {
+					if ck := changeKey(c); ck != "" && dependsOn(updIdx, ck, map[int]bool{}) {
+						continue
+					}
 				}
 				b.requireChange(updIdx, i)
 			}
@@ -429,28 +456,64 @@ func (b *builder) orderChanges() {
 			dependents[j] = append(dependents[j], i)
 		}
 	}
-	done := make([]bool, len(changes))
-	ordered := make([]Change, 0, len(changes))
-	for len(ordered) < len(changes) {
-		next := -1
-		for i := range changes {
-			if !done[i] && inDegree[i] == 0 {
-				next = i
+	ready := make([]int, 0, len(changes))
+	for i := range changes {
+		if inDegree[i] == 0 {
+			ready = append(ready, i)
+		}
+	}
+	pushReady := func(v int) {
+		ready = append(ready, v)
+		for i := len(ready) - 1; i > 0; {
+			p := (i - 1) / 2
+			if ready[p] <= ready[i] {
 				break
 			}
+			ready[p], ready[i] = ready[i], ready[p]
+			i = p
 		}
-		if next < 0 {
-			for i := range changes {
-				if !done[i] {
-					b.blocked("cannot safely sequence changes for %s. Split the changes across separate applies", changes[i].Text)
-					return
+	}
+	popReady := func() int {
+		top := ready[0]
+		last := ready[len(ready)-1]
+		ready = ready[:len(ready)-1]
+		if len(ready) > 0 {
+			ready[0] = last
+			for i := 0; ; {
+				left := 2*i + 1
+				if left >= len(ready) {
+					break
 				}
+				smallest := left
+				if right := left + 1; right < len(ready) && ready[right] < ready[left] {
+					smallest = right
+				}
+				if ready[i] <= ready[smallest] {
+					break
+				}
+				ready[i], ready[smallest] = ready[smallest], ready[i]
+				i = smallest
 			}
 		}
-		done[next] = true
+		return top
+	}
+	ordered := make([]Change, 0, len(changes))
+	for len(ready) > 0 {
+		next := popReady()
 		ordered = append(ordered, changes[next])
 		for _, dep := range dependents[next] {
 			inDegree[dep]--
+			if inDegree[dep] == 0 {
+				pushReady(dep)
+			}
+		}
+	}
+	if len(ordered) < len(changes) {
+		for i := range changes {
+			if inDegree[i] > 0 {
+				b.blocked("cannot safely sequence changes for %s. Split the changes across separate applies", changes[i].Text)
+				return
+			}
 		}
 	}
 	b.plan.Changes = ordered

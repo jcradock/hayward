@@ -79,7 +79,11 @@ func Apply(ctx context.Context, client *github.Client, plan *Plan, live *github.
 	failedOps := map[string]string{}
 	recordFailure := func(c Change) {
 		if k := changeKey(c); k != "" {
-			failedOps[k] = changeLabel(c)
+			if c.Op == CreateTeam {
+				failedOps[k] = fmt.Sprintf("team %s was not created", c.Team)
+			} else {
+				failedOps[k] = changeLabel(c)
+			}
 		}
 		if c.Op == UpdateTeam && c.FromTeam != "" {
 			delete(a.teams, c.Team)
