@@ -13,15 +13,21 @@ import (
 )
 
 type PlanScope struct {
-	Members      config.Mode
-	Teams        config.Mode
-	Repositories config.Mode
-	OnlyInvites  bool
-	RepoModes    []RepoModeScope
+	Members         config.Mode
+	Teams           config.Mode
+	Repositories    config.Mode
+	OnlyInvites     bool
+	RepoModes       []RepoModeScope
+	TeamMemberModes []TeamMemberModeScope `json:",omitempty"`
 }
 
 type RepoModeScope struct {
 	Repo string      `json:"repo"`
+	Mode config.Mode `json:"mode"`
+}
+
+type TeamMemberModeScope struct {
+	Team string      `json:"team"`
 	Mode config.Mode `json:"mode"`
 }
 
@@ -61,6 +67,13 @@ func (b *builder) recordReviewTargets() {
 	for key, r := range b.head.Repos {
 		if r.Management != "" {
 			b.plan.Scope.RepoModes = append(b.plan.Scope.RepoModes, RepoModeScope{Repo: b.repo(key), Mode: r.Management})
+		}
+	}
+	if b.head.Management.Teams != config.Unmanaged {
+		for slug, t := range b.head.Teams {
+			if b.head.TeamMemberManagement(t) == config.Unmanaged {
+				b.plan.Scope.TeamMemberModes = append(b.plan.Scope.TeamMemberModes, TeamMemberModeScope{Team: slug, Mode: config.Unmanaged})
+			}
 		}
 	}
 	for _, c := range b.plan.Changes {
@@ -123,6 +136,12 @@ func (p *Plan) ReviewID() string {
 	slices.SortFunc(scope.RepoModes, func(a, b RepoModeScope) int {
 		return cmp.Or(strings.Compare(a.Repo, b.Repo), cmp.Compare(a.Mode, b.Mode))
 	})
+	if len(scope.TeamMemberModes) > 0 {
+		scope.TeamMemberModes = slices.Clone(scope.TeamMemberModes)
+		slices.SortFunc(scope.TeamMemberModes, func(a, b TeamMemberModeScope) int {
+			return cmp.Or(strings.Compare(a.Team, b.Team), cmp.Compare(a.Mode, b.Mode))
+		})
+	}
 	renames := slices.Clone(p.renames)
 	slices.SortFunc(renames, func(a, b renameRecord) int {
 		return cmp.Or(strings.Compare(a.Kind, b.Kind), strings.Compare(a.From, b.From), strings.Compare(a.To, b.To))

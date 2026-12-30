@@ -343,6 +343,9 @@ func userDeclaredInConfig(head *config.Org, uk string, memberID int64) bool {
 	}
 	matches := func(l string) bool { return config.Key(l) == uk }
 	for _, team := range head.Teams {
+		if head.TeamMemberManagement(team) == config.Unmanaged {
+			continue
+		}
 		if slices.ContainsFunc(team.Members, matches) || slices.ContainsFunc(team.Maintainers, matches) {
 			return true
 		}

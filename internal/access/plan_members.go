@@ -184,7 +184,11 @@ func (b *builder) members() {
 		}
 		var teams, missingTeams, renamingTeams []string
 		for _, slug := range slices.Sorted(maps.Keys(b.head.Teams)) {
-			if !slices.ContainsFunc(slices.Concat(b.head.Teams[slug].Members, b.head.Teams[slug].Maintainers), func(login string) bool { return b.user(login) == key }) {
+			team := b.head.Teams[slug]
+			if b.head.TeamMemberManagement(team) == config.Unmanaged {
+				continue
+			}
+			if !slices.ContainsFunc(slices.Concat(team.Members, team.Maintainers), func(login string) bool { return b.user(login) == key }) {
 				continue
 			}
 			if b.blockedTeams[slug] {
