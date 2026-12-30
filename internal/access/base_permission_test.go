@@ -279,6 +279,78 @@ func TestBasePermissionEffectiveAccess(t *testing.T) {
 	})
 }
 
+func TestBasePermissionComparisonCompactRows(t *testing.T) {
+	live := baseEffectiveLive()
+	delete(live.Members, "lee")
+	delete(live.Members, "sam")
+	live.DefaultRepoPermission = "admin"
+	for i := range 20 {
+		name := strings.Join([]string{"repo", string(rune('a' + i))}, "-")
+		live.Repos[name] = &github.Repo{ID: int64(500 + i), Name: name, Direct: map[string]github.DirectAccess{}}
+	}
+	baseMembers := map[string]config.Member{"alice": {Login: "alice", Admin: true}}
+	headMembers := map[string]config.Member{"alice": {Login: "alice", Admin: true}}
+	for i := range 14 {
+		login := strings.Join([]string{"user", string(rune('a' + i))}, "-")
+		live.UserIDs[login] = int64(100 + i)
+		if i < 12 {
+			baseMembers[login] = config.Member{Login: login}
+		}
+		headMembers[login] = config.Member{Login: login}
+	}
+	live.Repos["repo-a"].Direct["user-a"] = github.DirectAccess{Login: "user-a", ID: 100, Permission: "admin"}
+
+	baseOrg := &config.Org{
+		Name:       "acme",
+		Management: config.Management{Members: config.Authoritative, Teams: config.Authoritative, Repositories: config.Unmanaged},
+		Members:    baseMembers,
+		Teams:      map[string]config.Team{"ops": {Name: "Ops"}},
+	}
+	headOrg := &config.Org{
+		Name:       "acme",
+		Management: config.Management{Members: config.Authoritative, Teams: config.Authoritative, Repositories: config.Unmanaged},
+		Members:    headMembers,
+		Teams:      map[string]config.Team{"ops": {Name: "Ops", Members: []string{"user-a"}}},
+	}
+	live.Teams["ops"] = &github.Team{
+		ID: 10, Slug: "ops", Name: "Ops", Closed: true, Notifications: "notifications_enabled",
+		Members: map[string]github.TeamMember{},
+		Repos:   map[string]string{"repo-b": "admin"},
+	}
+
+	basePlan := Build(baseOrg, live)
+	headPlan := Build(headOrg, live)
+	comp := ComparePlans("base.yaml", basePlan, headPlan)
+	ea := comp.EffectiveAccess
+	if ea.Summary.Introduced != 41 || ea.Summary.Changed != 18 || ea.Summary.Cancelled != 0 || ea.Summary.PreExisting != 220 || ea.Summary.AdminExposures != 59 {
+		t.Fatalf("unexpected weighted comparison summary: %+v", ea.Summary)
+	}
+	if len(ea.Changed) != 1 || ea.Changed[0].Before.RepoCount != 19 || ea.Changed[0].After.RepoCount != 18 ||
+		!slices.Equal(ea.Changed[0].Before.ExcludedRepos, []string{"repo-a"}) ||
+		!slices.Equal(ea.Changed[0].After.ExcludedRepos, []string{"repo-a", "repo-b"}) {
+		t.Fatalf("unexpected changed compact row: %+v", ea.Changed)
+	}
+
+	jsonComp := comp.ToJSON()
+	if jsonComp.EffectiveAccess.Summary != ea.Summary || len(jsonComp.EffectiveAccess.Changed) != 1 {
+		t.Fatalf("unexpected JSON comparison: %+v", jsonComp.EffectiveAccess)
+	}
+
+	var out strings.Builder
+	RenderComparisonWithOptions(&out, comp, RenderOptions{All: true})
+	for _, want := range []string{
+		"Organisation base permission: admin (active members)",
+		"EFFECTIVE ACCESS (PROPOSED CONFIG) (3 people, 20 repositories; 59 pending admin paths)",
+		"user-a: pending admin on 18 other organisation repositories via org base permission [pending admin path]",
+		"user-m: pending admin on 20 organisation repositories via org base permission [pending admin path]",
+		"EFFECTIVE ACCESS (PRE-EXISTING DRIFT) (11 people, 20 repositories; 220 pending admin paths)",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("comparison text missing %q:\n%s", want, out.String())
+		}
+	}
+}
+
 func TestBasePermissionReviewBinding(t *testing.T) {
 	head, live := declared(), matching()
 	delete(live.Teams["core"].Members, "ann")

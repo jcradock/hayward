@@ -20,33 +20,35 @@ type JSONOptions struct {
 	EnforceOffboarding bool
 	Limits             Limits
 	ExpectedReviewID   string
+	Comparison         *PlanComparison
 }
 
 // JSONReport is the stable machine-readable output for preview and apply runs.
 type JSONReport struct {
-	SchemaVersion         int               `json:"schema_version"`
-	Mode                  string            `json:"mode"`
-	Organization          string            `json:"organization"`
-	DefaultRepoPermission string            `json:"default_repository_permission,omitempty"`
-	ReviewID              string            `json:"review_id"`
-	ExpectedReviewID      string            `json:"expected_review_id,omitempty"`
-	OK                    bool              `json:"ok"`
-	Error                 string            `json:"error,omitempty"`
-	DryRun                bool              `json:"dry_run"`
-	Strict                bool              `json:"strict"`
-	OnlyInvites           bool              `json:"only_invites"`
-	Verify                bool              `json:"verify"`
-	EnforceOffboarding    bool              `json:"enforce_offboarding,omitempty"`
-	Limits                JSONLimits        `json:"limits"`
-	Summary               JSONSummary       `json:"summary"`
-	Changes               []JSONChange      `json:"changes"`
-	EffectiveAccess       EffectiveAccess   `json:"effective_access"`
-	Blocked               []string          `json:"blocked"`
-	Renamed               []string          `json:"renamed"`
-	Waiting               []string          `json:"waiting"`
-	Undeclared            []JSONFinding     `json:"undeclared"`
-	Apply                 *JSONApply        `json:"apply,omitempty"`
-	Verification          *JSONVerification `json:"verification,omitempty"`
+	SchemaVersion         int                 `json:"schema_version"`
+	Mode                  string              `json:"mode"`
+	Organization          string              `json:"organization"`
+	DefaultRepoPermission string              `json:"default_repository_permission,omitempty"`
+	ReviewID              string              `json:"review_id"`
+	ExpectedReviewID      string              `json:"expected_review_id,omitempty"`
+	OK                    bool                `json:"ok"`
+	Error                 string              `json:"error,omitempty"`
+	DryRun                bool                `json:"dry_run"`
+	Strict                bool                `json:"strict"`
+	OnlyInvites           bool                `json:"only_invites"`
+	Verify                bool                `json:"verify"`
+	EnforceOffboarding    bool                `json:"enforce_offboarding,omitempty"`
+	Limits                JSONLimits          `json:"limits"`
+	Summary               JSONSummary         `json:"summary"`
+	Changes               []JSONChange        `json:"changes"`
+	EffectiveAccess       EffectiveAccess     `json:"effective_access"`
+	Blocked               []string            `json:"blocked"`
+	Renamed               []string            `json:"renamed"`
+	Waiting               []string            `json:"waiting"`
+	Undeclared            []JSONFinding       `json:"undeclared"`
+	BaseComparison        *JSONBaseComparison `json:"base_comparison,omitempty"`
+	Apply                 *JSONApply          `json:"apply,omitempty"`
+	Verification          *JSONVerification   `json:"verification,omitempty"`
 }
 
 // JSONLimits records configured limits and whether the plan exceeds them.
@@ -77,17 +79,18 @@ type JSONSummary struct {
 
 // JSONChange describes a single planned change in JSON output.
 type JSONChange struct {
-	Op         string     `json:"op"`
-	Kind       ChangeKind `json:"kind"`
-	Removal    bool       `json:"removal"`
-	Risky      bool       `json:"risky"`
-	RiskReason string     `json:"risk_reason,omitempty"`
-	Text       string     `json:"text"`
-	Team       string     `json:"team,omitempty"`
-	User       string     `json:"user,omitempty"`
-	Repo       string     `json:"repo,omitempty"`
-	Permission string     `json:"permission,omitempty"`
-	Teams      []string   `json:"teams,omitempty"`
+	Op         string       `json:"op"`
+	Kind       ChangeKind   `json:"kind"`
+	Origin     ChangeOrigin `json:"origin,omitempty"`
+	Removal    bool         `json:"removal"`
+	Risky      bool         `json:"risky"`
+	RiskReason string       `json:"risk_reason,omitempty"`
+	Text       string       `json:"text"`
+	Team       string       `json:"team,omitempty"`
+	User       string       `json:"user,omitempty"`
+	Repo       string       `json:"repo,omitempty"`
+	Permission string       `json:"permission,omitempty"`
+	Teams      []string     `json:"teams,omitempty"`
 }
 
 // JSONFinding describes a single undeclared access finding.
@@ -139,25 +142,12 @@ func BuildJSONReport(plan *Plan, opts JSONOptions, apply *JSONApply, runErr erro
 	}
 
 	changes := make([]JSONChange, 0, len(plan.Changes))
-	for _, change := range plan.Changes {
-		cl := Classify(change)
-		var teams []string
-		if len(change.Teams) > 0 {
-			teams = append([]string(nil), change.Teams...)
+	for i, change := range plan.Changes {
+		var origin ChangeOrigin
+		if opts.Comparison != nil && i < len(opts.Comparison.Origins) {
+			origin = opts.Comparison.Origins[i]
 		}
-		changes = append(changes, JSONChange{
-			Op:         change.Op.String(),
-			Kind:       cl.Kind,
-			Removal:    change.Removal,
-			Risky:      cl.Risky,
-			RiskReason: cl.RiskReason,
-			Text:       change.Text,
-			Team:       change.Team,
-			User:       change.User,
-			Repo:       change.Repo,
-			Permission: change.Permission,
-			Teams:      teams,
-		})
+		changes = append(changes, toJSONChange(change, origin))
 	}
 
 	blocked := make([]string, len(plan.Blocked))
@@ -218,16 +208,39 @@ func BuildJSONReport(plan *Plan, opts JSONOptions, apply *JSONApply, runErr erro
 			Changes: effectiveChanges,
 			Notes:   nonNilSlice(plan.EffectiveAccess.Notes),
 		},
-		Blocked:    blocked,
-		Renamed:    renamed,
-		Waiting:    waiting,
-		Undeclared: undeclared,
-		Apply:      apply,
+		Blocked:        blocked,
+		Renamed:        renamed,
+		Waiting:        waiting,
+		Undeclared:     undeclared,
+		BaseComparison: opts.Comparison.ToJSON(),
+		Apply:          apply,
 	}
 	if runErr != nil {
 		report.Error = runErr.Error()
 	}
 	return report
+}
+
+func toJSONChange(change Change, origin ChangeOrigin) JSONChange {
+	cl := Classify(change)
+	var teams []string
+	if len(change.Teams) > 0 {
+		teams = append([]string(nil), change.Teams...)
+	}
+	return JSONChange{
+		Op:         change.Op.String(),
+		Kind:       cl.Kind,
+		Origin:     origin,
+		Removal:    change.Removal,
+		Risky:      cl.Risky,
+		RiskReason: cl.RiskReason,
+		Text:       change.Text,
+		Team:       change.Team,
+		User:       change.User,
+		Repo:       change.Repo,
+		Permission: change.Permission,
+		Teams:      teams,
+	}
 }
 
 func nonNilSlice[T any](in []T) []T {

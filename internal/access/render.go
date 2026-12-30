@@ -148,13 +148,17 @@ func (p *Plan) RenderWithOptions(w io.Writer, opts RenderOptions) {
 }
 
 func renderChanges(w io.Writer, title string, changes []Change, summary Summary, indent string, c bool) {
+	renderChangesWithDetail(w, title, changes, summary, indent, c, nil)
+}
+
+func renderChangesWithDetail(w io.Writer, title string, changes []Change, summary Summary, indent string, c bool, detail func(int) string) {
 	header := fmt.Sprintf("%s (%d: +%d add, ~%d modify, -%d remove", title, summary.TotalChanges, summary.Additions, summary.Modifications, summary.Removals)
 	if summary.Risky > 0 {
 		header += fmt.Sprintf("; %d risky", summary.Risky)
 	}
 	header += ")"
 	fmt.Fprintf(w, "\n%s%s\n", indent, paint(c, ansiBold, header))
-	for _, change := range changes {
+	for i, change := range changes {
 		cl := classifyPreview(change)
 		sign, code := "+", ansiGreen
 		switch cl.Kind {
@@ -169,46 +173,54 @@ func renderChanges(w io.Writer, title string, changes []Change, summary Summary,
 			line += " " + paint(c, ansiBoldRed, tag)
 		}
 		fmt.Fprintln(w, line)
+		if detail != nil {
+			if extra := detail(i); extra != "" {
+				fmt.Fprintf(w, "%s      %s\n", indent, paint(c, ansiDim, extra))
+			}
+		}
+	}
+}
+
+func renderFindingGroup(w io.Writer, title, sign, code string, lines []string, indent string, c bool) {
+	if len(lines) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "\n%s%s\n", indent, paint(c, ansiBold, fmt.Sprintf("%s (%d)", title, len(lines))))
+	for _, line := range lines {
+		fmt.Fprintf(w, "%s  %s %s\n", indent, paint(c, code, sign), line)
+	}
+}
+
+func renderUndeclaredFindings(w io.Writer, title string, findings []Finding, opts RenderOptions, indent string) {
+	if len(findings) == 0 {
+		return
+	}
+	c := opts.Color
+	fmt.Fprintf(w, "\n%s%s\n", indent, paint(c, ansiBold, fmt.Sprintf("%s (%d)", title, len(findings))))
+	for start := 0; start < len(findings); {
+		end := start
+		for end < len(findings) && findings[end].Kind == findings[start].Kind {
+			end++
+		}
+		fmt.Fprintf(w, "%s  %s %d %s\n", indent, paint(c, ansiMagenta, "!"), end-start, findings[start].Kind)
+		if opts.All {
+			for _, finding := range findings[start:end] {
+				fmt.Fprintf(w, "%s      %s\n", indent, finding.Text)
+			}
+		}
+		start = end
+	}
+	if !opts.All {
+		fmt.Fprintf(w, "%s  %s\n", indent, paint(c, ansiDim, "Run with --all to list them."))
 	}
 }
 
 func renderPlanFindings(w io.Writer, p *Plan, opts RenderOptions, indent string) {
 	c := opts.Color
-	for _, group := range []struct {
-		title, sign, code string
-		lines             []string
-	}{
-		{"BLOCKED", "x", ansiBoldRed, p.Blocked},
-		{"RENAMED", ">", ansiCyan, p.Renamed},
-		{"WAITING", "~", ansiYellow, p.Waiting},
-	} {
-		if len(group.lines) > 0 {
-			fmt.Fprintf(w, "\n%s%s\n", indent, paint(c, ansiBold, fmt.Sprintf("%s (%d)", group.title, len(group.lines))))
-			for _, line := range group.lines {
-				fmt.Fprintf(w, "%s  %s %s\n", indent, paint(c, group.code, group.sign), line)
-			}
-		}
-	}
-
-	if len(p.Undeclared) > 0 {
-		fmt.Fprintf(w, "\n%s%s\n", indent, paint(c, ansiBold, fmt.Sprintf("UNDECLARED (%d)", len(p.Undeclared))))
-		for start := 0; start < len(p.Undeclared); {
-			end := start
-			for end < len(p.Undeclared) && p.Undeclared[end].Kind == p.Undeclared[start].Kind {
-				end++
-			}
-			fmt.Fprintf(w, "%s  %s %d %s\n", indent, paint(c, ansiMagenta, "!"), end-start, p.Undeclared[start].Kind)
-			if opts.All {
-				for _, finding := range p.Undeclared[start:end] {
-					fmt.Fprintf(w, "%s      %s\n", indent, finding.Text)
-				}
-			}
-			start = end
-		}
-		if !opts.All {
-			fmt.Fprintf(w, "%s  %s\n", indent, paint(c, ansiDim, "Run with --all to list them."))
-		}
-	}
+	renderFindingGroup(w, "BLOCKED", "x", ansiBoldRed, p.Blocked, indent, c)
+	renderFindingGroup(w, "RENAMED", ">", ansiCyan, p.Renamed, indent, c)
+	renderFindingGroup(w, "WAITING", "~", ansiYellow, p.Waiting, indent, c)
+	renderUndeclaredFindings(w, "UNDECLARED", p.Undeclared, opts, indent)
 }
 
 const (
@@ -260,7 +272,7 @@ func groupEffectiveChanges(changes []EffectiveAccessChange) []effectiveAccessGro
 				AfterSource:           afterSrc,
 				Uncertainties:         unc,
 				BaselineRepos:         ch.RepoCount,
-				HasNamedRepos:         namedByUser[ch.User],
+				HasNamedRepos:         namedByUser[ch.User] || len(ch.ExcludedRepos) > 0,
 			})
 			continue
 		}
@@ -332,19 +344,25 @@ func renderEffectiveAccess(w io.Writer, ea EffectiveAccess, opts RenderOptions) 
 	if len(ea.Changes) == 0 && len(ea.Notes) == 0 {
 		return
 	}
+	renderEffectiveAccessChanges(w, "EFFECTIVE ACCESS", ea.Summary, ea.Changes, opts)
+	for _, note := range ea.Notes {
+		fmt.Fprintf(w, "  %s %s\n", paint(opts.Color, ansiDim, "Note:"), paint(opts.Color, ansiDim, note))
+	}
+}
+
+func renderEffectiveAccessChanges(w io.Writer, title string, s EffectiveAccessSummary, changes []EffectiveAccessChange, opts RenderOptions) {
 	c := opts.Color
-	s := ea.Summary
-	header := "EFFECTIVE ACCESS"
+	header := title
 	if s.Total > 0 {
 		detail := fmt.Sprintf("%s, %s", plural(s.People, "person", "people"), plural(s.Repositories, "repository", "repositories"))
 		if adminParts := adminExposureParts(s); len(adminParts) > 0 {
 			detail += "; " + strings.Join(adminParts, ", ")
 		}
-		header = fmt.Sprintf("EFFECTIVE ACCESS (%s)", detail)
+		header = fmt.Sprintf("%s (%s)", title, detail)
 	}
 	fmt.Fprintf(w, "\n%s\n", paint(c, ansiBold, header))
 
-	groups := groupEffectiveChanges(ea.Changes)
+	groups := groupEffectiveChanges(changes)
 	limit := len(groups)
 	truncatedGroups := false
 	if !opts.All && limit > maxCompactEffectiveGroups {
@@ -363,9 +381,6 @@ func renderEffectiveAccess(w io.Writer, ea EffectiveAccess, opts RenderOptions) 
 	}
 	if truncatedGroups || truncatedRepos {
 		fmt.Fprintf(w, "  %s\n", paint(c, ansiDim, "Run with --all to list all affected people and repositories."))
-	}
-	for _, note := range ea.Notes {
-		fmt.Fprintf(w, "  %s %s\n", paint(c, ansiDim, "Note:"), paint(c, ansiDim, note))
 	}
 }
 
@@ -523,8 +538,7 @@ func effectiveTag(g effectiveAccessGroup) (string, string) {
 	return "", ""
 }
 
-func renderSummary(w io.Writer, s Summary, ea EffectiveAccessSummary, color bool) {
-	fmt.Fprintf(w, "\n%s\n", paint(color, ansiBold, "SUMMARY"))
+func formatChangeBreakdown(s Summary, color bool) string {
 	parts := []string{
 		paint(color, ansiGreen, plural(s.Additions, "addition", "additions")),
 		paint(color, ansiYellow, plural(s.Modifications, "modification", "modifications")),
@@ -534,8 +548,16 @@ func renderSummary(w io.Writer, s Summary, ea EffectiveAccessSummary, color bool
 	if s.Risky > 0 {
 		breakdown += "; " + paint(color, ansiBoldRed, fmt.Sprintf("%d risky", s.Risky))
 	}
-	fmt.Fprintf(w, "  Changes: %d total (%s)\n", s.TotalChanges, breakdown)
+	return breakdown
+}
 
+func renderSummary(w io.Writer, s Summary, ea EffectiveAccessSummary, color bool) {
+	fmt.Fprintf(w, "\n%s\n", paint(color, ansiBold, "SUMMARY"))
+	fmt.Fprintf(w, "  Changes: %d total (%s)\n", s.TotalChanges, formatChangeBreakdown(s, color))
+	renderSummaryTail(w, s, ea, nil, color)
+}
+
+func renderSummaryTail(w io.Writer, s Summary, ea EffectiveAccessSummary, extraOther []string, color bool) {
 	if ea.Total > 0 {
 		eaLine := fmt.Sprintf("%s, %s", plural(ea.People, "person", "people"), plural(ea.Repositories, "repository", "repositories"))
 		if adminParts := adminExposureParts(ea); len(adminParts) > 0 {
@@ -548,6 +570,7 @@ func renderSummary(w io.Writer, s Summary, ea EffectiveAccessSummary, color bool
 	if s.Blocked > 0 {
 		other = append(other, paint(color, ansiBoldRed, fmt.Sprintf("%d blocked", s.Blocked)))
 	}
+	other = append(other, extraOther...)
 	if s.Renamed > 0 {
 		other = append(other, paint(color, ansiCyan, fmt.Sprintf("%d renamed", s.Renamed)))
 	}
