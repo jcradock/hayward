@@ -129,7 +129,7 @@ hayward audit --user lee --json
 - `base_comparison` (present only for `hayward plan --base-config <path>`): additive comparison of the proposed configuration plan against the base configuration plan evaluated on the same live snapshot:
   - `base_config`: the `--base-config` path.
   - `base_review_id`: semantic `review_id` of the base configuration's plan.
-  - `summary`: `introduced`, `changed`, `cancelled`, `pre_existing`, `risky` (risky operations among introduced and changed entries), `blocked_introduced`, `blocked_pre_existing`, `blocked_resolved`.
+  - `summary`: `base_in_sync`, `introduced`, `changed`, `cancelled`, `pre_existing`, `risky` (risky operations among introduced and changed entries), `blocked_introduced`, `blocked_pre_existing`, `blocked_resolved`.
   - `introduced`, `cancelled`, `pre_existing`: lists of `JSONChange` entries.
   - `changed`: list of `{before, after, details?}` objects where an operation on the same target changed between the base and proposed plans (`details` lists changed team settings when the rendered operation text is unchanged).
   - `effective_access`: `{summary, introduced, changed, cancelled, pre_existing, notes}` partitioning projected effective-access changes against the base plan (`summary.admin_exposures` and `summary.possible_admin_paths` count exposures introduced or changed by the proposed configuration).

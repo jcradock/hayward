@@ -53,29 +53,33 @@ type BlockedComparison struct {
 }
 
 type ComparisonSummary struct {
-	Introduced         int `json:"introduced"`
-	Changed            int `json:"changed"`
-	Cancelled          int `json:"cancelled"`
-	PreExisting        int `json:"pre_existing"`
-	Risky              int `json:"risky"`
-	BlockedIntroduced  int `json:"blocked_introduced"`
-	BlockedPreExisting int `json:"blocked_pre_existing"`
-	BlockedResolved    int `json:"blocked_resolved"`
+	BaseInSync         bool `json:"base_in_sync"`
+	Introduced         int  `json:"introduced"`
+	Changed            int  `json:"changed"`
+	Cancelled          int  `json:"cancelled"`
+	PreExisting        int  `json:"pre_existing"`
+	Risky              int  `json:"risky"`
+	BlockedIntroduced  int  `json:"blocked_introduced"`
+	BlockedPreExisting int  `json:"blocked_pre_existing"`
+	BlockedResolved    int  `json:"blocked_resolved"`
 }
 
 type PlanComparison struct {
-	BaseConfig      string
-	BasePlan        *Plan
-	HeadPlan        *Plan
-	Introduced      []Change
-	Changed         []ChangedOperation
-	Cancelled       []Change
-	PreExisting     []Change
-	EffectiveAccess EffectiveAccessComparison
-	Blocked         BlockedComparison
-	Summary         ComparisonSummary
-	Origins         []ChangeOrigin
-	changedByHead   map[int]ChangedOperation
+	BaseConfig         string
+	BasePlan           *Plan
+	HeadPlan           *Plan
+	Introduced         []Change
+	Changed            []ChangedOperation
+	Cancelled          []Change
+	PreExisting        []Change
+	EffectiveAccess    EffectiveAccessComparison
+	Blocked            BlockedComparison
+	BaseOnlyRenamed    []string
+	BaseOnlyWaiting    []string
+	BaseOnlyUndeclared []Finding
+	Summary            ComparisonSummary
+	Origins            []ChangeOrigin
+	changedByHead      map[int]ChangedOperation
 }
 
 type JSONChangedOperation struct {
@@ -147,6 +151,9 @@ func ComparePlans(baseConfig string, basePlan, headPlan *Plan) *PlanComparison {
 
 	comp.EffectiveAccess = compareEffectiveAccess(basePlan.EffectiveAccess, headPlan.EffectiveAccess)
 	comp.Blocked = compareBlocked(basePlan.Blocked, headPlan.Blocked)
+	comp.BaseOnlyRenamed = diffStrings(basePlan.Renamed, headPlan.Renamed)
+	comp.BaseOnlyWaiting = diffStrings(basePlan.Waiting, headPlan.Waiting)
+	comp.BaseOnlyUndeclared = diffFindings(basePlan.Undeclared, headPlan.Undeclared)
 
 	risky := 0
 	for _, c := range comp.Introduced {
@@ -160,6 +167,7 @@ func ComparePlans(baseConfig string, basePlan, headPlan *Plan) *PlanComparison {
 		}
 	}
 	comp.Summary = ComparisonSummary{
+		BaseInSync:         basePlan.Summarize().InSync,
 		Introduced:         len(comp.Introduced),
 		Changed:            len(comp.Changed),
 		Cancelled:          len(comp.Cancelled),
@@ -170,6 +178,40 @@ func ComparePlans(baseConfig string, basePlan, headPlan *Plan) *PlanComparison {
 		BlockedResolved:    len(comp.Blocked.Resolved),
 	}
 	return comp
+}
+
+func diffStrings(base, head []string) []string {
+	if len(base) == 0 {
+		return nil
+	}
+	headSet := make(map[string]bool, len(head))
+	for _, item := range head {
+		headSet[item] = true
+	}
+	var only []string
+	for _, item := range base {
+		if !headSet[item] {
+			only = append(only, item)
+		}
+	}
+	return only
+}
+
+func diffFindings(base, head []Finding) []Finding {
+	if len(base) == 0 {
+		return nil
+	}
+	headSet := make(map[Finding]bool, len(head))
+	for _, item := range head {
+		headSet[item] = true
+	}
+	var only []Finding
+	for _, item := range base {
+		if !headSet[item] {
+			only = append(only, item)
+		}
+	}
+	return only
 }
 
 func changeTargetKey(c Change) string {
@@ -467,11 +509,11 @@ func RenderComparisonWithOptions(w io.Writer, comp *PlanComparison, opts RenderO
 	c := opts.Color
 	head := comp.HeadPlan
 	headSummary := head.summarize(classifyPreview)
+	baseSummary := comp.BasePlan.summarize(classifyPreview)
 
 	fmt.Fprintf(w, "%s %s\n", paint(c, ansiBold, head.Org), paint(c, ansiDim, fmt.Sprintf("(comparing against %s)", comp.BaseConfig)))
 
-	hasProposedDelta := len(comp.Introduced) > 0 || len(comp.Changed) > 0 || len(comp.Cancelled) > 0 || len(comp.Blocked.Resolved) > 0
-	if headSummary.InSync && !hasProposedDelta {
+	if headSummary.InSync && baseSummary.InSync {
 		fmt.Fprintf(w, "\n%s\n", paint(c, ansiGreen, "GitHub matches both the base and proposed configurations."))
 		return
 	}
@@ -485,22 +527,32 @@ func RenderComparisonWithOptions(w io.Writer, comp *PlanComparison, opts RenderO
 		}
 	}
 
+	hasBaseOnlyFindings := len(comp.BaseOnlyRenamed) > 0 || len(comp.BaseOnlyWaiting) > 0 || len(comp.BaseOnlyUndeclared) > 0
 	if len(proposed) > 0 {
-		renderProposedChanges(w, proposed, proposedIndices, comp.changedByHead, c)
-	} else if len(comp.Cancelled) == 0 && len(comp.Blocked.Introduced) == 0 && len(comp.Blocked.Resolved) == 0 {
+		renderChangesWithDetail(w, "PROPOSED CONFIG CHANGES", proposed, summarizeChanges(proposed, classifyPreview), "", c, func(i int) string {
+			changed, ok := comp.changedByHead[proposedIndices[i]]
+			if !ok {
+				return ""
+			}
+			if changed.Before.Text != changed.After.Text || len(changed.Details) == 0 {
+				return fmt.Sprintf("replaces base plan: %s", changed.Before.Text)
+			}
+			return fmt.Sprintf("base plan differed: %s", strings.Join(changed.Details, ", "))
+		})
+	} else if len(comp.Cancelled) == 0 && len(comp.Blocked.Introduced) == 0 && len(comp.Blocked.Resolved) == 0 && !hasBaseOnlyFindings {
 		fmt.Fprintf(w, "\n%s\n", paint(c, ansiDim, "No changes introduced by the proposed configuration."))
 	}
 
 	if len(comp.Cancelled) > 0 {
-		fmt.Fprintf(w, "\n%s\n", paint(c, ansiBold, fmt.Sprintf("CANCELLED FROM BASE PLAN (%d)", len(comp.Cancelled))))
-		for _, ch := range comp.Cancelled {
-			fmt.Fprintf(w, "  %s %s\n", paint(c, ansiCyan, "~"), ch.Text)
+		cancelled := make([]string, len(comp.Cancelled))
+		for i, ch := range comp.Cancelled {
+			cancelled[i] = ch.Text
 		}
+		renderFindingGroup(w, "CANCELLED FROM BASE PLAN", "~", ansiCyan, cancelled, "", c)
 	}
 
 	if len(comp.PreExisting) > 0 {
-		preSummary := summarizeChanges(comp.PreExisting, classifyPreview)
-		renderChanges(w, "PRE-EXISTING DRIFT", comp.PreExisting, preSummary, "", c)
+		renderChanges(w, "PRE-EXISTING DRIFT", comp.PreExisting, summarizeChanges(comp.PreExisting, classifyPreview), "", c)
 	}
 
 	if headSummary.TotalChanges > 0 {
@@ -511,7 +563,12 @@ func RenderComparisonWithOptions(w io.Writer, comp *PlanComparison, opts RenderO
 	}
 
 	renderComparisonEffectiveAccess(w, comp, opts)
-	renderComparisonBlocked(w, comp.Blocked, c)
+	renderFindingGroup(w, "BLOCKED BY PROPOSED CONFIG", "x", ansiBoldRed, comp.Blocked.Introduced, "", c)
+	renderFindingGroup(w, "BLOCKED (PRE-EXISTING)", "x", ansiBoldRed, comp.Blocked.PreExisting, "", c)
+	renderFindingGroup(w, "BLOCKERS RESOLVED FROM BASE PLAN", "+", ansiGreen, comp.Blocked.Resolved, "", c)
+	renderFindingGroup(w, "RENAMED RESOLVED FROM BASE PLAN", ">", ansiCyan, comp.BaseOnlyRenamed, "", c)
+	renderFindingGroup(w, "WAITING CLEARED FROM BASE PLAN", "~", ansiYellow, comp.BaseOnlyWaiting, "", c)
+	renderUndeclaredFindings(w, "UNDECLARED CLEARED FROM BASE PLAN", comp.BaseOnlyUndeclared, opts, "")
 	renderPlanFindings(w, &Plan{Renamed: head.Renamed, Waiting: head.Waiting, Undeclared: head.Undeclared}, opts, "")
 
 	if headSummary.InSync {
@@ -524,41 +581,6 @@ func RenderComparisonWithOptions(w io.Writer, comp *PlanComparison, opts RenderO
 func summarizeChanges(changes []Change, classify func(Change) Classification) Summary {
 	p := &Plan{Changes: changes}
 	return p.summarize(classify)
-}
-
-func renderProposedChanges(w io.Writer, changes []Change, headIndices []int, changedByHead map[int]ChangedOperation, c bool) {
-	summary := summarizeChanges(changes, classifyPreview)
-	header := fmt.Sprintf("PROPOSED CONFIG CHANGES (%d: +%d add, ~%d modify, -%d remove", summary.TotalChanges, summary.Additions, summary.Modifications, summary.Removals)
-	if summary.Risky > 0 {
-		header += fmt.Sprintf("; %d risky", summary.Risky)
-	}
-	header += ")"
-	fmt.Fprintf(w, "\n%s\n", paint(c, ansiBold, header))
-	for i, change := range changes {
-		cl := classifyPreview(change)
-		sign, code := "+", ansiGreen
-		switch cl.Kind {
-		case KindModification:
-			sign, code = "~", ansiYellow
-		case KindRemoval:
-			sign, code = "-", ansiRed
-		}
-		line := fmt.Sprintf("  %s %s", paint(c, code, sign), change.Text)
-		if cl.Risky {
-			tag := fmt.Sprintf("[risky: %s]", cl.RiskReason)
-			line += " " + paint(c, ansiBoldRed, tag)
-		}
-		fmt.Fprintln(w, line)
-		if changed, ok := changedByHead[headIndices[i]]; ok {
-			var detail string
-			if changed.Before.Text != changed.After.Text || len(changed.Details) == 0 {
-				detail = fmt.Sprintf("replaces base plan: %s", changed.Before.Text)
-			} else {
-				detail = fmt.Sprintf("base plan differed: %s", strings.Join(changed.Details, ", "))
-			}
-			fmt.Fprintf(w, "      %s\n", paint(c, ansiDim, detail))
-		}
-	}
 }
 
 func renderComparisonEffectiveAccess(w io.Writer, comp *PlanComparison, opts RenderOptions) {
@@ -578,17 +600,18 @@ func renderComparisonEffectiveAccess(w io.Writer, comp *PlanComparison, opts Ren
 	}
 
 	renderedAny := false
-	if len(proposed) > 0 {
-		renderEffectiveAccessBlock(w, "EFFECTIVE ACCESS (PROPOSED CONFIG)", proposed, opts)
-		renderedAny = true
-	}
-	if len(ea.Cancelled) > 0 {
-		renderEffectiveAccessBlock(w, "EFFECTIVE ACCESS CANCELLED FROM BASE PLAN", ea.Cancelled, opts)
-		renderedAny = true
-	}
-	if len(ea.PreExisting) > 0 {
-		renderEffectiveAccessBlock(w, "EFFECTIVE ACCESS (PRE-EXISTING DRIFT)", ea.PreExisting, opts)
-		renderedAny = true
+	for _, block := range []struct {
+		title   string
+		changes []EffectiveAccessChange
+	}{
+		{"EFFECTIVE ACCESS (PROPOSED CONFIG)", proposed},
+		{"EFFECTIVE ACCESS CANCELLED FROM BASE PLAN", ea.Cancelled},
+		{"EFFECTIVE ACCESS (PRE-EXISTING DRIFT)", ea.PreExisting},
+	} {
+		if len(block.changes) > 0 {
+			renderEffectiveAccessChanges(w, block.title, summarizeEffectiveAccess(block.changes), block.changes, opts)
+			renderedAny = true
+		}
 	}
 	if !renderedAny && len(ea.Notes) > 0 {
 		fmt.Fprintf(w, "\n%s\n", paint(opts.Color, ansiBold, "EFFECTIVE ACCESS"))
@@ -601,63 +624,8 @@ func renderComparisonEffectiveAccess(w io.Writer, comp *PlanComparison, opts Ren
 	}
 }
 
-func renderEffectiveAccessBlock(w io.Writer, title string, changes []EffectiveAccessChange, opts RenderOptions) {
-	c := opts.Color
-	s := summarizeEffectiveAccess(changes)
-	header := title
-	if s.Total > 0 {
-		detail := fmt.Sprintf("%s, %s", plural(s.People, "person", "people"), plural(s.Repositories, "repository", "repositories"))
-		if adminParts := adminExposureParts(s); len(adminParts) > 0 {
-			detail += "; " + strings.Join(adminParts, ", ")
-		}
-		header = fmt.Sprintf("%s (%s)", title, detail)
-	}
-	fmt.Fprintf(w, "\n%s\n", paint(c, ansiBold, header))
-
-	groups := groupEffectiveChanges(changes)
-	limit := len(groups)
-	truncatedGroups := false
-	if !opts.All && limit > maxCompactEffectiveGroups {
-		limit = maxCompactEffectiveGroups
-		truncatedGroups = true
-	}
-	truncatedRepos := false
-	for _, g := range groups[:limit] {
-		if !opts.All && len(g.Repos) > maxCompactEffectiveRepos {
-			truncatedRepos = true
-		}
-		fmt.Fprintf(w, "  %s\n", formatEffectiveGroupLine(g, opts.All, c))
-	}
-	if truncatedGroups {
-		fmt.Fprintf(w, "  %s\n", paint(c, ansiDim, fmt.Sprintf("... %s omitted.", plural(len(groups)-limit, "more entry", "more entries"))))
-	}
-	if truncatedGroups || truncatedRepos {
-		fmt.Fprintf(w, "  %s\n", paint(c, ansiDim, "Run with --all to list all affected people and repositories."))
-	}
-}
-
-func renderComparisonBlocked(w io.Writer, blocked BlockedComparison, c bool) {
-	for _, group := range []struct {
-		title, sign, code string
-		lines             []string
-	}{
-		{"BLOCKED BY PROPOSED CONFIG", "x", ansiBoldRed, blocked.Introduced},
-		{"BLOCKED (PRE-EXISTING)", "x", ansiBoldRed, blocked.PreExisting},
-		{"BLOCKERS RESOLVED FROM BASE PLAN", "+", ansiGreen, blocked.Resolved},
-	} {
-		if len(group.lines) > 0 {
-			fmt.Fprintf(w, "\n%s\n", paint(c, ansiBold, fmt.Sprintf("%s (%d)", group.title, len(group.lines))))
-			for _, line := range group.lines {
-				fmt.Fprintf(w, "  %s %s\n", paint(c, group.code, group.sign), line)
-			}
-		}
-	}
-}
-
 func renderComparisonSummary(w io.Writer, comp *PlanComparison, headSummary Summary, color bool) {
 	cs := comp.Summary
-	ea := comp.HeadPlan.EffectiveAccess.Summary
-
 	fmt.Fprintf(w, "\n%s\n", paint(color, ansiBold, "SUMMARY"))
 
 	proposedLine := fmt.Sprintf("%d introduced, %d changed, %d cancelled", cs.Introduced, cs.Changed, cs.Cancelled)
@@ -677,51 +645,25 @@ func renderComparisonSummary(w io.Writer, comp *PlanComparison, headSummary Summ
 		preLine += " (" + paint(color, ansiBoldRed, fmt.Sprintf("%d risky", preRisky)) + ")"
 	}
 	fmt.Fprintf(w, "  Pre-existing drift: %s\n", preLine)
+	fmt.Fprintf(w, "  Full plan: %d total (%s)\n", headSummary.TotalChanges, formatChangeBreakdown(headSummary, color))
 
-	parts := []string{
-		paint(color, ansiGreen, plural(headSummary.Additions, "addition", "additions")),
-		paint(color, ansiYellow, plural(headSummary.Modifications, "modification", "modifications")),
-		paint(color, ansiRed, plural(headSummary.Removals, "removal", "removals")),
+	var baseOnly []string
+	if len(comp.BaseOnlyRenamed) > 0 {
+		baseOnly = append(baseOnly, paint(color, ansiCyan, fmt.Sprintf("%d renamed", len(comp.BaseOnlyRenamed))))
 	}
-	breakdown := strings.Join(parts, ", ")
-	if headSummary.Risky > 0 {
-		breakdown += "; " + paint(color, ansiBoldRed, fmt.Sprintf("%d risky", headSummary.Risky))
+	if len(comp.BaseOnlyWaiting) > 0 {
+		baseOnly = append(baseOnly, paint(color, ansiYellow, fmt.Sprintf("%d waiting", len(comp.BaseOnlyWaiting))))
 	}
-	fmt.Fprintf(w, "  Full plan: %d total (%s)\n", headSummary.TotalChanges, breakdown)
-
-	if ea.Total > 0 {
-		eaLine := fmt.Sprintf("%s, %s", plural(ea.People, "person", "people"), plural(ea.Repositories, "repository", "repositories"))
-		if adminParts := adminExposureParts(ea); len(adminParts) > 0 {
-			eaLine += " (" + paint(color, ansiBoldRed, strings.Join(adminParts, ", ")) + ")"
-		}
-		fmt.Fprintf(w, "  Effective access: %s\n", eaLine)
+	if len(comp.BaseOnlyUndeclared) > 0 {
+		baseOnly = append(baseOnly, paint(color, ansiMagenta, fmt.Sprintf("%d undeclared", len(comp.BaseOnlyUndeclared))))
+	}
+	if len(baseOnly) > 0 {
+		fmt.Fprintf(w, "  Base-only findings: %s\n", strings.Join(baseOnly, ", "))
 	}
 
-	var other []string
-	if headSummary.Blocked > 0 {
-		other = append(other, paint(color, ansiBoldRed, fmt.Sprintf("%d blocked", headSummary.Blocked)))
-	}
+	var extraOther []string
 	if cs.BlockedResolved > 0 {
-		other = append(other, paint(color, ansiGreen, fmt.Sprintf("%d resolved", cs.BlockedResolved)))
+		extraOther = append(extraOther, paint(color, ansiGreen, fmt.Sprintf("%d resolved", cs.BlockedResolved)))
 	}
-	if headSummary.Renamed > 0 {
-		other = append(other, paint(color, ansiCyan, fmt.Sprintf("%d renamed", headSummary.Renamed)))
-	}
-	if headSummary.Waiting > 0 {
-		other = append(other, paint(color, ansiYellow, fmt.Sprintf("%d waiting", headSummary.Waiting)))
-	}
-	if headSummary.Undeclared > 0 {
-		other = append(other, paint(color, ansiMagenta, fmt.Sprintf("%d undeclared", headSummary.Undeclared)))
-	}
-	if len(other) > 0 {
-		fmt.Fprintf(w, "  Other: %s\n", strings.Join(other, ", "))
-	}
-	if headSummary.Risky > 0 {
-		note := fmt.Sprintf("Review the %s marked [risky: ...] before applying.", plural(headSummary.Risky, "risky change", "risky changes"))
-		fmt.Fprintf(w, "  %s\n", paint(color, ansiBoldRed, note))
-	}
-	if ea.AdminExposures > 0 || ea.PossibleAdminPaths > 0 {
-		note := fmt.Sprintf("Review the %s in EFFECTIVE ACCESS before applying.", joinList(adminExposureParts(ea)))
-		fmt.Fprintf(w, "  %s\n", paint(color, ansiBoldRed, note))
-	}
+	renderSummaryTail(w, headSummary, comp.HeadPlan.EffectiveAccess.Summary, extraOther, color)
 }

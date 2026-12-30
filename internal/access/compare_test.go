@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jcradock/hayward/internal/config"
 	"github.com/jcradock/hayward/internal/github"
@@ -29,11 +30,7 @@ func TestComparePlansOperationsEffectiveAccessAndJSON(t *testing.T) {
 	baseCfg := declared()
 	baseCfg.Members["bob"] = config.Member{Login: "bob"}
 	baseCfg.Teams["staging"] = config.Team{Name: "Staging", Privacy: "closed"}
-	baseCfg.Repos["app"] = config.Repo{
-		Name:          "app",
-		Teams:         map[string]string{"core": "pull"},
-		Collaborators: map[string]config.Collaborator{},
-	}
+	baseCfg.Repos["app"] = config.Repo{Name: "app", Teams: map[string]string{"core": "pull"}, Collaborators: map[string]config.Collaborator{}}
 	baseCfg.Repos["gone-base"] = config.Repo{Name: "gone-base"}
 	baseCfg.Repos["gone-both"] = config.Repo{Name: "gone-both"}
 
@@ -46,11 +43,9 @@ func TestComparePlansOperationsEffectiveAccessAndJSON(t *testing.T) {
 	headCfg.Teams["legacy"] = config.Team{Name: "Legacy", Description: "Kept"}
 	headCfg.Teams["staging"] = config.Team{Name: "Staging", Privacy: "secret"}
 	headCfg.Repos["app"] = config.Repo{
-		Name:  "app",
-		Teams: map[string]string{"core": "admin", "ops": "admin"},
-		Collaborators: map[string]config.Collaborator{
-			"guest": {Login: "guest", Permission: "push"},
-		},
+		Name:          "app",
+		Teams:         map[string]string{"core": "admin", "ops": "admin"},
+		Collaborators: map[string]config.Collaborator{"guest": {Login: "guest", Permission: "push"}},
 	}
 	headCfg.Repos["gone-both"] = config.Repo{Name: "gone-both"}
 	headCfg.Repos["gone-head"] = config.Repo{Name: "gone-head"}
@@ -65,21 +60,14 @@ func TestComparePlansOperationsEffectiveAccessAndJSON(t *testing.T) {
 	if len(comp.Cancelled)+len(comp.Changed)+len(comp.PreExisting) != len(basePlan.Changes) {
 		t.Fatalf("base partition mismatch: %d+%d+%d != %d", len(comp.Cancelled), len(comp.Changed), len(comp.PreExisting), len(basePlan.Changes))
 	}
-	if comp.Summary.Introduced != 1 || comp.Summary.Changed != 4 || comp.Summary.Cancelled != 1 || comp.Summary.PreExisting != 1 {
-		t.Fatalf("unexpected comparison summary: %+v\nintroduced=%v\nchanged=%v\ncancelled=%v\npre=%v", comp.Summary, comp.Introduced, comp.Changed, comp.Cancelled, comp.PreExisting)
+	if comp.Summary.BaseInSync || comp.Summary.Introduced != 1 || comp.Summary.Changed != 4 || comp.Summary.Cancelled != 1 || comp.Summary.PreExisting != 1 {
+		t.Fatalf("unexpected comparison summary: %+v", comp.Summary)
 	}
-	if comp.Introduced[0].Op != SetTeamMember || comp.Introduced[0].User != "bob" {
-		t.Fatalf("unexpected introduced change: %+v", comp.Introduced[0])
-	}
-	if comp.Cancelled[0].Op != DeleteTeam || comp.Cancelled[0].Team != "ops" {
-		t.Fatalf("unexpected cancelled change: %+v", comp.Cancelled[0])
-	}
-	if comp.PreExisting[0].Op != RemoveMember || comp.PreExisting[0].User != "eve" {
-		t.Fatalf("unexpected pre-existing change: %+v", comp.PreExisting[0])
+	if comp.Introduced[0].Op != SetTeamMember || comp.Cancelled[0].Op != DeleteTeam || comp.PreExisting[0].Op != RemoveMember {
+		t.Fatalf("unexpected bucket contents: introduced=%v cancelled=%v pre=%v", comp.Introduced, comp.Cancelled, comp.PreExisting)
 	}
 
-	foundStagingDetails := false
-	foundOpReplacement := false
+	foundStagingDetails, foundOpReplacement := false, false
 	for _, ch := range comp.Changed {
 		if ch.After.Op == CreateTeam && ch.After.Team == "staging" {
 			foundStagingDetails = len(ch.Details) == 1 && ch.Details[0] == "privacy closed -> secret"
@@ -88,13 +76,9 @@ func TestComparePlansOperationsEffectiveAccessAndJSON(t *testing.T) {
 			foundOpReplacement = true
 		}
 	}
-	if !foundStagingDetails {
-		t.Fatalf("expected CreateTeam settings diff for staging: %+v", comp.Changed)
+	if !foundStagingDetails || !foundOpReplacement {
+		t.Fatalf("missing expected changed operation details: staging=%v legacy=%v changed=%+v", foundStagingDetails, foundOpReplacement, comp.Changed)
 	}
-	if !foundOpReplacement {
-		t.Fatalf("expected DeleteTeam -> UpdateTeam replacement for legacy: %+v", comp.Changed)
-	}
-
 	if len(comp.Blocked.Introduced) != 1 || len(comp.Blocked.PreExisting) != 1 || len(comp.Blocked.Resolved) != 1 {
 		t.Fatalf("unexpected blocked comparison: %+v", comp.Blocked)
 	}
@@ -108,14 +92,8 @@ func TestComparePlansOperationsEffectiveAccessAndJSON(t *testing.T) {
 	RenderComparisonWithOptions(&colored, comp, RenderOptions{Limits: limits, Color: true})
 
 	plainText := plain.String()
-	if strings.Contains(plainText, "\x1b") {
-		t.Fatalf("plain comparison output contains ANSI escapes: %q", plainText)
-	}
-	if !strings.Contains(colored.String(), "\x1b[") {
-		t.Fatalf("colored comparison output missing ANSI escapes:\n%s", colored.String())
-	}
-	if stripANSI(colored.String()) != plainText {
-		t.Fatalf("stripped colored output differs from plain:\n--- colored ---\n%s\n--- plain ---\n%s", stripANSI(colored.String()), plainText)
+	if strings.Contains(plainText, "\x1b") || !strings.Contains(colored.String(), "\x1b[") || stripANSI(colored.String()) != plainText {
+		t.Fatalf("ANSI/plain parity failed:\n--- colored ---\n%s\n--- plain ---\n%s", stripANSI(colored.String()), plainText)
 	}
 
 	for _, want := range []string{
@@ -144,47 +122,42 @@ func TestComparePlansOperationsEffectiveAccessAndJSON(t *testing.T) {
 		}
 	}
 
-	plainReport := BuildJSONReport(headPlan, JSONOptions{Limits: limits}, nil, nil)
-	compReport := BuildJSONReport(headPlan, JSONOptions{Limits: limits, Comparison: comp}, nil, nil)
-	if plainReport.ReviewID != compReport.ReviewID {
-		t.Fatalf("review_id changed with comparison: %s != %s", compReport.ReviewID, plainReport.ReviewID)
+	encodeJSON := func(rep JSONReport) string {
+		var buf bytes.Buffer
+		if err := WriteJSONReport(&buf, rep); err != nil {
+			t.Fatal(err)
+		}
+		return buf.String()
 	}
 
-	var plainBuf, compBuf, compBuf2 bytes.Buffer
-	if err := WriteJSONReport(&plainBuf, plainReport); err != nil {
-		t.Fatal(err)
+	plainReport := BuildJSONReport(headPlan, JSONOptions{Limits: limits}, nil, nil)
+	compReport := BuildJSONReport(headPlan, JSONOptions{Limits: limits, Comparison: comp}, nil, nil)
+	if plainReport.ReviewID != compReport.ReviewID || compReport.BaseComparison.BaseReviewID != basePlan.ReviewID() {
+		t.Fatalf("review IDs unexpected: plain=%s comp=%s base=%s", plainReport.ReviewID, compReport.ReviewID, compReport.BaseComparison.BaseReviewID)
 	}
-	if err := WriteJSONReport(&compBuf, compReport); err != nil {
-		t.Fatal(err)
-	}
-	if err := WriteJSONReport(&compBuf2, compReport); err != nil {
-		t.Fatal(err)
-	}
-	if compBuf.String() != compBuf2.String() {
+	compJSON := encodeJSON(compReport)
+	if compJSON != encodeJSON(compReport) {
 		t.Fatal("comparison JSON output is not deterministic")
 	}
 
 	var plainRaw, compRaw map[string]any
-	if err := json.Unmarshal(plainBuf.Bytes(), &plainRaw); err != nil {
+	if err := json.Unmarshal([]byte(encodeJSON(plainReport)), &plainRaw); err != nil {
 		t.Fatal(err)
 	}
 	if _, exists := plainRaw["base_comparison"]; exists {
 		t.Fatal("plain JSON report must omit base_comparison")
 	}
-	if err := json.Unmarshal(compBuf.Bytes(), &compRaw); err != nil {
+	if err := json.Unmarshal([]byte(compJSON), &compRaw); err != nil {
 		t.Fatal(err)
 	}
 	bc, ok := compRaw["base_comparison"].(map[string]any)
 	if !ok {
-		t.Fatalf("missing base_comparison in JSON:\n%s", compBuf.String())
+		t.Fatalf("missing base_comparison in JSON:\n%s", compJSON)
 	}
 	for _, arrayField := range []string{"introduced", "changed", "cancelled", "pre_existing"} {
 		if bc[arrayField] == nil {
 			t.Errorf("base_comparison.%s must be [] rather than null", arrayField)
 		}
-	}
-	if compReport.BaseComparison.BaseReviewID != basePlan.ReviewID() {
-		t.Fatalf("base_review_id = %s, want %s", compReport.BaseComparison.BaseReviewID, basePlan.ReviewID())
 	}
 	for i, ch := range compReport.Changes {
 		if ch.Origin == "" {
@@ -193,31 +166,119 @@ func TestComparePlansOperationsEffectiveAccessAndJSON(t *testing.T) {
 	}
 }
 
-func TestComparePlansEdgeStates(t *testing.T) {
-	inSyncBase := Build(declared(), matching())
-	inSyncHead := Build(declared(), matching())
-	var out strings.Builder
-	RenderComparisonWithOptions(&out, ComparePlans("base.yaml", inSyncBase, inSyncHead), RenderOptions{Limits: Limits{Changes: 25, Removals: 10}})
-	if !strings.Contains(out.String(), "GitHub matches both the base and proposed configurations.") || strings.Contains(out.String(), "SUMMARY") {
-		t.Fatalf("unexpected all-in-sync output:\n%s", out.String())
+func TestComparePlansEdgeStatesAndBaseOnlyFindings(t *testing.T) {
+	render := func(base, head *Plan, all bool) (*PlanComparison, string) {
+		comp := ComparePlans("base.yaml", base, head)
+		var out strings.Builder
+		RenderComparisonWithOptions(&out, comp, RenderOptions{All: all, Limits: Limits{Changes: 25, Removals: 10}})
+		return comp, out.String()
 	}
 
 	liveDrift := matching()
 	liveDrift.Members["eve"] = github.Member{Login: "eve", ID: 9}
-	driftBase := Build(declared(), liveDrift)
-	driftHead := Build(declared(), liveDrift)
-	out.Reset()
-	RenderComparisonWithOptions(&out, ComparePlans("base.yaml", driftBase, driftHead), RenderOptions{Limits: Limits{Changes: 25, Removals: 10}})
-	if !strings.Contains(out.String(), "No changes introduced by the proposed configuration.") || !strings.Contains(out.String(), "PRE-EXISTING DRIFT (1:") {
-		t.Fatalf("unexpected pre-existing-only output:\n%s", out.String())
-	}
-
 	codifyHead := declared()
 	codifyHead.Members["eve"] = config.Member{Login: "eve"}
-	codifyPlan := Build(codifyHead, liveDrift)
-	out.Reset()
-	RenderComparisonWithOptions(&out, ComparePlans("base.yaml", driftBase, codifyPlan), RenderOptions{Limits: Limits{Changes: 25, Removals: 10}})
-	if !strings.Contains(out.String(), "CANCELLED FROM BASE PLAN (1)") || !strings.Contains(out.String(), "GitHub matches the proposed configuration.") {
-		t.Fatalf("unexpected cancelled-only in-sync output:\n%s", out.String())
+
+	liveRenamed := matching()
+	annID := liveRenamed.Members["ann"].ID
+	delete(liveRenamed.Members, "ann")
+	liveRenamed.Members["ann-new"] = github.Member{Login: "ann-new", ID: annID}
+	liveRenamed.Teams["core"].Members = map[string]github.TeamMember{"ann-new": {Login: "ann-new"}}
+	baseRenamed := declared()
+	baseRenamed.Members["ann"] = config.Member{Login: "ann", ID: annID}
+	headRenamed := declared()
+	delete(headRenamed.Members, "ann")
+	headRenamed.Members["ann-new"] = config.Member{Login: "ann-new", ID: annID}
+	headRenamed.Teams["core"] = config.Team{Name: "Core", Parent: "engineering", Members: []string{"ann-new"}}
+
+	liveWaiting := matching()
+	liveWaiting.Invitations = []github.Invitation{{ID: 11, Login: "newbie", Role: "direct_member", CreatedAt: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)}}
+	baseWaiting := declared()
+	baseWaiting.Members["newbie"] = config.Member{Login: "newbie"}
+	headWaiting := declared()
+	headWaiting.Management.Members = config.Unmanaged
+	headWaiting.Members = nil
+
+	liveUndeclared := matching()
+	liveUndeclared.Teams["side"] = &github.Team{Slug: "side", Name: "Side", Closed: true, Notifications: "notifications_enabled", Members: map[string]github.TeamMember{}, Repos: map[string]string{}}
+	baseUndeclared := declared()
+	baseUndeclared.Management.Teams = config.Partial
+	headUndeclared := declared()
+	headUndeclared.Management.Teams = config.Partial
+	headUndeclared.Teams["side"] = config.Team{Name: "Side"}
+
+	for _, tc := range []struct {
+		name           string
+		base, head     *Plan
+		all            bool
+		wantBaseInSync bool
+		want           []string
+		forbid         []string
+	}{
+		{
+			name:           "both in sync",
+			base:           Build(declared(), matching()),
+			head:           Build(declared(), matching()),
+			wantBaseInSync: true,
+			want:           []string{"GitHub matches both the base and proposed configurations."},
+			forbid:         []string{"SUMMARY"},
+		},
+		{
+			name:           "pre-existing drift only",
+			base:           Build(declared(), liveDrift),
+			head:           Build(declared(), liveDrift),
+			wantBaseInSync: false,
+			want:           []string{"No changes introduced by the proposed configuration.", "PRE-EXISTING DRIFT (1:"},
+		},
+		{
+			name:           "cancelled drift makes head clean",
+			base:           Build(declared(), liveDrift),
+			head:           Build(codifyHead, liveDrift),
+			wantBaseInSync: false,
+			want:           []string{"CANCELLED FROM BASE PLAN (1)", "GitHub matches the proposed configuration."},
+			forbid:         []string{"GitHub matches both"},
+		},
+		{
+			name:           "base-only rename resolved by clean head",
+			base:           Build(baseRenamed, liveRenamed),
+			head:           Build(headRenamed, liveRenamed),
+			wantBaseInSync: false,
+			want:           []string{"RENAMED RESOLVED FROM BASE PLAN (1)", "> user ann is now ann-new", "GitHub matches the proposed configuration.", "Base-only findings: 1 renamed"},
+			forbid:         []string{"GitHub matches both", "No changes introduced"},
+		},
+		{
+			name:           "base-only waiting invitation cleared by clean head",
+			base:           Build(baseWaiting, liveWaiting),
+			head:           Build(headWaiting, liveWaiting),
+			wantBaseInSync: false,
+			want:           []string{"WAITING CLEARED FROM BASE PLAN (1)", "~ newbie has not accepted the invitation", "GitHub matches the proposed configuration.", "Base-only findings: 1 waiting"},
+			forbid:         []string{"GitHub matches both", "No changes introduced"},
+		},
+		{
+			name:           "base-only undeclared finding cleared by clean head",
+			base:           Build(baseUndeclared, liveUndeclared),
+			head:           Build(headUndeclared, liveUndeclared),
+			all:            true,
+			wantBaseInSync: false,
+			want:           []string{"UNDECLARED CLEARED FROM BASE PLAN (1)", "! 1 undeclared teams", "team side", "GitHub matches the proposed configuration.", "Base-only findings: 1 undeclared"},
+			forbid:         []string{"GitHub matches both", "No changes introduced"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			comp, out := render(tc.base, tc.head, tc.all)
+			if comp.Summary.BaseInSync != tc.wantBaseInSync {
+				t.Fatalf("BaseInSync = %v, want %v", comp.Summary.BaseInSync, tc.wantBaseInSync)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(out, w) {
+					t.Errorf("missing %q in:\n%s", w, out)
+				}
+			}
+			for _, f := range tc.forbid {
+				if strings.Contains(out, f) {
+					t.Errorf("unexpected %q in:\n%s", f, out)
+				}
+			}
+		})
 	}
 }

@@ -12,21 +12,15 @@ import (
 )
 
 func (l *Live) CloneForResolve() *Live {
-	return &Live{
-		Seats:           l.Seats,
-		FilledSeats:     l.FilledSeats,
-		Members:         l.Members,
-		Invitations:     l.Invitations,
-		Teams:           l.Teams,
-		Repos:           l.Repos,
-		RoleIDs:         l.RoleIDs,
-		TeamRoles:       l.TeamRoles,
-		UserRoles:       l.UserRoles,
-		RepoAliases:     map[string]string{},
-		MissingUsers:    map[string]bool{},
-		UserIDs:         map[string]int64{},
-		RepoInvitations: map[string][]RepoInvitation{},
+	if l == nil {
+		return nil
 	}
+	clone := *l
+	clone.RepoAliases = map[string]string{}
+	clone.MissingUsers = map[string]bool{}
+	clone.UserIDs = map[string]int64{}
+	clone.RepoInvitations = map[string][]RepoInvitation{}
+	return &clone
 }
 
 func (c *Client) Resolve(ctx context.Context, live *Live, org *config.Org, allInvitations bool, recheck ...string) error {
