@@ -51,10 +51,53 @@ type TeamManagement struct {
 }
 
 func unwrapAlias(n *yaml.Node) *yaml.Node {
-	if n != nil && n.Kind == yaml.AliasNode && n.Alias != nil {
-		return n.Alias
+	for n != nil && n.Kind == yaml.AliasNode && n.Alias != nil {
+		n = n.Alias
 	}
 	return n
+}
+
+func mappingField(node *yaml.Node, key string) (*yaml.Node, bool) {
+	return mappingFieldSeen(node, key, nil)
+}
+
+func mappingFieldSeen(node *yaml.Node, key string, seen map[*yaml.Node]bool) (*yaml.Node, bool) {
+	node = unwrapAlias(node)
+	if node == nil || node.Kind != yaml.MappingNode || seen[node] {
+		return nil, false
+	}
+	var merges []*yaml.Node
+	for i := 0; i < len(node.Content); i += 2 {
+		k, v := unwrapAlias(node.Content[i]), unwrapAlias(node.Content[i+1])
+		if k.ShortTag() == "!!merge" {
+			merges = append(merges, v)
+			continue
+		}
+		if k.Kind == yaml.ScalarNode && k.ShortTag() == "!!str" && k.Value == key {
+			return v, true
+		}
+	}
+	if len(merges) == 0 {
+		return nil, false
+	}
+	if seen == nil {
+		seen = map[*yaml.Node]bool{}
+	}
+	seen[node] = true
+	for _, m := range merges {
+		if m.Kind == yaml.SequenceNode {
+			for _, elem := range m.Content {
+				if v, ok := mappingFieldSeen(elem, key, seen); ok {
+					return v, true
+				}
+			}
+			continue
+		}
+		if v, ok := mappingFieldSeen(m, key, seen); ok {
+			return v, true
+		}
+	}
+	return nil, false
 }
 
 func (m *TeamManagement) UnmarshalYAML(node *yaml.Node) error {
@@ -62,25 +105,11 @@ func (m *TeamManagement) UnmarshalYAML(node *yaml.Node) error {
 	if node.Kind != yaml.MappingNode {
 		return errors.New("management must be a mapping")
 	}
-	for i := 0; i < len(node.Content); i += 2 {
-		k, v := unwrapAlias(node.Content[i]), unwrapAlias(node.Content[i+1])
-		if k.Value == "members" && (v.Kind != yaml.ScalarNode || v.ShortTag() != "!!str" || v.Value == "") {
-			return fmt.Errorf("invalid management.members mode %q", v.Value)
-		}
+	if v, ok := mappingField(node, "members"); ok && (v.Kind != yaml.ScalarNode || v.ShortTag() != "!!str" || v.Value == "") {
+		return fmt.Errorf("invalid management.members mode %q", v.Value)
 	}
-	var raw struct {
-		Members *Mode `yaml:"members"`
-	}
-	if err := node.Load(&raw, yaml.WithKnownFields()); err != nil {
-		return err
-	}
-	if raw.Members != nil {
-		if *raw.Members == "" {
-			return errors.New(`invalid management.members mode ""`)
-		}
-		m.Members = *raw.Members
-	}
-	return nil
+	type plain TeamManagement
+	return node.Load((*plain)(m), yaml.WithKnownFields())
 }
 
 type Team struct {
@@ -99,25 +128,16 @@ type Team struct {
 
 func (t *Team) UnmarshalYAML(node *yaml.Node) error {
 	node = unwrapAlias(node)
-	var hasRoster bool
-	if node.Kind == yaml.MappingNode {
-		for i := 0; i < len(node.Content); i += 2 {
-			k, v := unwrapAlias(node.Content[i]), unwrapAlias(node.Content[i+1])
-			switch k.Value {
-			case "management":
-				if v.ShortTag() == "!!null" {
-					return errors.New("management must be a mapping")
-				}
-			case "members", "maintainers":
-				hasRoster = true
-			}
-		}
+	if v, ok := mappingField(node, "management"); ok && v.ShortTag() == "!!null" {
+		return errors.New("management must be a mapping")
 	}
+	_, hasMembers := mappingField(node, "members")
+	_, hasMaintainers := mappingField(node, "maintainers")
 	type plain Team
 	if err := node.Load((*plain)(t), yaml.WithKnownFields()); err != nil {
 		return err
 	}
-	if t.Management.Members == Unmanaged && hasRoster {
+	if t.Management.Members == Unmanaged && (hasMembers || hasMaintainers) {
 		return errors.New("cannot declare members or maintainers when management.members is unmanaged")
 	}
 	return nil

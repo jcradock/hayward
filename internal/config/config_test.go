@@ -99,15 +99,22 @@ func TestTeamMemberManagement(t *testing.T) {
 management: {teams: partial}
 teams:
   sso-eng: {name: SSO Eng, management: {members: unmanaged}, parent: external-parent, org_roles: [security]}
+  merged-unmanaged: {<<: {management: {<<: [{members: unmanaged}, {members: null}]}}, name: Merged Unmanaged}
+  overridden-unmanaged: {<<: {management: null}, name: Overridden Unmanaged, management: {<<: {members: null}, members: unmanaged}}
   core: {name: Core, management: {members: authoritative}, members: [alice]}
-  empty-mgmt: {name: Empty Mgmt, management: {}}
+  empty-mgmt: {name: Empty Mgmt, management: {<<: {}}}
   ops: {name: Ops}
 `, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if o.TeamMemberManagement(o.Teams["sso-eng"]) != Unmanaged || !o.ManagesRoles() {
-		t.Fatalf("unexpected unmanaged team state: %+v", o.Teams["sso-eng"])
+	if !o.ManagesRoles() {
+		t.Fatal("expected org_roles on unmanaged-roster team to enable role management")
+	}
+	for _, slug := range []string{"sso-eng", "merged-unmanaged", "overridden-unmanaged"} {
+		if got := o.TeamMemberManagement(o.Teams[slug]); got != Unmanaged {
+			t.Fatalf("%s mode = %q, want unmanaged", slug, got)
+		}
 	}
 	for _, slug := range []string{"core", "empty-mgmt", "ops"} {
 		if got := o.TeamMemberManagement(o.Teams[slug]); got != Authoritative {
@@ -125,6 +132,10 @@ teams:
 		"teams: {eng: {name: Eng, management: {members: ~}}}",
 		"teams: {eng: {name: Eng, management: null}}",
 		"teams:\n  eng:\n    name: Eng\n    management:\n",
+		"teams: {eng: {name: Eng, management: {<<: {members: null}}}}",
+		`teams: {eng: {name: Eng, management: {<<: [{members: ""}, {members: unmanaged}]}}}`,
+		"teams: {eng: {<<: {management: null}, name: Eng}}",
+		"teams: {eng: {<<: {members: null}, name: Eng, management: {members: unmanaged}}}",
 		"teams: {eng: {name: Eng, management: {members: unmanaged}, members: [alice]}}",
 		"teams: {eng: {name: Eng, management: {members: unmanaged}, maintainers: [alice]}}",
 		"teams: {eng: {name: Eng, management: {members: unmanaged}, members: []}}",
