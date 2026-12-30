@@ -221,7 +221,7 @@ func verifyAfterApply(ctx context.Context, client *github.Client, head *config.O
 
 func removedMemberStillPresent(plan *access.Plan, live *github.Live) bool {
 	for _, change := range plan.Changes {
-		if change.Op != access.RemoveMember || change.InvitationID != 0 {
+		if (change.Op != access.RemoveMember && change.Op != access.ConvertMember) || change.InvitationID != 0 {
 			continue
 		}
 		if member, ok := live.Members[config.Key(change.User)]; ok && member.ID == change.UserID {
