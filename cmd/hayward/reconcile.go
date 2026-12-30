@@ -16,6 +16,7 @@ import (
 
 type reconcileOptions struct {
 	configPath         string
+	baseConfigPath     string
 	apply              bool
 	strict             bool
 	onlyInvites        bool
@@ -61,25 +62,51 @@ func runReconcile(ctx context.Context, opts reconcileOptions, out io.Writer) err
 	if err != nil {
 		return err
 	}
+	var base *config.Org
+	if opts.baseConfigPath != "" {
+		base, err = loadConfig(opts.baseConfigPath)
+		if err != nil {
+			return fmt.Errorf("base config: %w", err)
+		}
+		if config.Key(base.Name) != config.Key(head.Name) {
+			return fmt.Errorf("base config organisation %q does not match configuration organisation %q", base.Name, head.Name)
+		}
+	}
 	token := os.Getenv("GITHUB_TOKEN")
 	if token == "" {
 		return errors.New("GITHUB_TOKEN is required")
 	}
 	client := github.NewClient(token, opts.maxWait, os.Stderr)
 	started := time.Now()
-	live, err := client.Fetch(ctx, head.Name, head.ManagesRoles())
+	includeRoles := head.ManagesRoles() || (base != nil && base.ManagesRoles())
+	live, err := client.Fetch(ctx, head.Name, includeRoles)
 	if err != nil {
 		return err
 	}
 	if err := client.Resolve(ctx, live, head, opts.checkInvitations); err != nil {
 		return err
 	}
-	plan := access.BuildWithOptions(head, live, access.BuildOptions{OnlyInvites: opts.onlyInvites})
+	buildOpts := access.BuildOptions{OnlyInvites: opts.onlyInvites}
+	plan := access.BuildWithOptions(head, live, buildOpts)
+	var comparison *access.PlanComparison
+	if base != nil {
+		baseLive := live.CloneForResolve()
+		if err := client.ResolveReuse(ctx, baseLive, base, opts.checkInvitations, live); err != nil {
+			return err
+		}
+		basePlan := access.BuildWithOptions(base, baseLive, buildOpts)
+		comparison = access.ComparePlans(opts.baseConfigPath, basePlan, plan)
+	}
 	defer printRequestStats(client, started)
 
 	color := !opts.jsonOut && access.ColorEnabled(out, opts.noColor, os.Getenv)
 	if !opts.jsonOut {
-		plan.RenderWithOptions(out, access.RenderOptions{All: opts.all, Limits: opts.limits, Color: color})
+		renderOpts := access.RenderOptions{All: opts.all, Limits: opts.limits, Color: color}
+		if comparison != nil {
+			access.RenderComparisonWithOptions(out, comparison, renderOpts)
+		} else {
+			plan.RenderWithOptions(out, renderOpts)
+		}
 	}
 
 	applyReport, verification, runErr := executePlan(ctx, client, head, plan, live, opts, out, color)
@@ -92,6 +119,7 @@ func runReconcile(ctx context.Context, opts reconcileOptions, out io.Writer) err
 			EnforceOffboarding: opts.enforceOffboarding,
 			Limits:             opts.limits,
 			ExpectedReviewID:   opts.expectedReviewID,
+			Comparison:         comparison,
 		}
 		report := access.BuildJSONReport(plan, jsonOpts, applyReport, runErr)
 		report.Verification = verification.ToJSON()
