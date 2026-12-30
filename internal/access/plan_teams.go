@@ -121,6 +121,9 @@ func teamDifferences(want config.Team, have *github.Team) []string {
 }
 
 func (b *builder) teamMembers(slug string, team config.Team, current *github.Team) {
+	if b.head.TeamMemberManagement(team) == config.Unmanaged {
+		return
+	}
 	wanted := map[string]bool{}
 	for _, login := range slices.Concat(team.Members, team.Maintainers) {
 		key := b.user(login)
