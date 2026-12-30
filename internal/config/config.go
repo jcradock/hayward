@@ -46,17 +46,22 @@ type Member struct {
 	Admin    bool     `yaml:"-"`
 }
 
+type TeamManagement struct {
+	Members Mode `yaml:"members,omitempty"`
+}
+
 type Team struct {
-	OrgRoles      []string `yaml:"org_roles,omitempty"`
-	Parent        string   `yaml:"parent,omitempty"`
-	Privacy       string   `yaml:"privacy,omitempty"`
-	Maintainers   []string `yaml:"maintainers,omitempty"`
-	Depth         int      `yaml:"-"`
-	Name          string   `yaml:"name"`
-	Description   string   `yaml:"description,omitempty"`
-	Notifications string   `yaml:"notification_setting,omitempty"`
-	OrgRole       string   `yaml:"org_role,omitempty"`
-	Members       []string `yaml:"members,omitempty"`
+	Management    TeamManagement `yaml:"management,omitempty"`
+	OrgRoles      []string       `yaml:"org_roles,omitempty"`
+	Parent        string         `yaml:"parent,omitempty"`
+	Privacy       string         `yaml:"privacy,omitempty"`
+	Maintainers   []string       `yaml:"maintainers,omitempty"`
+	Depth         int            `yaml:"-"`
+	Name          string         `yaml:"name"`
+	Description   string         `yaml:"description,omitempty"`
+	Notifications string         `yaml:"notification_setting,omitempty"`
+	OrgRole       string         `yaml:"org_role,omitempty"`
+	Members       []string       `yaml:"members,omitempty"`
 }
 
 type Repo struct {
@@ -233,6 +238,16 @@ func (o *Org) RepoManagement(r Repo) Mode {
 	return o.Management.Repositories
 }
 
+func (o *Org) TeamMemberManagement(t Team) Mode {
+	if o.Management.Teams == Unmanaged {
+		return Unmanaged
+	}
+	if t.Management.Members != "" {
+		return t.Management.Members
+	}
+	return Authoritative
+}
+
 func (o *Org) merge(f fragment) error {
 	if f.Members != nil && o.Members == nil {
 		o.Members = map[string]Member{}
@@ -263,6 +278,19 @@ func (o *Org) merge(f fragment) error {
 		}
 		if expected := slugify(t.Name); expected != slug {
 			return fmt.Errorf("team %s: expected slug %q for name %q", slug, expected, t.Name)
+		}
+		switch t.Management.Members {
+		case "", Authoritative, Unmanaged:
+		case Partial:
+			return fmt.Errorf("team %s: management.members does not support partial mode", slug)
+		default:
+			return fmt.Errorf("team %s: invalid management.members mode %q", slug, t.Management.Members)
+		}
+		if o.Management.Teams == Unmanaged && t.Management.Members == Authoritative {
+			return fmt.Errorf("team %s: cannot set management.members to %s when management.teams is unmanaged", slug, t.Management.Members)
+		}
+		if t.Management.Members == Unmanaged && (t.Members != nil || t.Maintainers != nil) {
+			return fmt.Errorf("team %s: cannot declare members or maintainers when management.members is unmanaged", slug)
 		}
 		o.Teams[slug] = t
 	}

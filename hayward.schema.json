@@ -44,10 +44,37 @@
           "parent": { "$ref": "#/$defs/identifier" },
           "privacy": { "enum": ["closed", "secret"] },
           "notification_setting": { "enum": ["notifications_enabled", "notifications_disabled"] },
+          "management": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "members": { "$ref": "#/$defs/mode" }
+            }
+          },
           "org_roles": { "$ref": "#/$defs/roles" },
           "org_role": { "type": "string" },
           "members": { "$ref": "#/$defs/logins" },
           "maintainers": { "$ref": "#/$defs/logins" }
+        },
+        "if": {
+          "required": ["management"],
+          "properties": {
+            "management": {
+              "type": "object",
+              "required": ["members"],
+              "properties": {
+                "members": { "const": "unmanaged" }
+              }
+            }
+          }
+        },
+        "then": {
+          "not": {
+            "anyOf": [
+              { "required": ["members"] },
+              { "required": ["maintainers"] }
+            ]
+          }
         }
       }
     },
@@ -76,31 +103,67 @@
       }
     }
   },
-  "if": {
-    "properties": {
-      "management": {
-        "type": "object",
-        "required": ["repositories"],
+  "allOf": [
+    {
+      "if": {
         "properties": {
-          "repositories": { "const": "unmanaged" }
+          "management": {
+            "type": "object",
+            "required": ["repositories"],
+            "properties": {
+              "repositories": { "const": "unmanaged" }
+            }
+          }
+        },
+        "required": ["management"]
+      },
+      "then": {
+        "properties": {
+          "repositories": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "management": { "const": "unmanaged" }
+              }
+            }
+          }
         }
       }
     },
-    "required": ["management"]
-  },
-  "then": {
-    "properties": {
-      "repositories": {
-        "type": "object",
-        "additionalProperties": {
-          "type": "object",
-          "properties": {
-            "management": { "const": "unmanaged" }
+    {
+      "if": {
+        "properties": {
+          "management": {
+            "type": "object",
+            "required": ["teams"],
+            "properties": {
+              "teams": { "const": "unmanaged" }
+            }
+          }
+        },
+        "required": ["management"]
+      },
+      "then": {
+        "properties": {
+          "teams": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "management": {
+                  "type": "object",
+                  "properties": {
+                    "members": { "const": "unmanaged" }
+                  }
+                }
+              }
+            }
           }
         }
       }
     }
-  },
+  ],
   "$defs": {
     "roles": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true },
     "mode": { "enum": ["unmanaged", "authoritative"] },
