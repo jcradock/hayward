@@ -25,6 +25,7 @@ A clean read does not guarantee total visibility:
 - **Hidden private repositories** may be omitted from `GET /orgs/{org}` counts for non-owners; if unreferenced by visible teams or config, Hayward cannot detect them.
 - **Unreferenced secret teams** are omitted silently by GitHub if the token cannot see them.
 - **Plan and seat checks** are skipped (with a notice) if `GET /orgs/{org}` omits `plan`.
+- **Organisation base permissions** (`default_repository_permission` on `GET /orgs/{org}`) default to unknown if omitted or unrecognised, preserving `org_base_permission` uncertainty in effective access, audit, and offboarding reports.
 - **Organisation roles** are only read when `--include-roles` is passed or `org_roles`/`org_role` is configured.
 - **Concurrent org changes** during a fetch can trigger transient cross-dataset errors; retry once changes settle.
 

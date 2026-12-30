@@ -25,7 +25,7 @@ func directionBetween(before, after evaluatedAccess) AccessDirection {
 	}
 }
 
-func compareEffective(login, repo string, before, after evaluatedAccess, memberBefore, memberAfter, touched bool) (EffectiveAccessChange, bool) {
+func compareEffective(login, repo string, before, after evaluatedAccess, memberBefore, memberAfter, touched, basePermKnown bool) (EffectiveAccessChange, bool) {
 	if after.uncertainAfter {
 		if !touched && before.perm == after.uncertainBound {
 			return EffectiveAccessChange{}, false
@@ -37,7 +37,7 @@ func compareEffective(login, repo string, before, after evaluatedAccess, memberB
 			PossibleAdminExposure: after.perm != "admin" && before.perm != "admin" && after.uncertainBound == "admin",
 			Certainty:             CertaintyKnownPath,
 			BeforeSources:         before.sources, AfterSources: after.sources,
-			Uncertainties: collectUncertainties(AccessChange, before, after, memberBefore, memberAfter),
+			Uncertainties: collectUncertainties(AccessChange, before, after, memberBefore, memberAfter, basePermKnown),
 		}, true
 	}
 	if before.perm == "" && after.perm == "" {
@@ -47,7 +47,7 @@ func compareEffective(login, repo string, before, after evaluatedAccess, memberB
 		if !touched {
 			return EffectiveAccessChange{}, false
 		}
-		unc := collectUncertainties(AccessRetained, before, after, memberBefore, memberAfter)
+		unc := collectUncertainties(AccessRetained, before, after, memberBefore, memberAfter, basePermKnown)
 		certainty := CertaintyDefinite
 		if len(unc) > 0 {
 			certainty = CertaintyKnownPath
@@ -59,7 +59,7 @@ func compareEffective(login, repo string, before, after evaluatedAccess, memberB
 		}, true
 	}
 	dir := directionBetween(before, after)
-	unc := collectUncertainties(dir, before, after, memberBefore, memberAfter)
+	unc := collectUncertainties(dir, before, after, memberBefore, memberAfter, basePermKnown)
 	certainty := CertaintyDefinite
 	if dir == AccessChange || len(unc) > 0 {
 		certainty = CertaintyKnownPath
@@ -73,7 +73,7 @@ func compareEffective(login, repo string, before, after evaluatedAccess, memberB
 	}, true
 }
 
-func comparePending(login, repo string, activeAfter, ifAccepted evaluatedAccess, memberBefore bool) (EffectiveAccessChange, bool) {
+func comparePending(login, repo string, activeAfter, ifAccepted evaluatedAccess, memberBefore, basePermKnown, pendingOrgMember bool) (EffectiveAccessChange, bool) {
 	if ifAccepted.uncertainAfter {
 		if activeAfter.perm != "" && permCovers(activeAfter.perm, ifAccepted.uncertainBound) {
 			return EffectiveAccessChange{}, false
@@ -81,7 +81,10 @@ func comparePending(login, repo string, activeAfter, ifAccepted evaluatedAccess,
 		if activeAfter.uncertainAfter && activeAfter.perm == ifAccepted.perm && activeAfter.uncertainBound == ifAccepted.uncertainBound && len(activeAfter.sources) == len(ifAccepted.sources) {
 			return EffectiveAccessChange{}, false
 		}
-		unc := collectUncertainties(AccessChange, activeAfter, ifAccepted, memberBefore, false)
+		unc := collectUncertainties(AccessChange, activeAfter, ifAccepted, memberBefore, false, basePermKnown)
+		if pendingOrgMember && !basePermKnown && ifAccepted.perm != "admin" && !slices.Contains(unc, "org_base_permission") {
+			unc = append(unc, "org_base_permission")
+		}
 		unc = append(unc, "pending_invitation")
 		slices.Sort(unc)
 		return EffectiveAccessChange{
@@ -100,7 +103,10 @@ func comparePending(login, repo string, activeAfter, ifAccepted evaluatedAccess,
 	if dir == AccessDowngrade || dir == AccessLoss {
 		return EffectiveAccessChange{}, false
 	}
-	unc := collectUncertainties(dir, activeAfter, ifAccepted, memberBefore, false)
+	unc := collectUncertainties(dir, activeAfter, ifAccepted, memberBefore, false, basePermKnown)
+	if pendingOrgMember && !basePermKnown && ifAccepted.perm != "admin" && !slices.Contains(unc, "org_base_permission") {
+		unc = append(unc, "org_base_permission")
+	}
 	unc = append(unc, "pending_invitation")
 	slices.Sort(unc)
 	return EffectiveAccessChange{
@@ -112,12 +118,14 @@ func comparePending(login, repo string, activeAfter, ifAccepted evaluatedAccess,
 	}, true
 }
 
-func collectUncertainties(dir AccessDirection, before, after evaluatedAccess, memberBefore, memberAfter bool) []string {
+func collectUncertainties(dir AccessDirection, before, after evaluatedAccess, memberBefore, memberAfter, basePermKnown bool) []string {
 	unc := map[string]bool{}
 	switch dir {
 	case AccessGain, AccessUpgrade:
 		if memberBefore {
-			unc["org_base_permission"] = true
+			if !basePermKnown {
+				unc["org_base_permission"] = true
+			}
 			unc["org_roles"] = true
 		}
 		if before.perm == "" && after.perm == "pull" {
@@ -125,7 +133,9 @@ func collectUncertainties(dir AccessDirection, before, after evaluatedAccess, me
 		}
 	case AccessDowngrade, AccessLoss:
 		if memberAfter {
-			unc["org_base_permission"] = true
+			if !basePermKnown {
+				unc["org_base_permission"] = true
+			}
 			unc["org_roles"] = true
 		}
 		if after.perm == "" {
@@ -133,7 +143,9 @@ func collectUncertainties(dir AccessDirection, before, after evaluatedAccess, me
 		}
 	case AccessChange:
 		if memberBefore || memberAfter {
-			unc["org_base_permission"] = true
+			if !basePermKnown {
+				unc["org_base_permission"] = true
+			}
 			unc["org_roles"] = true
 		}
 		if after.perm == "" && (before.perm != "" || after.uncertainBound == "pull") {
@@ -253,7 +265,7 @@ func summarizeEffectiveAccess(changes []EffectiveAccessChange) EffectiveAccessSu
 	return s
 }
 
-func buildEffectiveNotes(changes []EffectiveAccessChange, orgRoles []string) []string {
+func buildEffectiveNotes(changes []EffectiveAccessChange, orgRoles []string, basePermKnown, pendingMemberInvite bool) []string {
 	seen := map[string]bool{}
 	for _, c := range changes {
 		for _, u := range c.Uncertainties {
@@ -271,7 +283,13 @@ func buildEffectiveNotes(changes []EffectiveAccessChange, orgRoles []string) []s
 		unobserved = append(unobserved, "repository visibility")
 	}
 	if len(unobserved) > 0 {
-		notes = append(notes, fmt.Sprintf("Projected from observed direct, team, and owner grants; %s are not observed.", joinList(unobserved)))
+		observed := "direct, team, and owner grants"
+		if basePermKnown {
+			observed = "direct, team, owner, and organisation base grants"
+		}
+		notes = append(notes, fmt.Sprintf("Projected from observed %s; %s are not observed.", observed, joinList(unobserved)))
+	} else if !basePermKnown && pendingMemberInvite {
+		notes = append(notes, "Organisation base permissions are not observed, so invited members may receive baseline repository access upon acceptance.")
 	}
 	if seen["masked_team_grant"] {
 		notes = append(notes, "Surviving child teams without an explicit repository update may retain direct grants that were previously masked by an ancestor's permission.")

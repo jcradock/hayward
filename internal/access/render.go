@@ -121,6 +121,13 @@ func (p *Plan) RenderWithOptions(w io.Writer, opts RenderOptions) {
 	summary := p.summarize(classifyPreview)
 
 	fmt.Fprintln(w, paint(c, ansiBold, p.Org))
+	if p.DefaultRepoPermission != "" && p.DefaultRepoPermission != "none" {
+		baseColor := ansiDim
+		if p.DefaultRepoPermission == "admin" {
+			baseColor = ansiBoldRed
+		}
+		fmt.Fprintf(w, "%s\n", paint(c, baseColor, fmt.Sprintf("Organisation base permission: %s (active members)", p.DefaultRepoPermission)))
+	}
 	if summary.TotalChanges > 0 {
 		renderChanges(w, "CHANGE", p.Changes, summary, "", c)
 		if err := opts.Limits.Check(p); err != nil {

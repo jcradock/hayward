@@ -125,6 +125,7 @@ func (p *Plan) ReviewID() string {
 	encoder := json.NewEncoder(hash)
 	encoder.Encode("hayward-review-v1")
 	encoder.Encode(config.Key(p.Org))
+	encoder.Encode(displayBasePermission(p.DefaultRepoPermission))
 	encoder.Encode(scope)
 	encoder.Encode(p.identities)
 	encoder.Encode(len(p.Blocked) > 0)

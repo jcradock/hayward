@@ -282,15 +282,18 @@ func projectEffectiveAccess(live *github.Live, changes []Change) EffectiveAccess
 		_, memberAfter := after.members[pair.user]
 		bEval := before.evaluate(pair.user, pair.repo, false)
 		aEval := after.evaluate(pair.user, pair.repo, true)
-		if ch, ok := compareEffective(login, repo, bEval, aEval, memberBefore, memberAfter, touched[pair]); ok {
+		if ch, ok := compareEffective(login, repo, bEval, aEval, memberBefore, memberAfter, touched[pair], before.basePermKnown); ok {
 			results = append(results, ch)
 		}
 	}
 
+	hasPendingNonAdminInvite := false
 	if len(pendingInvites) > 0 || len(pendingCollabs) > 0 {
 		pendingByPair := map[userRepoKey][]routeGrant{}
+		pendingOrgMember := map[string]bool{}
 		for _, inv := range pendingInvites {
 			uk := config.Key(inv.User)
+			pendingOrgMember[uk] = true
 			if inv.Permission == "admin" {
 				for rk := range after.repos {
 					k := userRepoKey{uk, rk}
@@ -298,6 +301,23 @@ func projectEffectiveAccess(live *github.Live, changes []Change) EffectiveAccess
 						perm:   "admin",
 						source: AccessSource{Kind: "org_owner", Label: "org owner"},
 					})
+					if after.basePerm == "admin" {
+						pendingByPair[k] = append(pendingByPair[k], routeGrant{
+							perm:   "admin",
+							source: orgBaseSource(),
+						})
+					}
+				}
+			} else {
+				hasPendingNonAdminInvite = true
+				if after.basePerm != "" {
+					for rk := range after.repos {
+						k := userRepoKey{uk, rk}
+						pendingByPair[k] = append(pendingByPair[k], routeGrant{
+							perm:   after.basePerm,
+							source: orgBaseSource(),
+						})
+					}
 				}
 			}
 			for _, slug := range inv.Teams {
@@ -324,7 +344,7 @@ func projectEffectiveAccess(live *github.Live, changes []Change) EffectiveAccess
 			activeRoutes := after.routes(pair.user, pair.repo, true)
 			activeAfter := combineRoutes(activeRoutes, true)
 			ifAccepted := combineRoutes(append(slices.Clone(activeRoutes), routes...), true)
-			if ch, ok := comparePending(login, repo, activeAfter, ifAccepted, memberBefore); ok {
+			if ch, ok := comparePending(login, repo, activeAfter, ifAccepted, memberBefore, before.basePermKnown, pendingOrgMember[pair.user]); ok {
 				results = append(results, ch)
 			}
 		}
@@ -334,6 +354,6 @@ func projectEffectiveAccess(live *github.Live, changes []Change) EffectiveAccess
 	return EffectiveAccess{
 		Summary: summarizeEffectiveAccess(results),
 		Changes: results,
-		Notes:   buildEffectiveNotes(results, slices.Sorted(maps.Keys(orgRoleSet))),
+		Notes:   buildEffectiveNotes(results, slices.Sorted(maps.Keys(orgRoleSet)), before.basePermKnown, hasPendingNonAdminInvite),
 	}
 }
