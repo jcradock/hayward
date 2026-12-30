@@ -204,20 +204,29 @@ func TestCLIEnforceOffboarding(t *testing.T) {
 func TestVerifyMemberRemoval(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
+		convert    bool
 		staleReads int
 		wantOK     bool
 		wantReads  int
 	}{
-		{"immediate", 0, true, 2},
-		{"delayed", 1, true, 3},
-		{"persistent", 2, false, 3},
+		{"immediate", false, 0, true, 2},
+		{"delayed", false, 1, true, 3},
+		{"persistent", false, 2, false, 3},
+		{"conversion delayed", true, 1, true, 3},
+		{"conversion persistent", true, 2, false, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sim := newSimGitHub(t, "acme")
 			sim.addMember("alice", 1, true)
 			sim.addMember("lee", 2, false)
 			sim.addRepo("app", false)
-			if err := os.WriteFile("hayward.yaml", []byte("version: 1\norganization: acme\nmembers: {alice: {role: admin}}\n"), 0600); err != nil {
+			cfg := "version: 1\norganization: acme\nmembers: {alice: {role: admin}}\n"
+			if tc.convert {
+				sim.oauthScopes = "admin:org, repo"
+				sim.setCollaborator("app", "lee", "pull")
+				cfg += "repositories: {app: {collaborators: {lee: read}}}\n"
+			}
+			if err := os.WriteFile("hayward.yaml", []byte(cfg), 0600); err != nil {
 				t.Fatal(err)
 			}
 			reads := 0
