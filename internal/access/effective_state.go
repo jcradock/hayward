@@ -278,15 +278,8 @@ func (s *accessState) teamAllRepos(slug string) map[string]bool {
 	return repos
 }
 
-func (s *accessState) userRepos(uk string, isAdmin bool) map[string]bool {
+func (s *accessState) userExplicitRepos(uk string) map[string]bool {
 	repos := map[string]bool{}
-	_, active := s.members[uk]
-	if isAdmin || (active && s.basePerm != "") {
-		for rk := range s.repos {
-			repos[rk] = true
-		}
-		return repos
-	}
 	for rk, d := range s.direct[uk] {
 		if d.perm != "" {
 			repos[rk] = true
@@ -298,6 +291,18 @@ func (s *accessState) userRepos(uk string, isAdmin bool) map[string]bool {
 		}
 	}
 	return repos
+}
+
+func (s *accessState) userRepos(uk string, isAdmin bool) map[string]bool {
+	_, active := s.members[uk]
+	if isAdmin || (active && s.basePerm != "") {
+		repos := make(map[string]bool, len(s.repos))
+		for rk := range s.repos {
+			repos[rk] = true
+		}
+		return repos
+	}
+	return s.userExplicitRepos(uk)
 }
 
 func (s *accessState) subtreeMembers(rootSlug string) []string {

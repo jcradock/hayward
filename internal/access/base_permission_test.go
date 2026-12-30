@@ -184,6 +184,99 @@ func TestBasePermissionEffectiveAccess(t *testing.T) {
 			t.Fatalf("expected sam/other loss of push on removal: %+v", samOther)
 		}
 	})
+
+	t.Run("compacts large baseline invites and removals while preserving exceptions, limits, and review binding", func(t *testing.T) {
+		buildLarge := func(perm string, inviteMode bool) (*config.Org, *github.Live) {
+			live := baseEffectiveLive()
+			delete(live.Members, "lee")
+			delete(live.Members, "sam")
+			live.DefaultRepoPermission = perm
+			head := &config.Org{
+				Name:       "acme",
+				Management: config.Management{Members: config.Authoritative, Teams: config.Unmanaged, Repositories: config.Unmanaged},
+				Members:    map[string]config.Member{"alice": {Login: "alice", Admin: true}},
+			}
+			for i := range 20 {
+				name := strings.Join([]string{"repo", string(rune('a' + i))}, "-")
+				live.Repos[name] = &github.Repo{ID: int64(500 + i), Name: name, Direct: map[string]github.DirectAccess{}}
+			}
+			for i := range 14 {
+				login := strings.Join([]string{"user", string(rune('a' + i))}, "-")
+				if inviteMode {
+					live.UserIDs[login] = int64(100 + i)
+					head.Members[login] = config.Member{Login: login}
+				} else {
+					live.Members[login] = github.Member{Login: login, ID: int64(100 + i)}
+				}
+			}
+			return head, live
+		}
+
+		headInv, liveInv := buildLarge("pull", true)
+		headInv.Management.Teams = config.Authoritative
+		headInv.Teams = map[string]config.Team{"ops": {Name: "Ops", Members: []string{"user-a"}}}
+		liveInv.Teams["ops"] = &github.Team{
+			ID: 10, Slug: "ops", Name: "Ops", Closed: true, Notifications: "notifications_enabled",
+			Members: map[string]github.TeamMember{},
+			Repos:   map[string]string{"repo-b": "admin"},
+		}
+		liveInv.Repos["repo-a"].Direct["user-a"] = github.DirectAccess{Login: "user-a", ID: 100, Permission: "push"}
+
+		planInv := Build(headInv, liveInv)
+		if len(planInv.EffectiveAccess.Changes) != 15 {
+			t.Fatalf("expected 1 explicit + 14 compact rows, got %d", len(planInv.EffectiveAccess.Changes))
+		}
+		if s := planInv.EffectiveAccess.Summary; s.People != 14 || s.Repositories != 20 || s.Total != 279 || s.AdminExposures != 1 || s.PendingAdminPaths != 1 {
+			t.Fatalf("unexpected compact invite summary: %+v", s)
+		}
+		var out strings.Builder
+		planInv.Render(&out, true, Limits{Changes: 25, Removals: 10})
+		for _, want := range []string{
+			"user-a: pending admin on repo-b via team:ops [pending admin path]",
+			"user-a: pending pull on 18 other organisation repositories via org base permission [pending acceptance]",
+			"user-b: pending pull on 20 organisation repositories via org base permission [pending acceptance]",
+		} {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("missing %q in:\n%s", want, out.String())
+			}
+		}
+
+		beforeID := planInv.ReviewID()
+		liveInv.Repos["repo-j"].ID++
+		if afterID := Build(headInv, liveInv).ReviewID(); afterID == beforeID {
+			t.Fatal("changing a baseline-covered repository ID did not invalidate ReviewID")
+		}
+		movedID := Build(headInv, liveInv).ReviewID()
+		delete(liveInv.Repos["repo-a"].Direct, "user-a")
+		liveInv.Repos["repo-c"].Direct["user-a"] = github.DirectAccess{Login: "user-a", ID: 100, Permission: "push"}
+		if nextID := Build(headInv, liveInv).ReviewID(); nextID == movedID {
+			t.Fatal("moving an excluded repository exception with identical repo_count did not invalidate ReviewID")
+		}
+
+		headAdmin, liveAdmin := buildLarge("admin", true)
+		planAdmin := Build(headAdmin, liveAdmin)
+		if len(planAdmin.EffectiveAccess.Changes) != 14 || planAdmin.AdminExposures() != 280 {
+			t.Fatalf("expected 14 compact rows and 280 admin exposures, got rows=%d exposures=%d", len(planAdmin.EffectiveAccess.Changes), planAdmin.AdminExposures())
+		}
+		cap := 200
+		if err := (Limits{Changes: 25, Removals: 10, MaxAdminExposures: &cap}).Check(planAdmin); err == nil {
+			t.Fatal("expected --max-admin-exposures=200 to reject 280 compacted pending admin exposures")
+		}
+
+		headRem, liveRem := buildLarge("pull", false)
+		liveRem.Teams["ops"] = &github.Team{
+			ID: 10, Slug: "ops", Name: "Ops", Closed: true, Notifications: "notifications_enabled",
+			Members: map[string]github.TeamMember{"user-a": {Login: "user-a"}},
+			Repos:   map[string]string{"repo-a": "admin"},
+		}
+		planRem := Build(headRem, liveRem)
+		if len(planRem.EffectiveAccess.Changes) != 15 {
+			t.Fatalf("expected 1 explicit + 14 compact removal rows, got %d", len(planRem.EffectiveAccess.Changes))
+		}
+		if s := planRem.EffectiveAccess.Summary; s.People != 14 || s.Repositories != 20 || s.Losses != 280 || s.Total != 280 {
+			t.Fatalf("unexpected compact removal summary: %+v", s)
+		}
+	})
 }
 
 func TestBasePermissionReviewBinding(t *testing.T) {

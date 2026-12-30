@@ -67,12 +67,17 @@ func (b *builder) recordReviewTargets() {
 			ids["role:"+c.Permission] = b.live.RoleIDs[c.Permission]
 		}
 	}
+	hasCompactBaseline := false
 	for _, ch := range b.plan.EffectiveAccess.Changes {
 		uk, rk := config.Key(ch.User), config.Key(ch.Repo)
 		if id := b.lookupUserID(uk, rk); id != 0 {
 			ids["user:"+uk] = id
 		}
-		repo(rk)
+		if ch.RepoCount > 0 {
+			hasCompactBaseline = true
+		} else {
+			repo(rk)
+		}
 		for _, sources := range [][]AccessSource{ch.BeforeSources, ch.AfterSources} {
 			for _, src := range sources {
 				team(src.Team)
@@ -80,6 +85,11 @@ func (b *builder) recordReviewTargets() {
 					team(slug)
 				}
 			}
+		}
+	}
+	if hasCompactBaseline {
+		for rk := range b.live.Repos {
+			repo(rk)
 		}
 	}
 	b.plan.identities = ids
@@ -147,11 +157,24 @@ func (p *Plan) ReviewID() string {
 	}
 	for _, ch := range p.EffectiveAccess.Changes {
 		ch.User, ch.Repo = config.Key(ch.User), config.Key(ch.Repo)
+		ch.ExcludedRepos = canonicalKeys(ch.ExcludedRepos)
 		ch.BeforeSources = canonicalSources(ch.BeforeSources)
 		ch.AfterSources = canonicalSources(ch.AfterSources)
 		encoder.Encode(ch)
 	}
 	return "sha256:" + hex.EncodeToString(hash.Sum(nil))
+}
+
+func canonicalKeys(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, len(in))
+	for i, s := range in {
+		out[i] = config.Key(s)
+	}
+	slices.Sort(out)
+	return out
 }
 
 func canonicalSources(in []AccessSource) []AccessSource {

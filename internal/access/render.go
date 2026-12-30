@@ -229,15 +229,41 @@ type effectiveAccessGroup struct {
 	AfterSource           string
 	Uncertainties         string
 	Repos                 []string
+	BaselineRepos         int
+	HasNamedRepos         bool
 }
 
 func groupEffectiveChanges(changes []EffectiveAccessChange) []effectiveAccessGroup {
 	var groups []effectiveAccessGroup
 	index := map[string]int{}
+	namedByUser := map[string]bool{}
+	for _, ch := range changes {
+		if ch.Repo != "" {
+			namedByUser[ch.User] = true
+		}
+	}
 	for _, ch := range changes {
 		beforeSrc := formatAccessSources(ch.BeforeSources)
 		afterSrc := formatAccessSources(ch.AfterSources)
 		unc := strings.Join(ch.Uncertainties, ",")
+		if ch.Repo == "" && ch.RepoCount > 0 {
+			groups = append(groups, effectiveAccessGroup{
+				User:                  ch.User,
+				Direction:             ch.Direction,
+				Before:                ch.Before,
+				After:                 ch.After,
+				Pending:               ch.Pending,
+				AdminExposure:         ch.AdminExposure,
+				PossibleAdminExposure: ch.PossibleAdminExposure,
+				Certainty:             ch.Certainty,
+				BeforeSource:          beforeSrc,
+				AfterSource:           afterSrc,
+				Uncertainties:         unc,
+				BaselineRepos:         ch.RepoCount,
+				HasNamedRepos:         namedByUser[ch.User],
+			})
+			continue
+		}
 		key := strings.Join([]string{
 			ch.User,
 			string(ch.Direction),
@@ -344,14 +370,21 @@ func renderEffectiveAccess(w io.Writer, ea EffectiveAccess, opts RenderOptions) 
 }
 
 func formatEffectiveGroupLine(g effectiveAccessGroup, all, color bool) string {
-	repoText := g.Repos[0]
-	if len(g.Repos) > 1 {
-		if all || len(g.Repos) <= maxCompactEffectiveRepos {
-			repoText = fmt.Sprintf("%s (%s)", plural(len(g.Repos), "repository", "repositories"), strings.Join(g.Repos, ", "))
+	var repoText string
+	switch {
+	case g.BaselineRepos > 0:
+		if g.HasNamedRepos {
+			repoText = plural(g.BaselineRepos, "other organisation repository", "other organisation repositories")
 		} else {
-			shown := strings.Join(g.Repos[:maxCompactEffectiveRepos], ", ")
-			repoText = fmt.Sprintf("%s (%s, +%d more)", plural(len(g.Repos), "repository", "repositories"), shown, len(g.Repos)-maxCompactEffectiveRepos)
+			repoText = plural(g.BaselineRepos, "organisation repository", "organisation repositories")
 		}
+	case len(g.Repos) == 1:
+		repoText = g.Repos[0]
+	case all || len(g.Repos) <= maxCompactEffectiveRepos:
+		repoText = fmt.Sprintf("%s (%s)", plural(len(g.Repos), "repository", "repositories"), strings.Join(g.Repos, ", "))
+	default:
+		shown := strings.Join(g.Repos[:maxCompactEffectiveRepos], ", ")
+		repoText = fmt.Sprintf("%s (%s, +%d more)", plural(len(g.Repos), "repository", "repositories"), shown, len(g.Repos)-maxCompactEffectiveRepos)
 	}
 
 	var action, actionColor string

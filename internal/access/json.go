@@ -177,6 +177,9 @@ func BuildJSONReport(plan *Plan, opts JSONOptions, apply *JSONApply, runErr erro
 
 	effectiveChanges := make([]EffectiveAccessChange, len(plan.EffectiveAccess.Changes))
 	for i, ch := range plan.EffectiveAccess.Changes {
+		if len(ch.ExcludedRepos) > 0 {
+			ch.ExcludedRepos = nonNilSlice(ch.ExcludedRepos)
+		}
 		ch.BeforeSources = nonNilSlice(ch.BeforeSources)
 		ch.AfterSources = nonNilSlice(ch.AfterSources)
 		ch.Uncertainties = nonNilSlice(ch.Uncertainties)

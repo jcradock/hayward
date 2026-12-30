@@ -176,14 +176,23 @@ func sortEffectiveChanges(changes []EffectiveAccessChange) {
 		if b.Pending {
 			pB = 1
 		}
+		cA, cB := 0, 0
+		if a.Repo == "" && a.RepoCount > 0 {
+			cA = 1
+		}
+		if b.Repo == "" && b.RepoCount > 0 {
+			cB = 1
+		}
 		return cmp.Or(
 			cmp.Compare(effectivePriority(a), effectivePriority(b)),
 			cmp.Compare(config.Rank(b.After), config.Rank(a.After)),
 			cmp.Compare(config.Rank(b.Before), config.Rank(a.Before)),
 			strings.Compare(config.Key(a.User), config.Key(b.User)),
 			strings.Compare(a.User, b.User),
+			cmp.Compare(cA, cB),
 			strings.Compare(config.Key(a.Repo), config.Key(b.Repo)),
 			strings.Compare(a.Repo, b.Repo),
+			cmp.Compare(b.RepoCount, a.RepoCount),
 			cmp.Compare(pA, pB),
 		)
 	})
@@ -223,49 +232,110 @@ func effectivePriority(c EffectiveAccessChange) int {
 	}
 }
 
+func effectiveChangeWeight(c EffectiveAccessChange) int {
+	return max(c.RepoCount, 1)
+}
+
 func summarizeEffectiveAccess(changes []EffectiveAccessChange) EffectiveAccessSummary {
-	s := EffectiveAccessSummary{Total: len(changes)}
+	var s EffectiveAccessSummary
 	people, repos := map[string]bool{}, map[string]bool{}
+	var compactRows []EffectiveAccessChange
 	for _, c := range changes {
 		people[config.Key(c.User)] = true
-		repos[config.Key(c.Repo)] = true
+		weight := effectiveChangeWeight(c)
+		s.Total += weight
+		if c.Repo != "" {
+			repos[config.Key(c.Repo)] = true
+		} else if c.RepoCount > 0 {
+			compactRows = append(compactRows, c)
+		}
 		switch c.Direction {
 		case AccessGain:
-			s.Gains++
+			s.Gains += weight
 		case AccessUpgrade:
-			s.Upgrades++
+			s.Upgrades += weight
 		case AccessDowngrade:
-			s.Downgrades++
+			s.Downgrades += weight
 		case AccessLoss:
-			s.Losses++
+			s.Losses += weight
 		case AccessRetained:
-			s.Retained++
+			s.Retained += weight
 		case AccessChange:
-			s.Changes++
+			s.Changes += weight
 		}
 		if c.Pending {
-			s.Pending++
+			s.Pending += weight
 		}
 		if c.AdminExposure {
-			s.AdminExposures++
+			s.AdminExposures += weight
 			switch c.Certainty {
 			case CertaintyDefinite:
-				s.DefiniteAdminEscalations++
+				s.DefiniteAdminEscalations += weight
 			case CertaintyKnownPath:
-				s.KnownAdminPaths++
+				s.KnownAdminPaths += weight
 			case CertaintyPending:
-				s.PendingAdminPaths++
+				s.PendingAdminPaths += weight
 			}
 		}
 		if c.PossibleAdminExposure {
-			s.PossibleAdminPaths++
+			s.PossibleAdminPaths += weight
 		}
 	}
-	s.People, s.Repositories = len(people), len(repos)
+	s.People = len(people)
+	s.Repositories = countAffectedRepos(repos, compactRows)
 	return s
 }
 
-func buildEffectiveNotes(changes []EffectiveAccessChange, orgRoles []string, basePermKnown, pendingMemberInvite bool) []string {
+func countAffectedRepos(explicit map[string]bool, compact []EffectiveAccessChange) int {
+	if len(compact) == 0 {
+		return len(explicit)
+	}
+	totalBase := 0
+	var smallestExcluded []string
+	hasFullCoverage := false
+	for _, c := range compact {
+		baseCount := c.RepoCount + len(c.ExcludedRepos)
+		if baseCount > totalBase {
+			totalBase = baseCount
+		}
+		if len(c.ExcludedRepos) == 0 {
+			hasFullCoverage = true
+		} else if smallestExcluded == nil || len(c.ExcludedRepos) < len(smallestExcluded) {
+			smallestExcluded = c.ExcludedRepos
+		}
+	}
+	if hasFullCoverage {
+		return max(totalBase, len(explicit))
+	}
+	excludedSets := make([]map[string]bool, len(compact))
+	for i, c := range compact {
+		m := make(map[string]bool, len(c.ExcludedRepos))
+		for _, r := range c.ExcludedRepos {
+			m[config.Key(r)] = true
+		}
+		excludedSets[i] = m
+	}
+	unaffected := 0
+	for _, r := range smallestExcluded {
+		rk := config.Key(r)
+		if explicit[rk] {
+			continue
+		}
+		excludedEverywhere := true
+		for _, set := range excludedSets {
+			if !set[rk] {
+				excludedEverywhere = false
+				break
+			}
+		}
+		if excludedEverywhere {
+			unaffected++
+		}
+	}
+	return max(totalBase-unaffected, len(explicit))
+}
+
+func buildEffectiveNotes(changes []EffectiveAccessChange, orgRoles []string, basePermKnown, pendingMemberInvite, compactedBaseline bool) []string {
 	seen := map[string]bool{}
 	for _, c := range changes {
 		for _, u := range c.Uncertainties {
@@ -290,6 +360,9 @@ func buildEffectiveNotes(changes []EffectiveAccessChange, orgRoles []string, bas
 		notes = append(notes, fmt.Sprintf("Projected from observed %s; %s are not observed.", observed, joinList(unobserved)))
 	} else if !basePermKnown && pendingMemberInvite {
 		notes = append(notes, "Organisation base permissions are not observed, so invited members may receive baseline repository access upon acceptance.")
+	}
+	if compactedBaseline {
+		notes = append(notes, "Baseline-only organisation repository access is summarised per person for large plans; explicit repository exceptions are listed individually.")
 	}
 	if seen["masked_team_grant"] {
 		notes = append(notes, "Surviving child teams without an explicit repository update may retain direct grants that were previously masked by an ancestor's permission.")
