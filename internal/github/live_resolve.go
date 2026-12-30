@@ -11,9 +11,35 @@ import (
 	"github.com/jcradock/hayward/internal/config"
 )
 
+func (l *Live) CloneForResolve() *Live {
+	return &Live{
+		Seats:           l.Seats,
+		FilledSeats:     l.FilledSeats,
+		Members:         l.Members,
+		Invitations:     l.Invitations,
+		Teams:           l.Teams,
+		Repos:           l.Repos,
+		RoleIDs:         l.RoleIDs,
+		TeamRoles:       l.TeamRoles,
+		UserRoles:       l.UserRoles,
+		RepoAliases:     map[string]string{},
+		MissingUsers:    map[string]bool{},
+		UserIDs:         map[string]int64{},
+		RepoInvitations: map[string][]RepoInvitation{},
+	}
+}
+
 func (c *Client) Resolve(ctx context.Context, live *Live, org *config.Org, allInvitations bool, recheck ...string) error {
+	return c.resolve(ctx, live, org, allInvitations, nil, recheck...)
+}
+
+func (c *Client) ResolveReuse(ctx context.Context, live *Live, org *config.Org, allInvitations bool, reuse *Live, recheck ...string) error {
+	return c.resolve(ctx, live, org, allInvitations, reuse, recheck...)
+}
+
+func (c *Client) resolve(ctx context.Context, live *Live, org *config.Org, allInvitations bool, reuse *Live, recheck ...string) error {
 	for _, key := range slices.Sorted(maps.Keys(org.Repos)) {
-		if err := c.resolveRepo(ctx, live, org.Name, key, org.Repos[key].Name); err != nil {
+		if err := c.resolveRepo(ctx, live, org.Name, key, org.Repos[key].Name, reuse); err != nil {
 			return withOrg(org.Name, err)
 		}
 	}
@@ -33,7 +59,7 @@ func (c *Client) Resolve(ctx context.Context, live *Live, org *config.Org, allIn
 	}
 	for key, member := range org.Members {
 		if !active[key] && (member.ID == 0 || byID[member.ID] == "") {
-			if err := c.resolveUser(ctx, live, member.Login); err != nil {
+			if err := c.resolveUser(ctx, live, member.Login, reuse); err != nil {
 				return withOrg(org.Name, err)
 			}
 		}
@@ -63,7 +89,7 @@ func (c *Client) Resolve(ctx context.Context, live *Live, org *config.Org, allIn
 			if _, has := repo.Direct[target]; !has {
 				check[key] = true
 				if _, member := live.Members[target]; !member {
-					if err := c.resolveUser(ctx, live, collaborator.Login); err != nil {
+					if err := c.resolveUser(ctx, live, collaborator.Login, reuse); err != nil {
 						return withOrg(org.Name, err)
 					}
 				}
@@ -81,17 +107,27 @@ func (c *Client) Resolve(ctx context.Context, live *Live, org *config.Org, allIn
 		}
 	}
 	for _, key := range slices.Sorted(maps.Keys(check)) {
-		if err := c.fetchRepoInvitations(ctx, live, org.Name, key); err != nil {
+		if err := c.fetchRepoInvitations(ctx, live, org.Name, key, reuse); err != nil {
 			return withOrg(org.Name, err)
 		}
 	}
 	return nil
 }
 
-func (c *Client) resolveUser(ctx context.Context, live *Live, login string) error {
+func (c *Client) resolveUser(ctx context.Context, live *Live, login string, reuse *Live) error {
 	key := config.Key(login)
 	if _, done := live.UserIDs[key]; done || live.MissingUsers[key] {
 		return nil
+	}
+	if reuse != nil {
+		if id, ok := reuse.UserIDs[key]; ok {
+			live.UserIDs[key] = id
+			return nil
+		}
+		if reuse.MissingUsers[key] {
+			live.MissingUsers[key] = true
+			return nil
+		}
 	}
 	var user struct {
 		ID int64 `json:"id"`
@@ -105,9 +141,15 @@ func (c *Client) resolveUser(ctx context.Context, live *Live, login string) erro
 	return err
 }
 
-func (c *Client) resolveRepo(ctx context.Context, live *Live, org, key, name string) error {
+func (c *Client) resolveRepo(ctx context.Context, live *Live, org, key, name string, reuse *Live) error {
 	if _, exists := live.Repos[key]; exists {
 		return nil
+	}
+	if reuse != nil {
+		if alias, ok := reuse.RepoAliases[key]; ok {
+			live.RepoAliases[key] = alias
+			return nil
+		}
 	}
 	var current struct {
 		Name  string `json:"name"`
@@ -136,7 +178,13 @@ func (c *Client) resolveRepo(ctx context.Context, live *Live, org, key, name str
 	return nil
 }
 
-func (c *Client) fetchRepoInvitations(ctx context.Context, live *Live, org, key string) error {
+func (c *Client) fetchRepoInvitations(ctx context.Context, live *Live, org, key string, reuse *Live) error {
+	if reuse != nil {
+		if invitations, ok := reuse.RepoInvitations[key]; ok {
+			live.RepoInvitations[key] = invitations
+			return nil
+		}
+	}
 	invitations, err := list[struct {
 		ID          int64     `json:"id"`
 		Permissions string    `json:"permissions"`
