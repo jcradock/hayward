@@ -62,18 +62,19 @@ type Finding struct {
 }
 
 type Plan struct {
-	Org             string
-	Scope           PlanScope
-	Changes         []Change
-	EffectiveAccess EffectiveAccess
-	Warnings        []string
-	Waiting         []string
-	Undeclared      []Finding
-	Renamed         []string
-	Blocked         []string
-	renames         []renameRecord
-	waiting         []waitingRecord
-	identities      map[string]int64
+	Org                   string
+	DefaultRepoPermission string
+	Scope                 PlanScope
+	Changes               []Change
+	EffectiveAccess       EffectiveAccess
+	Warnings              []string
+	Waiting               []string
+	Undeclared            []Finding
+	Renamed               []string
+	Blocked               []string
+	renames               []renameRecord
+	waiting               []waitingRecord
+	identities            map[string]int64
 }
 
 func (p *Plan) Removals() int {
@@ -119,7 +120,8 @@ func BuildWithOptions(head *config.Org, live *github.Live, opts BuildOptions) *P
 	b := &builder{
 		head: head, live: live,
 		plan: &Plan{
-			Org: head.Name,
+			Org:                   head.Name,
+			DefaultRepoPermission: displayBasePermission(live.DefaultRepoPermission),
 			Scope: PlanScope{
 				Members:      head.Management.Members,
 				Teams:        head.Management.Teams,

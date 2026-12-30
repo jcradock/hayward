@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/jcradock/hayward/internal/config"
 )
@@ -10,11 +11,12 @@ import (
 func (c *Client) fetchSeats(ctx context.Context, org string, live *Live) error {
 	c.orgRepos = orgRepoCounts{}
 	var result struct {
-		Type              string `json:"type"`
-		PublicRepos       *int   `json:"public_repos"`
-		TotalPrivateRepos *int   `json:"total_private_repos"`
-		OwnedPrivateRepos *int   `json:"owned_private_repos"`
-		Plan              *struct {
+		Type                        string  `json:"type"`
+		DefaultRepositoryPermission *string `json:"default_repository_permission"`
+		PublicRepos                 *int    `json:"public_repos"`
+		TotalPrivateRepos           *int    `json:"total_private_repos"`
+		OwnedPrivateRepos           *int    `json:"owned_private_repos"`
+		Plan                        *struct {
 			Name   string `json:"name"`
 			Seats  int    `json:"seats"`
 			Filled int    `json:"filled_seats"`
@@ -42,12 +44,25 @@ func (c *Client) fetchSeats(ctx context.Context, org string, live *Live) error {
 		totalPrivate: result.TotalPrivateRepos,
 		ownedPrivate: result.OwnedPrivateRepos,
 	}
+	live.DefaultRepoPermission = parseDefaultRepoPermission(result.DefaultRepositoryPermission)
 	if result.Plan == nil {
 		fmt.Fprintln(c.Log, "this token cannot read the plan, so seats are not checked")
 	} else if result.Plan.Name != "free" {
 		live.Seats, live.FilledSeats = result.Plan.Seats, result.Plan.Filled
 	}
 	return nil
+}
+
+func parseDefaultRepoPermission(raw *string) string {
+	if raw == nil {
+		return ""
+	}
+	switch p := permission(strings.TrimSpace(*raw)); p {
+	case "none", "pull", "push", "admin":
+		return p
+	default:
+		return ""
+	}
 }
 
 func (c *Client) fetchMembers(ctx context.Context, org string, live *Live) error {

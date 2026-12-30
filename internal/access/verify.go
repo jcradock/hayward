@@ -32,19 +32,20 @@ type Verification struct {
 }
 
 type JSONVerification struct {
-	Attempted           bool               `json:"attempted"`
-	OffboardingEnforced bool               `json:"offboarding_enforced,omitempty"`
-	OK                  bool               `json:"ok"`
-	Error               string             `json:"error,omitempty"`
-	Summary             JSONSummary        `json:"summary"`
-	Changes             []JSONChange       `json:"changes"`
-	Warnings            []string           `json:"warnings,omitempty"`
-	Blocked             []string           `json:"blocked"`
-	Renamed             []string           `json:"renamed"`
-	Waiting             []string           `json:"waiting"`
-	Undeclared          []JSONFinding      `json:"undeclared"`
-	Offboarding         []OffboardingEntry `json:"offboarding"`
-	Notes               []string           `json:"notes"`
+	Attempted             bool               `json:"attempted"`
+	OffboardingEnforced   bool               `json:"offboarding_enforced,omitempty"`
+	OK                    bool               `json:"ok"`
+	Error                 string             `json:"error,omitempty"`
+	DefaultRepoPermission string             `json:"default_repository_permission,omitempty"`
+	Summary               JSONSummary        `json:"summary"`
+	Changes               []JSONChange       `json:"changes"`
+	Warnings              []string           `json:"warnings,omitempty"`
+	Blocked               []string           `json:"blocked"`
+	Renamed               []string           `json:"renamed"`
+	Waiting               []string           `json:"waiting"`
+	Undeclared            []JSONFinding      `json:"undeclared"`
+	Offboarding           []OffboardingEntry `json:"offboarding"`
+	Notes                 []string           `json:"notes"`
 }
 
 func HasOffboardingTargets(plan *Plan) bool {
@@ -154,6 +155,12 @@ func enforceOffboardingEntry(e *OffboardingEntry, allowed map[string]string) {
 
 	if e.ActiveMember {
 		violations = append(violations, fmt.Sprintf("still an active organisation member (%s)", e.OrgRole))
+		if e.BasePermission != "" {
+			violations = append(violations, fmt.Sprintf("retains organisation base permission (%s)", e.BasePermission))
+		}
+	}
+	if (e.ActiveMember || e.PendingOrgInvitation != nil) && slices.Contains(e.Unknowns, "org_base_permission") {
+		unverifiable = append(unverifiable, "organisation base permission was not observed")
 	}
 	for _, team := range e.Teams {
 		violations = append(violations, fmt.Sprintf("still a member of team %s (%s)", team.Slug, team.Role))
@@ -269,6 +276,7 @@ func (v *Verification) ToJSON() *JSONVerification {
 	}
 	if v.Plan != nil {
 		rep := BuildJSONReport(v.Plan, JSONOptions{}, nil, nil)
+		out.DefaultRepoPermission = rep.DefaultRepoPermission
 		out.Summary = rep.Summary
 		out.Changes = rep.Changes
 		out.Warnings = rep.Warnings
@@ -353,6 +361,9 @@ func renderOffboarding(w io.Writer, entries []OffboardingEntry, opts RenderOptio
 			fmt.Fprintf(w, "    %s %s (%s)\n", paint(c, signColor, sign), e.User, action)
 			if e.ActiveMember {
 				fmt.Fprintf(w, "      active organisation member (%s)\n", e.OrgRole)
+				if e.BasePermission != "" {
+					fmt.Fprintf(w, "      organisation base permission: %s (all organisation repositories)\n", e.BasePermission)
+				}
 			}
 			if len(e.OrgRoles) > 0 {
 				fmt.Fprintf(w, "      organisation roles: %s\n", strings.Join(e.OrgRoles, ", "))

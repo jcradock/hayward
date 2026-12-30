@@ -25,12 +25,44 @@ type simTeam struct {
 }
 
 type accessState struct {
-	members   map[string]github.Member
-	teams     map[string]*simTeam
-	userTeams map[string]map[string]bool
-	repos     map[string]string
-	direct    map[string]map[string]simDirect
-	logins    map[string]string
+	members       map[string]github.Member
+	teams         map[string]*simTeam
+	userTeams     map[string]map[string]bool
+	repos         map[string]string
+	direct        map[string]map[string]simDirect
+	logins        map[string]string
+	basePerm      string
+	basePermKnown bool
+}
+
+func parseBasePermission(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "none":
+		return "", true
+	case "read", "pull":
+		return "pull", true
+	case "write", "push":
+		return "push", true
+	case "admin":
+		return "admin", true
+	default:
+		return "", false
+	}
+}
+
+func displayBasePermission(raw string) string {
+	perm, known := parseBasePermission(raw)
+	if !known {
+		return ""
+	}
+	if perm == "" {
+		return "none"
+	}
+	return perm
+}
+
+func orgBaseSource() AccessSource {
+	return AccessSource{Kind: "org_base", Label: "org base permission"}
 }
 
 type userRepoKey struct{ user, repo string }
@@ -54,13 +86,16 @@ type evaluatedAccess struct {
 }
 
 func newAccessState(live *github.Live) *accessState {
+	basePerm, basePermKnown := parseBasePermission(live.DefaultRepoPermission)
 	s := &accessState{
-		members:   make(map[string]github.Member, len(live.Members)),
-		teams:     make(map[string]*simTeam, len(live.Teams)),
-		userTeams: map[string]map[string]bool{},
-		repos:     make(map[string]string, len(live.Repos)),
-		direct:    map[string]map[string]simDirect{},
-		logins:    make(map[string]string, len(live.Members)),
+		members:       make(map[string]github.Member, len(live.Members)),
+		teams:         make(map[string]*simTeam, len(live.Teams)),
+		userTeams:     map[string]map[string]bool{},
+		repos:         make(map[string]string, len(live.Repos)),
+		direct:        map[string]map[string]simDirect{},
+		logins:        make(map[string]string, len(live.Members)),
+		basePerm:      basePerm,
+		basePermKnown: basePermKnown,
 	}
 	for k, m := range live.Members {
 		key := config.Key(firstNonEmpty(m.Login, k))
@@ -151,12 +186,14 @@ func newAccessState(live *github.Live) *accessState {
 
 func (s *accessState) clone() *accessState {
 	c := &accessState{
-		members:   maps.Clone(s.members),
-		teams:     make(map[string]*simTeam, len(s.teams)),
-		userTeams: make(map[string]map[string]bool, len(s.userTeams)),
-		repos:     maps.Clone(s.repos),
-		direct:    make(map[string]map[string]simDirect, len(s.direct)),
-		logins:    maps.Clone(s.logins),
+		members:       maps.Clone(s.members),
+		teams:         make(map[string]*simTeam, len(s.teams)),
+		userTeams:     make(map[string]map[string]bool, len(s.userTeams)),
+		repos:         maps.Clone(s.repos),
+		direct:        make(map[string]map[string]simDirect, len(s.direct)),
+		logins:        maps.Clone(s.logins),
+		basePerm:      s.basePerm,
+		basePermKnown: s.basePermKnown,
 	}
 	for slug, t := range s.teams {
 		c.teams[slug] = &simTeam{
@@ -241,14 +278,8 @@ func (s *accessState) teamAllRepos(slug string) map[string]bool {
 	return repos
 }
 
-func (s *accessState) userRepos(uk string, isAdmin bool) map[string]bool {
+func (s *accessState) userExplicitRepos(uk string) map[string]bool {
 	repos := map[string]bool{}
-	if isAdmin {
-		for rk := range s.repos {
-			repos[rk] = true
-		}
-		return repos
-	}
 	for rk, d := range s.direct[uk] {
 		if d.perm != "" {
 			repos[rk] = true
@@ -260,6 +291,18 @@ func (s *accessState) userRepos(uk string, isAdmin bool) map[string]bool {
 		}
 	}
 	return repos
+}
+
+func (s *accessState) userRepos(uk string, isAdmin bool) map[string]bool {
+	_, active := s.members[uk]
+	if isAdmin || (active && s.basePerm != "") {
+		repos := make(map[string]bool, len(s.repos))
+		for rk := range s.repos {
+			repos[rk] = true
+		}
+		return repos
+	}
+	return s.userExplicitRepos(uk)
 }
 
 func (s *accessState) subtreeMembers(rootSlug string) []string {
@@ -350,8 +393,13 @@ func (s *accessState) bestTeamPerm(uk, rk string) string {
 
 func (s *accessState) routes(uk, rk string, postPlan bool) []routeGrant {
 	var routes []routeGrant
-	if m, ok := s.members[uk]; ok && m.Admin {
-		routes = append(routes, routeGrant{perm: "admin", source: AccessSource{Kind: "org_owner", Label: "org owner"}})
+	if m, ok := s.members[uk]; ok {
+		if m.Admin {
+			routes = append(routes, routeGrant{perm: "admin", source: AccessSource{Kind: "org_owner", Label: "org owner"}})
+		}
+		if s.basePerm != "" {
+			routes = append(routes, routeGrant{perm: s.basePerm, source: orgBaseSource()})
+		}
 	}
 	if d, ok := s.direct[uk][rk]; ok && d.perm != "" {
 		src := AccessSource{Kind: "direct", Label: "direct"}
@@ -478,8 +526,8 @@ func dedupeSortSources(sources []AccessSource) []AccessSource {
 		return nil
 	}
 	kindOrder := map[string]int{
-		"org_owner": 0, "direct": 1, "direct_retained": 2, "direct_overall": 3,
-		"team": 4, "inherited_team": 5, "masked_team": 6,
+		"org_owner": 0, "org_base": 1, "direct": 2, "direct_retained": 3, "direct_overall": 4,
+		"team": 5, "inherited_team": 6, "masked_team": 7,
 	}
 	slices.SortFunc(sources, func(a, b AccessSource) int {
 		return cmp.Or(cmp.Compare(kindOrder[a.Kind], kindOrder[b.Kind]), strings.Compare(a.Label, b.Label))

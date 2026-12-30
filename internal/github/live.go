@@ -13,19 +13,20 @@ import (
 )
 
 type Live struct {
-	Seats           int
-	FilledSeats     int
-	Members         map[string]Member
-	Invitations     []Invitation
-	Teams           map[string]*Team
-	Repos           map[string]*Repo
-	RoleIDs         map[string]int64
-	TeamRoles       map[string][]string
-	UserRoles       map[string][]string
-	RepoAliases     map[string]string
-	MissingUsers    map[string]bool
-	UserIDs         map[string]int64
-	RepoInvitations map[string][]RepoInvitation
+	Seats                 int
+	FilledSeats           int
+	DefaultRepoPermission string
+	Members               map[string]Member
+	Invitations           []Invitation
+	Teams                 map[string]*Team
+	Repos                 map[string]*Repo
+	RoleIDs               map[string]int64
+	TeamRoles             map[string][]string
+	UserRoles             map[string][]string
+	RepoAliases           map[string]string
+	MissingUsers          map[string]bool
+	UserIDs               map[string]int64
+	RepoInvitations       map[string][]RepoInvitation
 }
 
 type Member struct {

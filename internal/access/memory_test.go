@@ -8,11 +8,12 @@ import (
 	"github.com/jcradock/hayward/internal/github"
 )
 
-func BenchmarkBuildSingleTeamJoin(b *testing.B) {
+func benchmarkSingleTeamJoin(b *testing.B, defaultRepoPerm string) {
 	live := &github.Live{
-		Members: map[string]github.Member{},
-		Teams:   map[string]*github.Team{},
-		Repos:   map[string]*github.Repo{},
+		DefaultRepoPermission: defaultRepoPerm,
+		Members:               map[string]github.Member{},
+		Teams:                 map[string]*github.Team{},
+		Repos:                 map[string]*github.Repo{},
 	}
 	head := &config.Org{
 		Name:       "acme",
@@ -46,14 +47,30 @@ func BenchmarkBuildSingleTeamJoin(b *testing.B) {
 	}
 }
 
+func BenchmarkBuildSingleTeamJoin(b *testing.B) {
+	benchmarkSingleTeamJoin(b, "")
+}
+
 func TestBuildSingleTeamJoinMemory(t *testing.T) {
 	const maxBytes = 192 * 1024
-	result := testing.Benchmark(BenchmarkBuildSingleTeamJoin)
-	if result.N == 0 {
-		t.Fatal("BenchmarkBuildSingleTeamJoin failed to produce a plan")
-	}
-	t.Log(result.MemString())
-	if got := result.AllocedBytesPerOp(); got > maxBytes {
-		t.Fatalf("planning one team join allocated %d bytes per plan, limit %d", got, maxBytes)
+	for _, tc := range []struct {
+		name string
+		perm string
+	}{
+		{"unknown base permission", ""},
+		{"read base permission", "pull"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := testing.Benchmark(func(b *testing.B) {
+				benchmarkSingleTeamJoin(b, tc.perm)
+			})
+			if result.N == 0 {
+				t.Fatal("benchmark failed to produce a plan")
+			}
+			t.Log(result.MemString())
+			if got := result.AllocedBytesPerOp(); got > maxBytes {
+				t.Fatalf("planning one team join allocated %d bytes per plan, limit %d", got, maxBytes)
+			}
+		})
 	}
 }
