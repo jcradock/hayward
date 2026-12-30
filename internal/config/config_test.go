@@ -98,40 +98,39 @@ func TestTeamMemberManagement(t *testing.T) {
 	o, err := load(`
 management: {teams: partial}
 teams:
-  sso-eng:
-    name: SSO Eng
-    management: {members: unmanaged}
-    parent: external-parent
-    org_roles: [security]
-  core:
-    name: Core
-    management: {members: authoritative}
-    members: [alice]
-  ops:
-    name: Ops
+  sso-eng: {name: SSO Eng, management: {members: unmanaged}, parent: external-parent, org_roles: [security]}
+  core: {name: Core, management: {members: authoritative}, members: [alice]}
+  empty-mgmt: {name: Empty Mgmt, management: {}}
+  ops: {name: Ops}
 `, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if o.TeamMemberManagement(o.Teams["sso-eng"]) != Unmanaged {
-		t.Fatalf("sso-eng mode = %q, want unmanaged", o.TeamMemberManagement(o.Teams["sso-eng"]))
+	if o.TeamMemberManagement(o.Teams["sso-eng"]) != Unmanaged || !o.ManagesRoles() {
+		t.Fatalf("unexpected unmanaged team state: %+v", o.Teams["sso-eng"])
 	}
-	if o.TeamMemberManagement(o.Teams["core"]) != Authoritative || o.TeamMemberManagement(o.Teams["ops"]) != Authoritative {
-		t.Fatalf("unexpected defaults: core=%q ops=%q", o.TeamMemberManagement(o.Teams["core"]), o.TeamMemberManagement(o.Teams["ops"]))
+	for _, slug := range []string{"core", "empty-mgmt", "ops"} {
+		if got := o.TeamMemberManagement(o.Teams[slug]); got != Authoritative {
+			t.Fatalf("%s mode = %q, want authoritative", slug, got)
+		}
 	}
-	if !o.ManagesRoles() {
-		t.Fatal("expected org_roles on unmanaged-roster team to enable role management")
-	}
-
 	if o, err := load("management: {teams: unmanaged}\nteams: {sso-eng: {name: SSO Eng, management: {members: unmanaged}}}", nil); err != nil || len(o.Teams) != 0 {
 		t.Fatalf("expected unmanaged teams with unmanaged members to succeed: %+v %v", o, err)
 	}
 
 	for _, body := range []string{
+		`teams: {eng: {name: Eng, management: {members: ""}}}`,
+		"teams: {eng: {name: Eng, management: {members: null}}}",
+		"teams:\n  eng:\n    name: Eng\n    management:\n      members:\n",
+		"teams: {eng: {name: Eng, management: {members: ~}}}",
+		"teams: {eng: {name: Eng, management: null}}",
+		"teams:\n  eng:\n    name: Eng\n    management:\n",
 		"teams: {eng: {name: Eng, management: {members: unmanaged}, members: [alice]}}",
 		"teams: {eng: {name: Eng, management: {members: unmanaged}, maintainers: [alice]}}",
 		"teams: {eng: {name: Eng, management: {members: unmanaged}, members: []}}",
 		"teams: {eng: {name: Eng, management: {members: unmanaged}, maintainers: []}}",
+		"teams: {eng: {name: Eng, management: {members: unmanaged}, members: null}}",
+		"teams:\n  eng:\n    name: Eng\n    management: {members: unmanaged}\n    maintainers:\n",
 		"management: {teams: unmanaged}\nteams: {eng: {name: Eng, management: {members: unmanaged}, members: [alice]}}",
 		"management: {teams: unmanaged}\nteams: {eng: {name: Eng, management: {members: authoritative}}}",
 		"teams: {eng: {name: Eng, management: {members: partial}}}",

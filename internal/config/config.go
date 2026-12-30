@@ -50,6 +50,39 @@ type TeamManagement struct {
 	Members Mode `yaml:"members,omitempty"`
 }
 
+func unwrapAlias(n *yaml.Node) *yaml.Node {
+	if n != nil && n.Kind == yaml.AliasNode && n.Alias != nil {
+		return n.Alias
+	}
+	return n
+}
+
+func (m *TeamManagement) UnmarshalYAML(node *yaml.Node) error {
+	node = unwrapAlias(node)
+	if node.Kind != yaml.MappingNode {
+		return errors.New("management must be a mapping")
+	}
+	for i := 0; i < len(node.Content); i += 2 {
+		k, v := unwrapAlias(node.Content[i]), unwrapAlias(node.Content[i+1])
+		if k.Value == "members" && (v.Kind != yaml.ScalarNode || v.ShortTag() != "!!str" || v.Value == "") {
+			return fmt.Errorf("invalid management.members mode %q", v.Value)
+		}
+	}
+	var raw struct {
+		Members *Mode `yaml:"members"`
+	}
+	if err := node.Load(&raw, yaml.WithKnownFields()); err != nil {
+		return err
+	}
+	if raw.Members != nil {
+		if *raw.Members == "" {
+			return errors.New(`invalid management.members mode ""`)
+		}
+		m.Members = *raw.Members
+	}
+	return nil
+}
+
 type Team struct {
 	Management    TeamManagement `yaml:"management,omitempty"`
 	OrgRoles      []string       `yaml:"org_roles,omitempty"`
@@ -62,6 +95,32 @@ type Team struct {
 	Notifications string         `yaml:"notification_setting,omitempty"`
 	OrgRole       string         `yaml:"org_role,omitempty"`
 	Members       []string       `yaml:"members,omitempty"`
+}
+
+func (t *Team) UnmarshalYAML(node *yaml.Node) error {
+	node = unwrapAlias(node)
+	var hasRoster bool
+	if node.Kind == yaml.MappingNode {
+		for i := 0; i < len(node.Content); i += 2 {
+			k, v := unwrapAlias(node.Content[i]), unwrapAlias(node.Content[i+1])
+			switch k.Value {
+			case "management":
+				if v.ShortTag() == "!!null" {
+					return errors.New("management must be a mapping")
+				}
+			case "members", "maintainers":
+				hasRoster = true
+			}
+		}
+	}
+	type plain Team
+	if err := node.Load((*plain)(t), yaml.WithKnownFields()); err != nil {
+		return err
+	}
+	if t.Management.Members == Unmanaged && hasRoster {
+		return errors.New("cannot declare members or maintainers when management.members is unmanaged")
+	}
+	return nil
 }
 
 type Repo struct {
