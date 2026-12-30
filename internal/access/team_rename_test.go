@@ -352,6 +352,68 @@ func TestTeamRenameOrderingAndPreRenameWrites(t *testing.T) {
 			t.Fatalf("expected preserve and departure on live slug before rename PATCH, got: %v", calls)
 		}
 	})
+
+	t.Run("owner promotion precedes departure pulled by child create and rename", func(t *testing.T) {
+		head, live := declared(), matching()
+		live.Teams["core"].Parent = ""
+		live.Teams["core"].Members["boss"] = github.TeamMember{Login: "boss"}
+		head.Members["ann"] = config.Member{Login: "ann", Admin: true}
+		delete(head.Members, "boss")
+		delete(head.Teams, "core")
+		head.Teams["platform"] = config.Team{
+			ID:      11,
+			Name:    "Platform",
+			Parent:  "engineering",
+			Depth:   1,
+			Members: []string{"ann"},
+		}
+		head.Teams["child"] = config.Team{Name: "Child", Parent: "platform", Depth: 2}
+		setRepoTeams(head, "app", map[string]string{"platform": "push"})
+
+		plan := Build(head, live)
+		if len(plan.Blocked) != 0 {
+			t.Fatalf("unexpected blockers: %v", plan.Blocked)
+		}
+		assertRequirementsOrdered(t, plan)
+		if err := checkOwnerSafety(plan, live); err != nil {
+			t.Fatalf("checkOwnerSafety failed: %v (order: %v)", err, lines(plan))
+		}
+		wantOps := []Op{SetMemberRole, RemoveMember, UpdateTeam, CreateTeam}
+		var gotOps []Op
+		for _, c := range plan.Changes {
+			gotOps = append(gotOps, c.Op)
+		}
+		if !slices.Equal(gotOps, wantOps) {
+			t.Fatalf("ops = %v (%v), want %v", gotOps, lines(plan), wantOps)
+		}
+
+		var calls []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/rate_limit" {
+				io.WriteString(w, `{"resources":{"core":{"remaining":100}}}`)
+				return
+			}
+			calls = append(calls, r.Method+" "+r.URL.Path)
+			if r.Method == http.MethodPut && r.URL.Path == "/orgs/acme/memberships/ann" {
+				w.WriteHeader(http.StatusForbidden)
+				io.WriteString(w, `{"message":"denied"}`)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		t.Cleanup(server.Close)
+		client := github.NewClient("token", time.Minute, io.Discard)
+		client.BaseURL = server.URL
+
+		err := Apply(context.Background(), client, plan, live, Limits{Changes: 10, Removals: 10}, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "would leave no active organisation owner") {
+			t.Fatalf("expected runtime owner protection refusal, got: %v", err)
+		}
+		wantCalls := []string{"PUT /orgs/acme/memberships/ann"}
+		if !slices.Equal(calls, wantCalls) {
+			t.Fatalf("calls = %v, want only %v", calls, wantCalls)
+		}
+	})
 }
 
 func TestTeamRenameFailureRefusesDependents(t *testing.T) {

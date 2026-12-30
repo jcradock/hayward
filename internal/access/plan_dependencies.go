@@ -411,35 +411,46 @@ func (b *builder) orderChanges() {
 			index[k] = i
 		}
 	}
-	const (
-		visiting = 1
-		done     = 2
-	)
-	state := make([]int, len(changes))
-	ordered := make([]Change, 0, len(changes))
-	var visit func(int) bool
-	visit = func(i int) bool {
-		switch state[i] {
-		case visiting:
-			return false
-		case done:
-			return true
+	inDegree := make([]int, len(changes))
+	dependents := make([][]int, len(changes))
+	for i := range changes {
+		if len(changes[i].requires) == 0 {
+			continue
 		}
-		state[i] = visiting
 		slices.Sort(changes[i].requires)
+		changes[i].requires = slices.Compact(changes[i].requires)
 		for _, key := range changes[i].requires {
-			if j, ok := index[key]; !ok || !visit(j) {
-				return false
+			j, ok := index[key]
+			if !ok {
+				b.blocked("cannot safely sequence changes for %s. Split the changes across separate applies", changes[i].Text)
+				return
+			}
+			inDegree[i]++
+			dependents[j] = append(dependents[j], i)
+		}
+	}
+	done := make([]bool, len(changes))
+	ordered := make([]Change, 0, len(changes))
+	for len(ordered) < len(changes) {
+		next := -1
+		for i := range changes {
+			if !done[i] && inDegree[i] == 0 {
+				next = i
+				break
 			}
 		}
-		state[i] = done
-		ordered = append(ordered, changes[i])
-		return true
-	}
-	for i := range changes {
-		if !visit(i) {
-			b.blocked("cannot safely sequence changes for %s. Split the changes across separate applies", changes[i].Text)
-			return
+		if next < 0 {
+			for i := range changes {
+				if !done[i] {
+					b.blocked("cannot safely sequence changes for %s. Split the changes across separate applies", changes[i].Text)
+					return
+				}
+			}
+		}
+		done[next] = true
+		ordered = append(ordered, changes[next])
+		for _, dep := range dependents[next] {
+			inDegree[dep]--
 		}
 	}
 	b.plan.Changes = ordered
