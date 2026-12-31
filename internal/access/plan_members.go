@@ -47,7 +47,10 @@ func (b *builder) members() {
 	guests := map[string]bool{}
 	if !b.onlyInvites {
 		for _, repo := range b.head.Repos {
-			for key := range repo.Collaborators {
+			for key, collaborator := range repo.Collaborators {
+				if collaborator.ExpiredAt(b.now) {
+					continue
+				}
 				target := b.user(key)
 				if conflicted[key] || conflicted[target] {
 					continue

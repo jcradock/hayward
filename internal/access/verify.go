@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/jcradock/hayward/internal/config"
 	"github.com/jcradock/hayward/internal/github"
@@ -80,12 +81,18 @@ func FailedVerificationRead(err error) (*Verification, error) {
 }
 
 func VerifyPostApply(head *config.Org, appliedPlan *Plan, postLive *github.Live, buildOpts BuildOptions, enforce bool) (*Verification, error) {
+	now := buildOpts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	now = now.UTC()
+	buildOpts.Now = now
 	verifyPlan := BuildWithOptions(head, postLive, buildOpts)
-	offboarding := buildOffboarding(head, appliedPlan, postLive)
+	offboarding := buildOffboarding(head, appliedPlan, postLive, now)
 
 	var violationsCount, unverifiableCount int
 	if enforce && len(offboarding) > 0 {
-		allowedByUser := allowedRetainedDirectGrants(head, postLive, offboarding)
+		allowedByUser := allowedRetainedDirectGrants(head, postLive, offboarding, now)
 		for i := range offboarding {
 			enforceOffboardingEntry(&offboarding[i], allowedByUser[config.Key(offboarding[i].User)])
 			violationsCount += len(offboarding[i].Violations)
@@ -123,7 +130,7 @@ func VerifyPostApply(head *config.Org, appliedPlan *Plan, postLive *github.Live,
 	return v, nil
 }
 
-func allowedRetainedDirectGrants(head *config.Org, postLive *github.Live, entries []OffboardingEntry) map[string]map[string]string {
+func allowedRetainedDirectGrants(head *config.Org, postLive *github.Live, entries []OffboardingEntry, now time.Time) map[string]map[string]string {
 	allowed := map[string]map[string]string{}
 	if head == nil || head.Management.Repositories == config.Unmanaged {
 		return allowed
@@ -140,6 +147,9 @@ func allowedRetainedDirectGrants(head *config.Org, postLive *github.Live, entrie
 			rk = postLive.RepoAliases[rk]
 		}
 		for userKey, collab := range repo.Collaborators {
+			if collab.ExpiredAt(now) {
+				continue
+			}
 			uk := config.Key(userKey)
 			if grants := allowed[uk]; grants != nil {
 				grants[rk] = collab.Permission
@@ -207,7 +217,7 @@ func enforceOffboardingEntry(e *OffboardingEntry, allowed map[string]string) {
 	e.OK = &ok
 }
 
-func buildOffboarding(head *config.Org, appliedPlan *Plan, postLive *github.Live) []OffboardingEntry {
+func buildOffboarding(head *config.Org, appliedPlan *Plan, postLive *github.Live, now time.Time) []OffboardingEntry {
 	type target struct{ login, action string }
 	seen := map[string]target{}
 	byID := map[int64]string{}
@@ -248,7 +258,7 @@ func buildOffboarding(head *config.Org, appliedPlan *Plan, postLive *github.Live
 			trackLogin(d.ID, d.Login)
 		}
 	}
-	ctx := newAuditContext(head, postLive)
+	ctx := newAuditContext(head, postLive, now)
 	out := make([]OffboardingEntry, 0, len(seen))
 	for _, key := range slices.Sorted(maps.Keys(seen)) {
 		t := seen[key]

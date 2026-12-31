@@ -78,20 +78,21 @@ func runReconcile(ctx context.Context, opts reconcileOptions, out io.Writer) err
 	}
 	client := github.NewClient(token, opts.maxWait, os.Stderr)
 	started := time.Now()
+	now := nowUTC().UTC()
 	includeRoles := head.ManagesRoles() || (base != nil && base.ManagesRoles())
 	live, err := client.Fetch(ctx, head.Name, includeRoles)
 	if err != nil {
 		return err
 	}
-	if err := client.Resolve(ctx, live, head, opts.checkInvitations); err != nil {
+	if err := client.ResolveWithOptions(ctx, live, head, github.ResolveOptions{AllInvitations: opts.checkInvitations, Now: now}); err != nil {
 		return err
 	}
-	buildOpts := access.BuildOptions{OnlyInvites: opts.onlyInvites}
+	buildOpts := access.BuildOptions{OnlyInvites: opts.onlyInvites, Now: now}
 	plan := access.BuildWithOptions(head, live, buildOpts)
 	var comparison *access.PlanComparison
 	if base != nil {
 		baseLive := live.CloneForResolve()
-		if err := client.ResolveReuse(ctx, baseLive, base, opts.checkInvitations, live); err != nil {
+		if err := client.ResolveWithOptions(ctx, baseLive, base, github.ResolveOptions{AllInvitations: opts.checkInvitations, Now: now, Reuse: live}); err != nil {
 			return err
 		}
 		basePlan := access.BuildWithOptions(base, baseLive, buildOpts)
@@ -109,7 +110,7 @@ func runReconcile(ctx context.Context, opts reconcileOptions, out io.Writer) err
 		}
 	}
 
-	applyReport, verification, runErr := executePlan(ctx, client, head, plan, live, opts, out, color)
+	applyReport, verification, runErr := executePlan(ctx, client, head, plan, live, opts, now, out, color)
 	if opts.jsonOut {
 		jsonOpts := access.JSONOptions{
 			Apply:              opts.apply,
@@ -130,7 +131,7 @@ func runReconcile(ctx context.Context, opts reconcileOptions, out io.Writer) err
 	return runErr
 }
 
-func executePlan(ctx context.Context, client *github.Client, head *config.Org, plan *access.Plan, live *github.Live, opts reconcileOptions, out io.Writer, color bool) (*access.JSONApply, *access.Verification, error) {
+func executePlan(ctx context.Context, client *github.Client, head *config.Org, plan *access.Plan, live *github.Live, opts reconcileOptions, now time.Time, out io.Writer, color bool) (*access.JSONApply, *access.Verification, error) {
 	skip := func(ok bool, err error) (*access.JSONApply, *access.Verification, error) {
 		var applyRep *access.JSONApply
 		var v *access.Verification
@@ -182,14 +183,14 @@ func executePlan(ctx context.Context, client *github.Client, head *config.Org, p
 		v.OffboardingEnforced = opts.enforceOffboarding
 		return applyRep, v, err
 	}
-	v, verifyErr := verifyAfterApply(ctx, client, head, plan, opts.onlyInvites, opts.checkInvitations, opts.enforceOffboarding)
+	v, verifyErr := verifyAfterApply(ctx, client, head, plan, opts.onlyInvites, opts.checkInvitations, opts.enforceOffboarding, now)
 	if !opts.jsonOut {
 		access.RenderVerification(out, v, access.RenderOptions{All: opts.all, Limits: opts.limits, Color: color})
 	}
 	return applyRep, v, verifyErr
 }
 
-func verifyAfterApply(ctx context.Context, client *github.Client, head *config.Org, appliedPlan *access.Plan, onlyInvites, invitations, enforceOffboarding bool) (*access.Verification, error) {
+func verifyAfterApply(ctx context.Context, client *github.Client, head *config.Org, appliedPlan *access.Plan, onlyInvites, invitations, enforceOffboarding bool, now time.Time) (*access.Verification, error) {
 	postLive, err := client.Fetch(ctx, head.Name, head.ManagesRoles())
 	if err == nil && removedMemberStillPresent(appliedPlan, postLive) {
 		select {
@@ -211,12 +212,12 @@ func verifyAfterApply(ctx context.Context, client *github.Client, head *config.O
 		}
 	}
 	checkAllInvitations := invitations || (enforceOffboarding && access.HasOffboardingTargets(appliedPlan))
-	if err := client.Resolve(ctx, postLive, head, checkAllInvitations, recheck...); err != nil {
+	if err := client.ResolveWithOptions(ctx, postLive, head, github.ResolveOptions{AllInvitations: checkAllInvitations, Now: now, Recheck: recheck}); err != nil {
 		v, readErr := access.FailedVerificationRead(err)
 		v.OffboardingEnforced = enforceOffboarding
 		return v, readErr
 	}
-	return access.VerifyPostApply(head, appliedPlan, postLive, access.BuildOptions{OnlyInvites: onlyInvites}, enforceOffboarding)
+	return access.VerifyPostApply(head, appliedPlan, postLive, access.BuildOptions{OnlyInvites: onlyInvites, Now: now}, enforceOffboarding)
 }
 
 func removedMemberStillPresent(plan *access.Plan, live *github.Live) bool {

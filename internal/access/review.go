@@ -19,6 +19,7 @@ type PlanScope struct {
 	OnlyInvites     bool
 	RepoModes       []RepoModeScope
 	TeamMemberModes []TeamMemberModeScope `json:",omitempty"`
+	TemporaryGrants []TemporaryGrantScope `json:",omitempty"`
 }
 
 type RepoModeScope struct {
@@ -29,6 +30,12 @@ type RepoModeScope struct {
 type TeamMemberModeScope struct {
 	Team string      `json:"team"`
 	Mode config.Mode `json:"mode"`
+}
+
+type TemporaryGrantScope struct {
+	Repo    string `json:"repo"`
+	User    string `json:"user"`
+	Expires string `json:"expires"`
 }
 
 type renameRecord struct {
@@ -42,6 +49,7 @@ type waitingRecord struct {
 	User       string `json:"user"`
 	Repo       string `json:"repo,omitempty"`
 	Permission string `json:"permission"`
+	Expires    string `json:"expires,omitempty"`
 }
 
 func (b *builder) recordReviewTargets() {
@@ -114,6 +122,12 @@ func (b *builder) recordReviewTargets() {
 			repo(rk)
 		}
 	}
+	for _, tg := range b.plan.Scope.TemporaryGrants {
+		repo(tg.Repo)
+		if id := b.lookupUserID(tg.User, tg.Repo); id != 0 {
+			ids["user:"+tg.User] = id
+		}
+	}
 	b.plan.identities = ids
 }
 
@@ -134,6 +148,7 @@ type reviewChangePayload struct {
 	UserID       int64               `json:"user_id,omitempty"`
 	Repo         string              `json:"repo,omitempty"`
 	Permission   string              `json:"permission,omitempty"`
+	Expires      string              `json:"expires,omitempty"`
 	Teams        []string            `json:"teams,omitempty"`
 	InvitationID int64               `json:"invitation_id,omitempty"`
 	Settings     *reviewTeamSettings `json:"settings,omitempty"`
@@ -152,13 +167,19 @@ func (p *Plan) ReviewID() string {
 			return cmp.Or(strings.Compare(a.Team, b.Team), cmp.Compare(a.Mode, b.Mode))
 		})
 	}
+	if len(scope.TemporaryGrants) > 0 {
+		scope.TemporaryGrants = slices.Clone(scope.TemporaryGrants)
+		slices.SortFunc(scope.TemporaryGrants, func(a, b TemporaryGrantScope) int {
+			return cmp.Or(strings.Compare(a.Repo, b.Repo), strings.Compare(a.User, b.User), strings.Compare(a.Expires, b.Expires))
+		})
+	}
 	renames := slices.Clone(p.renames)
 	slices.SortFunc(renames, func(a, b renameRecord) int {
 		return cmp.Or(strings.Compare(a.Kind, b.Kind), strings.Compare(a.From, b.From), strings.Compare(a.To, b.To))
 	})
 	waiting := slices.Clone(p.waiting)
 	slices.SortFunc(waiting, func(a, b waitingRecord) int {
-		return cmp.Or(strings.Compare(a.Kind, b.Kind), strings.Compare(a.User, b.User), strings.Compare(a.Repo, b.Repo), strings.Compare(a.Permission, b.Permission))
+		return cmp.Or(strings.Compare(a.Kind, b.Kind), strings.Compare(a.User, b.User), strings.Compare(a.Repo, b.Repo), strings.Compare(a.Permission, b.Permission), strings.Compare(a.Expires, b.Expires))
 	})
 	hash := sha256.New()
 	encoder := json.NewEncoder(hash)
@@ -185,7 +206,7 @@ func (p *Plan) ReviewID() string {
 		}
 		encode(reviewChangePayload{
 			Op: c.Op.String(), Removal: c.Removal, Team: c.Team, FromTeam: c.FromTeam, User: config.Key(c.User),
-			UserID: c.UserID, Repo: config.Key(c.Repo), Permission: c.Permission, Teams: c.Teams,
+			UserID: c.UserID, Repo: config.Key(c.Repo), Permission: c.Permission, Expires: c.Expires, Teams: c.Teams,
 			InvitationID: c.InvitationID, Settings: settings, Requires: c.requires,
 		})
 	}

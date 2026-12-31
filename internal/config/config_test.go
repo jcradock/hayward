@@ -3,6 +3,7 @@ package config
 import (
 	"testing"
 	"testing/fstest"
+	"time"
 )
 
 func load(content string, extras map[string]string) (*Org, error) {
@@ -151,6 +152,65 @@ teams:
 		"teams: {eng: {name: Eng, management: {members: partial}}}",
 		"teams: {eng: {name: Eng, management: {members: typo}}}",
 		"teams: {eng: {name: Eng, management: {unknown: unmanaged}}}",
+	} {
+		if _, err := load(body, nil); err == nil {
+			t.Errorf("accepted %q", body)
+		}
+	}
+}
+
+func TestTemporaryCollaborators(t *testing.T) {
+	o, err := load(`
+repositories:
+  app:
+    collaborators:
+      alice: read
+      bob: {permission: write, expires: 2027-03-01}
+      carol: {permission: admin, expires: "2028-02-29"}
+      eve: {<<: {permission: maintain}, expires: 0001-01-01}
+      frank: none
+  ignored:
+    management: unmanaged
+    collaborators: {bob: {permission: write, expires: 2027-03-01}}
+`, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := o.Repos["app"]
+	bob := app.Collaborators["bob"]
+	if app.Collaborators["alice"].Expires.IsSet() || bob.Permission != "push" || bob.Expires.String() != "2027-03-01" || app.Collaborators["carol"].Expires.String() != "2028-02-29" || !app.RevokedCollaborators["frank"] || len(o.Repos["ignored"].Collaborators) != 0 {
+		t.Fatalf("unexpected parsed repos: %+v", o.Repos)
+	}
+	plusTwo := time.FixedZone("UTC+2", 2*3600)
+	if bob.ExpiredAt(time.Date(2027, 2, 28, 23, 59, 59, 999999999, time.UTC)) || !bob.ExpiredAt(time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC)) || bob.ExpiredAt(time.Date(2027, 3, 1, 1, 59, 59, 0, plusTwo)) || !bob.ExpiredAt(time.Date(2027, 3, 1, 2, 0, 0, 0, plusTwo)) {
+		t.Fatalf("exclusive UTC boundary failed for %+v", bob)
+	}
+	if !app.Collaborators["eve"].ExpiredAt(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("0001-01-01 should stay set and expired: %+v", app.Collaborators["eve"])
+	}
+
+	for _, body := range []string{
+		"repositories: {app: {collaborators: {bob: {}}}}",
+		"repositories: {app: {collaborators: {bob: {permission: write}}}}",
+		"repositories: {app: {collaborators: {bob: {expires: 2027-03-01}}}}",
+		"repositories: {app: {collaborators: {bob: {permission: none, expires: 2027-03-01}}}}",
+		"repositories: {app: {collaborators: {bob: {permission: push, expires: 2027-03-01}}}}",
+		"repositories: {app: {collaborators: {bob: {permission: write, expires: null}}}}",
+		`repositories: {app: {collaborators: {bob: {permission: write, expires: ""}}}}`,
+		"repositories: {app: {collaborators: {bob: {permission: write, expires: 2027-03-01, extra: true}}}}",
+		"repositories: {app: {collaborators: {bob: {permission: write, expires: 2027-03-01T00:00:00Z}}}}",
+		`repositories: {app: {collaborators: {bob: {permission: write, expires: "2027-3-1"}}}}`,
+		`repositories: {app: {collaborators: {bob: {permission: write, expires: "2027-03-01 "}}}}`,
+		"repositories: {app: {collaborators: {bob: {permission: write, expires: 20270301}}}}",
+		"repositories: {app: {collaborators: {bob: {permission: write, expires: 2027-02-29}}}}",
+		"repositories: {app: {collaborators: {bob: {permission: write, expires: 2100-02-29}}}}",
+		"repositories: {app: {collaborators: {bob: {permission: write, expires: 2027-04-31}}}}",
+		"repositories: {app: {collaborators: {bob: null}}}",
+		"repositories: {app: {collaborators: {bob: {<<: {permission: write, expires: 2027-03-01}, expires: null}}}}",
+		"repositories: {app: {collaborators: {Bob: {permission: write, expires: 2027-03-01}, bob: read}}}",
+		"repositories: {app: {management: unmanaged, collaborators: {bob: {permission: write, expires: 2027-02-29}}}}",
+		"teams: {core: {name: Core}}\nrepositories: {app: {teams: {core: {permission: write, expires: 2027-03-01}}}}",
+		"defaults: {repositories: {teams: {core: {permission: write, expires: 2027-03-01}}}}",
 	} {
 		if _, err := load(body, nil); err == nil {
 			t.Errorf("accepted %q", body)

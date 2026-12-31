@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"go.yaml.in/yaml/v4"
 )
@@ -153,12 +154,92 @@ type Repo struct {
 	RevokedCollaborators map[string]bool
 }
 
-type Collaborator struct{ Login, Permission string }
+type Date struct {
+	value string
+	at    time.Time
+}
+
+var utcDate = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+
+func ParseDate(raw string) (Date, error) {
+	if !utcDate.MatchString(raw) {
+		return Date{}, fmt.Errorf("invalid UTC date %q (expected YYYY-MM-DD)", raw)
+	}
+	at, err := time.Parse("2006-01-02", raw)
+	if err != nil || at.Format("2006-01-02") != raw {
+		return Date{}, fmt.Errorf("invalid calendar date %q", raw)
+	}
+	return Date{value: raw, at: at}, nil
+}
+
+func (d Date) IsSet() bool { return d.value != "" }
+
+func (d Date) String() string { return d.value }
+
+func (d Date) ExpiredAt(now time.Time) bool {
+	return d.IsSet() && !now.UTC().Before(d.at)
+}
+
+type Collaborator struct {
+	Login      string
+	Permission string
+	Expires    Date
+}
+
+func (c Collaborator) ExpiredAt(now time.Time) bool {
+	return c.Expires.ExpiredAt(now)
+}
+
+type collaboratorGrant struct {
+	Permission string
+	Expires    Date
+}
+
+func (g *collaboratorGrant) UnmarshalYAML(node *yaml.Node) error {
+	node = unwrapAlias(node)
+	if node == nil {
+		return errors.New("collaborator grant cannot be empty")
+	}
+	switch node.Kind {
+	case yaml.ScalarNode:
+		if node.ShortTag() != "!!str" || (node.Value != "none" && permissions[node.Value] == "") {
+			return fmt.Errorf("invalid collaborator permission %q", node.Value)
+		}
+		g.Permission = node.Value
+		g.Expires = Date{}
+		return nil
+	case yaml.MappingNode:
+		var raw struct {
+			Permission string    `yaml:"permission"`
+			Expires    yaml.Node `yaml:"expires"`
+		}
+		if err := node.Load(&raw, yaml.WithKnownFields()); err != nil {
+			return err
+		}
+		permNode, hasPerm := mappingField(node, "permission")
+		if !hasPerm || permNode.Kind != yaml.ScalarNode || permNode.ShortTag() != "!!str" || permissions[permNode.Value] == "" {
+			return errors.New("collaborator grant requires a valid permission")
+		}
+		expNode, hasExp := mappingField(node, "expires")
+		if !hasExp || expNode.Kind != yaml.ScalarNode || (expNode.ShortTag() != "!!str" && expNode.ShortTag() != "!!timestamp") {
+			return errors.New("collaborator grant requires expires in YYYY-MM-DD format")
+		}
+		expires, err := ParseDate(expNode.Value)
+		if err != nil {
+			return err
+		}
+		g.Permission = permNode.Value
+		g.Expires = expires
+		return nil
+	default:
+		return errors.New("collaborator grant must be a permission string or mapping")
+	}
+}
 
 type grants struct {
 	Management    Mode
 	Teams         map[string]string
-	Collaborators map[string]string
+	Collaborators map[string]collaboratorGrant
 }
 type fragment struct {
 	Members      map[string]Member
@@ -422,17 +503,17 @@ func (o *Org) merge(f fragment) error {
 		}
 		for login, v := range g.Collaborators {
 			key := Key(login)
-			if _, ok := r.Collaborators[key]; ok || r.RevokedCollaborators[key] || !identifier.MatchString(login) || (v != "none" && permissions[v] == "") {
+			if _, ok := r.Collaborators[key]; ok || r.RevokedCollaborators[key] || !identifier.MatchString(login) || (v.Permission != "none" && permissions[v.Permission] == "") || (v.Permission == "none" && v.Expires.IsSet()) {
 				return fmt.Errorf("%s: invalid or duplicate collaborator %s", name, login)
 			}
-			if v == "none" {
+			if v.Permission == "none" {
 				if r.RevokedCollaborators == nil {
 					r.RevokedCollaborators = map[string]bool{}
 				}
 				r.RevokedCollaborators[key] = true
 				continue
 			}
-			r.Collaborators[key] = Collaborator{login, permissions[v]}
+			r.Collaborators[key] = Collaborator{Login: login, Permission: permissions[v.Permission], Expires: v.Expires}
 		}
 		if mode == Unmanaged {
 			r = Repo{Name: name, Management: Unmanaged}
