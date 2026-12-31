@@ -72,6 +72,9 @@ func (c *Client) resolve(ctx context.Context, live *Live, org *config.Org, allIn
 	}
 	check := map[string]bool{}
 	for _, key := range recheck {
+		if alias := live.RepoAliases[key]; alias != "" {
+			key = alias
+		}
 		if repo := live.Repos[key]; repo != nil && !repo.Archived {
 			check[key] = true
 		}

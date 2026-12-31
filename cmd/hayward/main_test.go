@@ -158,7 +158,7 @@ func TestCLIBareAndCommandHelp(t *testing.T) {
 		{"apply", []string{"Usage: hayward apply [flags]", "-verify", "-enforce-offboarding", "-expect-review-id", "-json"}, []string{"-strict", "-org", "-output"}},
 		{"validate", []string{"Usage: hayward validate [flags]", "-config", "-no-color"}, []string{"-json", "-strict", "-verify"}},
 		{"import", []string{"Usage: hayward import --org <org> [flags]", "-org", "-output", "-include-roles"}, []string{"-config", "-json", "-strict"}},
-		{"audit", []string{"Usage: hayward audit --user <login> [flags]", "-user", "-config", "-json"}, []string{"-strict", "-verify", "-org"}},
+		{"audit", []string{"Usage: hayward audit (--user <login> | --repo <repo>) [flags]", "-user", "-repo", "-config", "-json"}, []string{"-strict", "-verify", "-org"}},
 		{"version", []string{"Usage: hayward version"}, []string{"-config", "-json"}},
 	} {
 		var out strings.Builder

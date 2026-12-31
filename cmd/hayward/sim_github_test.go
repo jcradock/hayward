@@ -91,6 +91,7 @@ type simGitHub struct {
 	invitations   []simOrgInvite
 	teams         map[string]*simTeam
 	repos         map[string]*simRepo
+	repoAliases   map[string]string
 	faults        []simFault
 
 	requests                []string
@@ -146,6 +147,7 @@ func newSimGitHub(t *testing.T, org string) *simGitHub {
 		externalUsers:      map[string]simMember{},
 		teams:              map[string]*simTeam{},
 		repos:              map[string]*simRepo{},
+		repoAliases:        map[string]string{},
 	}
 
 	previous := http.DefaultTransport
@@ -421,6 +423,18 @@ func (s *simGitHub) handleLocked(method, path string, reqBody []byte) (int, stri
 			return http.StatusOK, fmt.Sprintf(`{"id":%d}`, u.id), nil
 		}
 		return http.StatusNotFound, `{"message":"Not Found"}`, nil
+
+	case method == http.MethodGet && strings.HasPrefix(path, reposPrefix) && !strings.Contains(strings.TrimPrefix(path, reposPrefix), "/"):
+		repoName := strings.TrimPrefix(path, reposPrefix)
+		key := config.Key(repoName)
+		if alias := s.repoAliases[key]; alias != "" {
+			key = config.Key(alias)
+		}
+		repo, ok := s.repos[key]
+		if !ok {
+			return http.StatusNotFound, `{"message":"Not Found"}`, nil
+		}
+		return http.StatusOK, fmt.Sprintf(`{"name":%q,"owner":{"login":%q}}`, repo.name, s.org), nil
 
 	case method == http.MethodGet && strings.HasPrefix(path, reposPrefix) && strings.HasSuffix(path, "/invitations"):
 		repoName := strings.TrimSuffix(strings.TrimPrefix(path, reposPrefix), "/invitations")

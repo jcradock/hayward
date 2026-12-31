@@ -10,7 +10,7 @@ Running `hayward` with no arguments (or `--help`) prints command usage. Hayward 
 | `hayward apply [flags]` | Apply planned changes to GitHub |
 | `hayward validate [flags]` | Validate configuration offline without `GITHUB_TOKEN` |
 | `hayward import --org <org> [flags]` | Export existing GitHub access as YAML (writes `hayward.yaml` by default) |
-| `hayward audit --user <login> [flags]` | Inspect observed GitHub access and pending invitations for one user (read-only) |
+| `hayward audit (--user <login> \| --repo <repo>) [flags]` | Inspect observed GitHub access and pending invitations for one user or repository (read-only) |
 | `hayward version` | Print version and build information offline (root `--version` is also supported) |
 
 Run `hayward <command> --help` to see flags for a specific command.
@@ -79,6 +79,7 @@ Unknown commands, unknown flags, unexpected positional arguments, and invalid fl
 - `--base-config` requires a non-empty path when passed to `hayward plan`, and both configurations must target the same organisation.
 - `--enforce-offboarding` requires `--verify` on `hayward apply`.
 - `--expect-review-id` requires a non-empty value when passed to `hayward apply`.
+- `hayward audit` requires exactly one of `--user` or `--repo`.
 - `--json` is available on `hayward plan`, `hayward apply`, and `hayward audit` (`--no-color` is accepted as a no-op).
 
 ## Version (`hayward version`)
@@ -104,6 +105,7 @@ hayward plan --json --strict
 hayward apply --json
 hayward apply --json --verify
 hayward audit --user lee --json
+hayward audit --repo payments --json
 ```
 
 - **Stdout:** exactly one deterministic JSON object terminated by a newline, with no ANSI codes or progress text. All arrays encode as `[]`, never `null`.
@@ -324,35 +326,52 @@ In the composite GitHub Action (`action.yml`), `verify` defaults to `'true'` whe
 - **Offboarding retained access:** whenever an apply removes or converts organisation members, verification inspects the live post-apply snapshot for those users and reports any privilege retained on declared or undeclared repositories, pending invitations, and unknowns (such as unchecked repository invitations when `--check-invitations` is not set, or email-only invitations without a GitHub login). By default these findings are informational so ordinary `--verify` semantics are unchanged.
 - **Opt-in offboarding enforcement (`--enforce-offboarding`):** pass `hayward apply --verify --enforce-offboarding` (or `enforce-offboarding: true` in `action.yml`) to require every removed or converted user to hold only their configured active retained direct grants at no greater permission (expired temporary collaborator grants are never allowed). When any user is removed or converted, Hayward performs the fresh post-apply read with full pending-invitation coverage across every active visible repository even without `--check-invitations`, using the same UTC run clock as the apply plan. Any active membership, team membership, organisation role, unexpected grant (including on unmanaged or archived repositories), over-privileged grant, unexpected or over-privileged pending invitation, or unverifiable visibility condition (such as email-only invitations, unchecked repository invitations, unranked custom roles on an allowed grant, or read errors) fails verification non-zero without making corrective writes. Enforcement covers departures in this apply only. Use `hayward audit --user <login>` for later checks. Organisation roles are checked when the configuration manages roles. Visibility is limited by the token and GitHub APIs. In particular, public repository visibility, hidden private repositories, secret teams invisible to the token, deploy keys, GitHub Apps, and enterprise owners are not observed.
 
-## User access audit (`hayward audit`)
+## Access audit (`hayward audit`)
 
-`hayward audit` is a standalone read-only command for inspecting one user's observed organisation membership, team memberships, repository access paths, and pending invitations (including repositories outside `hayward.yaml`):
+`hayward audit` is a standalone read-only command for inspecting observed GitHub access and pending invitations for either one user (`--user`) or one repository (`--repo`), including resources outside `hayward.yaml`:
 
 ```sh
 hayward audit --user lee
 hayward audit --user lee --config path/to/hayward.yaml --json
+hayward audit --repo payments
+hayward audit --repo payments --config path/to/hayward.yaml --json
 ```
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--user` | `""` | GitHub login to audit (required) |
+| `--user` | `""` | GitHub login to audit (mutually exclusive with `--repo`) |
+| `--repo` | `""` | Repository name to audit (mutually exclusive with `--user`) |
 | `--config` | `hayward.yaml` | Configuration file used for the organisation name, role opt-in, and declared/undeclared classification |
-| `--all` | `false` | List all repositories in text output without compact truncation |
+| `--all` | `false` | List all entries in text output without compact truncation |
 | `--json` | `false` | Emit machine-readable JSON (`schema_version: 1`, `mode: "audit"`) |
 | `--no-color` | `false` | Disable ANSI colour output |
 | `--max-wait` | `10m` | Total rate-limit wait budget |
 
-`hayward audit` checks pending invitations on every active visible repository (including undeclared repositories) and reports direct collaborator grants, immediate and inherited team paths, organisation base permissions for active members (never outside collaborators), organisation owner paths, and organisation roles (when the configuration manages `org_roles`/`org_role`). JSON output includes optional top-level `default_repository_permission` and per-user `base_permission` (set only when the user is an active member with a non-`none` base permission).
+### User audit (`--user`)
+
+`hayward audit --user <login>` checks pending invitations on every active visible repository (including undeclared repositories) and reports direct collaborator grants, immediate and inherited team paths, organisation base permissions for active members (never outside collaborators), organisation owner paths, and organisation roles (when the configuration manages `org_roles`/`org_role`). JSON output includes optional top-level `default_repository_permission` and per-user `base_permission` (set only when the user is an active member with a non-`none` base permission).
 
 If the requested login has no observed grants, membership or invitations, Hayward uses its configured numeric member ID to find a renamed member. The report shows the current login.
+
+### Repository audit (`--repo`)
+
+`hayward audit --repo <repo>` inspects one repository without checking pending invitations on unrelated repositories or performing org-wide per-user scans. It reports:
+
+- **Status and baseline access:** repository name, declared/undeclared and archived state, observed organisation roles (when configured), and `base_access` (`permission`, `active_members`, `additional_members`, and in `--json` / `--all` a deterministic sorted `additional_logins` list of active organisation members whose only observed access is the organisation base permission; default text output prints a compact count, and outside collaborators never receive base permissions).
+- **Teams (`teams`):** teams with direct or inherited grants on the repository (including empty teams), with immediate member counts, source paths, and per-team uncertainties (such as `masked_team_grant` on child teams).
+- **Users (`users`):** every direct collaborator (both active organisation members and outside collaborators, marked via `outside_collaborator`), member of a team with direct or inherited access, and organisation owner, with their effective permission, all observed source paths (`org_owner`, `org_base`, `direct`, `direct_overall`, `team`, `inherited_team`), and uncertainties.
+- **Pending invitations:** `pending_repo_invitations` on the target repository (including email-only invitations) and `pending_org_invitations` that grant owner, baseline, or unknown-baseline access on acceptance. When a repository is archived, Hayward skips fetching repository invitations and reports `invitations_checked: false`, `invitations_skipped_reason: "archived"`, and `unchecked_repo_invitations`.
+
+If the requested repository name was renamed in the organisation, Hayward resolves it to the current repository name. If the repository is not found in the organisation, `hayward audit --repo` exits non-zero with empty stdout.
 
 ### Audit and offboarding limitations
 
 Audit and post-apply offboarding reports describe observed access in the fetched snapshot and never claim complete organisation visibility:
 
-- **Organisation base permissions** are read from `GET /orgs/{org}` (`default_repository_permission`) and applied to active members only (never outside collaborators). If the field is omitted or unrecognised, Hayward preserves `org_base_permission` in `unknowns` for active members (and reports it as unverifiable under `--enforce-offboarding` if a departed user remains an active member).
+- **Organisation base permissions** are read from `GET /orgs/{org}` (`default_repository_permission`) and applied to active members only (never outside collaborators). If the field is omitted or unrecognised, Hayward preserves `org_base_permission` in `unknowns` for active members and repository audits (and reports it as unverifiable under `--enforce-offboarding` if a departed user remains an active member).
 - **Organisation roles** are only read when `org_roles`/`org_role` is configured, and role definitions are not expanded into repository permissions.
 - **Repository visibility** is not read; public repositories remain readable regardless of account grants.
 - **Email-only invitations** have no GitHub login and cannot be matched to or ruled out for a specific username.
-- **Unchecked repository invitations** apply during `hayward apply --verify` unless `--check-invitations` is passed; `hayward audit` always checks active visible repositories.
+- **Organisation invitation team lists** are not read; for repository audits, non-admin pending organisation invitations are flagged with `pending_org_invitation_teams` whenever the organisation base permission is below `admin`.
+- **Unchecked repository invitations** apply during `hayward apply --verify` unless `--check-invitations` is passed; `hayward audit --user` checks every active visible repository, and `hayward audit --repo` checks the target repository when it is not archived (reporting archived repositories honestly as skipped with `invitations_checked: false` and `invitations_skipped_reason: "archived"`).
 - **Hidden private repositories, secret teams invisible to the token, deploy keys, GitHub Apps, and enterprise owners** are not observed.
