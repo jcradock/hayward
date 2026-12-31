@@ -1,0 +1,26 @@
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - copyloopvar
+    - durationcheck
+    - errchkjson
+    - errorlint
+    - fatcontext
+    - unconvert
+    - usetesting
+  exclusions:
+    warn-unused: true
+    presets:
+      - std-error-handling
+    rules:
+      - path: _test\.go$
+        linters:
+          - errcheck
+          - errchkjson
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

@@ -162,14 +162,19 @@ func (p *Plan) ReviewID() string {
 	})
 	hash := sha256.New()
 	encoder := json.NewEncoder(hash)
-	encoder.Encode("hayward-review-v1")
-	encoder.Encode(config.Key(p.Org))
-	encoder.Encode(displayBasePermission(p.DefaultRepoPermission))
-	encoder.Encode(scope)
-	encoder.Encode(p.identities)
-	encoder.Encode(len(p.Blocked) > 0)
-	encoder.Encode(renames)
-	encoder.Encode(waiting)
+	encode := func(v any) {
+		if err := encoder.Encode(v); err != nil {
+			panic(err)
+		}
+	}
+	encode("hayward-review-v1")
+	encode(config.Key(p.Org))
+	encode(displayBasePermission(p.DefaultRepoPermission))
+	encode(scope)
+	encode(p.identities)
+	encode(len(p.Blocked) > 0)
+	encode(renames)
+	encode(waiting)
 	for _, c := range p.Changes {
 		var settings *reviewTeamSettings
 		if c.Op == CreateTeam || c.Op == UpdateTeam {
@@ -178,7 +183,7 @@ func (p *Plan) ReviewID() string {
 				Notifications: c.Settings.Notifications, Parent: c.Settings.Parent,
 			}
 		}
-		encoder.Encode(reviewChangePayload{
+		encode(reviewChangePayload{
 			Op: c.Op.String(), Removal: c.Removal, Team: c.Team, FromTeam: c.FromTeam, User: config.Key(c.User),
 			UserID: c.UserID, Repo: config.Key(c.Repo), Permission: c.Permission, Teams: c.Teams,
 			InvitationID: c.InvitationID, Settings: settings, Requires: c.requires,
@@ -189,7 +194,7 @@ func (p *Plan) ReviewID() string {
 		ch.ExcludedRepos = canonicalKeys(ch.ExcludedRepos)
 		ch.BeforeSources = canonicalSources(ch.BeforeSources)
 		ch.AfterSources = canonicalSources(ch.AfterSources)
-		encoder.Encode(ch)
+		encode(ch)
 	}
 	return "sha256:" + hex.EncodeToString(hash.Sum(nil))
 }

@@ -375,7 +375,7 @@ func TestInheritedTeamGrantsChanging(t *testing.T) {
 			setGamma := slices.IndexFunc(plan.Changes, func(c Change) bool { return c.Op == SetTeamRepo && c.Team == "gamma" })
 			setBeta := slices.IndexFunc(plan.Changes, func(c Change) bool { return c.Op == SetTeamRepo && c.Team == "beta" })
 			remAlpha := slices.IndexFunc(plan.Changes, func(c Change) bool { return c.Op == RemoveTeamRepo && c.Team == "alpha" })
-			if setGamma < 0 || setBeta < 0 || remAlpha < 0 || !(setGamma < setBeta && setBeta < remAlpha) {
+			if setGamma < 0 || setBeta < 0 || remAlpha < 0 || setGamma >= setBeta || setBeta >= remAlpha {
 				t.Fatalf("unexpected three-level order: %v", lines(plan))
 			}
 
