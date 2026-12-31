@@ -1,9 +1,18 @@
 # Hayward
 
-Manage GitHub organisation members, teams, and repository access from YAML.
-Hayward previews changes with `hayward plan` and writes to GitHub only when you run `hayward apply`.
+**See who would gain or lose GitHub access before you make a change.**
 
-![Hayward imports access, previews a change from read to write, then applies and verifies it](docs/demo.gif)
+Hayward is an open-source CLI and GitHub Action for managing organisation members, teams and repository access in YAML. Import your existing organisation, edit the YAML and run `hayward plan` to preview the impact. Only `hayward apply` writes to GitHub.
+
+Adding Bob to Engineering looks like one membership change. In this example, it also gives him admin access to three repositories.
+
+![Hayward previews Bob gaining admin on api, billing and deploy through Engineering](docs/demo.gif)
+
+[Walk through the example](docs/access-review.md) or run it from a source checkout with Go installed. The demo uses a simulated GitHub organisation and needs no credentials.
+
+```sh
+go test -v ./cmd/hayward -run '^TestReadmeDemo$' -count=1
+```
 
 ## Install
 
@@ -25,7 +34,6 @@ export GITHUB_TOKEN="$(gh auth token --hostname github.com)"
 hayward import --org acme      # Export existing access into hayward.yaml
 hayward validate               # Check syntax offline (no token needed)
 hayward plan                   # Preview drift (read-only)
-hayward apply --verify         # Apply changes and verify managed state
 hayward audit --user alice     # Inspect one user's observed access (read-only)
 hayward audit --repo payments  # Inspect one repository's observed access (read-only)
 ```
@@ -34,7 +42,7 @@ Import writes to `hayward.yaml` by default (use `--output path/to/file.yaml` to 
 
 **Review the preview before applying.** Declared sections are authoritative by default. To [adopt Hayward incrementally](docs/configuration.md#management-modes-and-removals), set `management.teams: partial` to manage selected teams, set `management.repositories: partial` to manage selected grants, or override individual repositories with `repositories.<name>.management`. Hayward enforces the full roster of each declared team by default; set `teams.<slug>.management.members: unmanaged` to leave an externally controlled roster untouched.
 
-Runs stop before writing if changes exceed `--max-changes` (25) or `--max-removals` (10), or if any change is blocked.
+When you are ready to make the reviewed changes, run `hayward apply --verify` to apply them and check the result. Runs stop before writing if changes exceed `--max-changes` (25) or `--max-removals` (10), or if any change is blocked.
 
 ## Example configuration
 

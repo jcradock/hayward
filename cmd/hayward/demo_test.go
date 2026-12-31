@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"strings"
@@ -13,35 +14,36 @@ func TestReadmeDemo(t *testing.T) {
 	sim.addMember("bob", 102, false)
 	sim.addTeam("engineering", "Engineering", "", true, "")
 	sim.setTeamMember("engineering", "alice", true)
-	sim.setTeamMember("engineering", "bob", false)
-	sim.addRepo("api", false)
-	sim.setTeamGrant("engineering", "api", "pull")
+	for _, repo := range []string{"api", "billing", "deploy"} {
+		sim.addRepo(repo, false)
+		sim.setTeamGrant("engineering", repo, "admin")
+	}
 
+	var output bytes.Buffer
 	hayward := func(args ...string) {
 		t.Helper()
 		fmt.Println("\fhayward", strings.Join(args, " "))
-		if err := run(t.Context(), args, os.Stdout); err != nil {
+		output.Reset()
+		if err := run(t.Context(), args, &output); err != nil {
 			t.Fatal(err)
 		}
+		fmt.Print(output.String())
 	}
 	hayward("import", "--org", "acme")
-	fmt.Println("\ftail -n 4 hayward.yaml")
 	data, err := os.ReadFile("hayward.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	fmt.Println(strings.Join(lines[len(lines)-4:], "\n"))
-	const before, after = "engineering: read", "engineering: write"
-	fmt.Printf("\fsed -i 's/%s/%s/' hayward.yaml\n", before, after)
-	if err := os.WriteFile("hayward.yaml", []byte(strings.ReplaceAll(string(data), before, after)), 0600); err != nil {
+	const team = "  engineering:\n"
+	const addition = "    members: [bob]\n"
+	proposed := strings.Replace(string(data), team, team+addition, 1)
+	if err := os.WriteFile("proposed.yaml", []byte(proposed), 0600); err != nil {
 		t.Fatal(err)
 	}
-	hayward("validate")
-	hayward("plan")
-	hayward("apply", "--verify")
-	fmt.Print("\f")
-	if sim.effectiveTeamRepo("engineering", "api") != "push" {
-		t.Fatal("expected write access on api")
+	fmt.Print("\fgrep -A1 '^  engineering:' proposed.yaml\n", team, addition)
+	hayward("plan", "--config", "proposed.yaml")
+	if !strings.Contains(output.String(), "bob: gains admin on 3 repositories (api, billing, deploy)") {
+		t.Fatal("expected admin access on all three repositories")
 	}
+	fmt.Print("\f")
 }

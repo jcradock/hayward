@@ -1,5 +1,8 @@
-name: Hayward
-description: Compare a GitHub organisation with its declared access, and optionally apply it
+name: Hayward GitHub Access Review
+description: Preview who gains or loses GitHub repository access, check for drift and optionally apply changes from YAML
+branding:
+  icon: shield
+  color: blue
 
 inputs:
   token:
