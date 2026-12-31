@@ -184,6 +184,90 @@ func newAccessState(live *github.Live) *accessState {
 	return s
 }
 
+func newRepoAccessState(live *github.Live, rk string, repo *github.Repo) (*accessState, int) {
+	basePerm, basePermKnown := parseBasePermission(live.DefaultRepoPermission)
+	s := &accessState{
+		members:       map[string]github.Member{},
+		teams:         make(map[string]*simTeam, len(live.Teams)),
+		userTeams:     map[string]map[string]bool{},
+		repos:         map[string]string{rk: firstNonEmpty(repo.Name, rk)},
+		direct:        map[string]map[string]simDirect{},
+		logins:        map[string]string{},
+		basePerm:      basePerm,
+		basePermKnown: basePermKnown,
+	}
+	candidates := map[string]bool{}
+	for uk, d := range repo.Direct {
+		if d.Permission == "" {
+			continue
+		}
+		login := firstNonEmpty(d.Login, uk)
+		userKey := config.Key(login)
+		s.setDirect(userKey, rk, simDirect{perm: d.Permission, overall: d.Overall})
+		s.recordLogin(userKey, login)
+		candidates[userKey] = true
+	}
+	for slug, team := range live.Teams {
+		if team == nil {
+			continue
+		}
+		st := &simTeam{parent: team.Parent}
+		s.teams[slug] = st
+		perm := team.Repos[rk]
+		if perm == "" {
+			continue
+		}
+		if team.Parent == "" {
+			st.direct = map[string]string{rk: perm}
+			continue
+		}
+		inh := liveInherited(live, slug, rk)
+		if perm != inh {
+			st.direct = map[string]string{rk: perm}
+		} else if inh != "" {
+			st.masked = map[string]string{rk: inh}
+		}
+	}
+	for slug, team := range live.Teams {
+		if team == nil || team.Parent == "" {
+			continue
+		}
+		st := s.teams[slug]
+		if st.direct[rk] != "" {
+			continue
+		}
+		if inh := liveInherited(live, slug, rk); inh != "" {
+			st.masked = map[string]string{rk: maxPerm(st.masked[rk], inh)}
+		}
+	}
+	for slug, team := range live.Teams {
+		if team == nil {
+			continue
+		}
+		st := s.teams[slug]
+		if st.direct[rk] == "" && st.masked[rk] == "" {
+			continue
+		}
+		for uk, tm := range team.Members {
+			login := firstNonEmpty(tm.Login, uk)
+			userKey := config.Key(login)
+			s.addTeamMember(slug, userKey)
+			s.recordLogin(userKey, login)
+			candidates[userKey] = true
+		}
+	}
+	totalActiveMembers := 0
+	for k, m := range live.Members {
+		key := config.Key(firstNonEmpty(m.Login, k))
+		totalActiveMembers++
+		if m.Admin || candidates[key] {
+			s.members[key] = m
+			s.recordLogin(key, firstNonEmpty(m.Login, k))
+		}
+	}
+	return s, totalActiveMembers
+}
+
 func (s *accessState) clone() *accessState {
 	c := &accessState{
 		members:       maps.Clone(s.members),

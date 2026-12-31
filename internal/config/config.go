@@ -214,6 +214,10 @@ func ValidOrganization(name string) bool { return identifier.MatchString(name) }
 
 func ValidLogin(name string) bool { return identifier.MatchString(name) }
 
+func ValidRepository(name string) bool {
+	return repository.MatchString(name) && name != "." && name != ".."
+}
+
 func Load(root fs.FS, file string) (*Org, error) {
 	var m manifest
 	if err := decode(root, file, &m); err != nil {
@@ -381,7 +385,7 @@ func (o *Org) merge(f fragment) error {
 		}
 	}
 	for name, g := range f.Repositories {
-		if !repository.MatchString(name) || name == "." || name == ".." {
+		if !ValidRepository(name) {
 			return fmt.Errorf("invalid repository %q", name)
 		}
 		if _, ok := o.Repos[Key(name)]; ok {

@@ -194,15 +194,7 @@ func (c *auditContext) auditUser(login string) UserAudit {
 		if tm.Maintainer {
 			role = "maintainer"
 		}
-		declared := c.head.Teams[slug].Name != ""
-		if !declared && team.ID != 0 {
-			for _, t := range c.head.Teams {
-				if t.ID == team.ID {
-					declared = true
-					break
-				}
-			}
-		}
+		declared := teamDeclaredInConfig(c.head, slug, team.ID)
 		teams = append(teams, AuditTeam{Slug: slug, Role: role, Parent: team.Parent, Declared: declared})
 		seen := map[string]bool{}
 		for cur := slug; cur != "" && !seen[cur]; {
@@ -229,46 +221,26 @@ func (c *auditContext) auditUser(login string) UserAudit {
 	repos := []AuditRepoAccess{}
 	anyOverall, anyCustom, anyMasked := false, false, false
 	for rk := range c.state.userRepos(uk, member.Admin) {
-		routes := c.state.routes(uk, rk, true)
-		count := len(routes)
-		routes = slices.DeleteFunc(routes, func(r routeGrant) bool { return r.masked })
-		hasMasked := len(routes) < count
-		if len(routes) == 0 {
+		eval, ok := evaluateAuditRoutes(c.state.routes(uk, rk, true))
+		if !ok {
 			continue
 		}
-		eval := combineRoutes(routes, false)
-		sources := make([]AccessSource, len(routes))
-		for i, r := range routes {
-			sources[i] = r.source
-		}
-		sources = dedupeSortSources(sources)
-		unc := []string{}
-		if eval.hasOverall {
-			unc = append(unc, "ambiguous_direct_access")
-			anyOverall = true
-		}
-		if eval.hasCustom {
-			unc = append(unc, "custom_role")
-			anyCustom = true
-		}
-		if hasMasked {
-			unc = append(unc, "masked_team_grant")
-			anyMasked = true
-		}
-		slices.Sort(unc)
+		anyOverall = anyOverall || eval.hasOverall
+		anyCustom = anyCustom || eval.hasCustom
+		anyMasked = anyMasked || eval.hasMasked
 		archived := c.live.Repos[rk] != nil && c.live.Repos[rk].Archived
 		repos = append(repos, AuditRepoAccess{
 			Repo:          firstNonEmpty(c.state.repos[rk], rk),
 			Declared:      c.declaredRepos[rk],
 			Archived:      archived,
-			Permission:    eval.perm,
-			Sources:       sources,
-			Uncertainties: unc,
+			Permission:    eval.permission,
+			Sources:       eval.sources,
+			Uncertainties: eval.uncertainties,
 		})
 	}
 	slices.SortFunc(repos, func(a, b AuditRepoAccess) int {
-		aExplicit := slices.ContainsFunc(a.Sources, func(s AccessSource) bool { return s.Kind != "org_owner" && s.Kind != "org_base" })
-		bExplicit := slices.ContainsFunc(b.Sources, func(s AccessSource) bool { return s.Kind != "org_owner" && s.Kind != "org_base" })
+		aExplicit := hasExplicitAccessSource(a.Sources)
+		bExplicit := hasExplicitAccessSource(b.Sources)
 		if aExplicit != bExplicit {
 			if aExplicit {
 				return -1
@@ -373,7 +345,78 @@ func userDeclaredInConfig(head *config.Org, uk string, memberID int64) bool {
 	return false
 }
 
+type auditRouteEvaluation struct {
+	permission    string
+	sources       []AccessSource
+	uncertainties []string
+	hasOverall    bool
+	hasCustom     bool
+	hasMasked     bool
+}
+
+func evaluateAuditRoutes(routes []routeGrant) (auditRouteEvaluation, bool) {
+	count := len(routes)
+	routes = slices.DeleteFunc(routes, func(r routeGrant) bool { return r.masked })
+	hasMasked := len(routes) < count
+	if len(routes) == 0 {
+		return auditRouteEvaluation{}, false
+	}
+	eval := combineRoutes(routes, false)
+	sources := make([]AccessSource, len(routes))
+	for i, r := range routes {
+		sources[i] = r.source
+	}
+	sources = dedupeSortSources(sources)
+	unc := []string{}
+	if eval.hasOverall {
+		unc = append(unc, "ambiguous_direct_access")
+	}
+	if eval.hasCustom {
+		unc = append(unc, "custom_role")
+	}
+	if hasMasked {
+		unc = append(unc, "masked_team_grant")
+	}
+	slices.Sort(unc)
+	return auditRouteEvaluation{
+		permission:    eval.perm,
+		sources:       sources,
+		uncertainties: unc,
+		hasOverall:    eval.hasOverall,
+		hasCustom:     eval.hasCustom,
+		hasMasked:     hasMasked,
+	}, true
+}
+
+func hasExplicitAccessSource(sources []AccessSource) bool {
+	return slices.ContainsFunc(sources, func(s AccessSource) bool {
+		return s.Kind != "org_owner" && s.Kind != "org_base"
+	})
+}
+
+func teamDeclaredInConfig(head *config.Org, slug string, teamID int64) bool {
+	if head == nil {
+		return false
+	}
+	if head.Teams[slug].Name != "" {
+		return true
+	}
+	if teamID == 0 {
+		return false
+	}
+	for _, t := range head.Teams {
+		if t.ID == teamID {
+			return true
+		}
+	}
+	return false
+}
+
 func WriteAuditJSON(w io.Writer, report JSONAuditReport) error {
+	return encodeAuditJSON(w, report)
+}
+
+func encodeAuditJSON(w io.Writer, report any) error {
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")

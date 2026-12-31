@@ -22,11 +22,12 @@ Export a `GITHUB_TOKEN` with `read:org` and `repo` scopes (start with an organis
 ```sh
 export GITHUB_TOKEN="$(gh auth token --hostname github.com)"
 
-hayward import --org acme   # Export existing access into hayward.yaml
-hayward validate            # Check syntax offline (no token needed)
-hayward plan                # Preview drift (read-only)
-hayward apply --verify      # Apply changes and verify managed state
-hayward audit --user alice  # Inspect one user's observed access (read-only)
+hayward import --org acme      # Export existing access into hayward.yaml
+hayward validate               # Check syntax offline (no token needed)
+hayward plan                   # Preview drift (read-only)
+hayward apply --verify         # Apply changes and verify managed state
+hayward audit --user alice     # Inspect one user's observed access (read-only)
+hayward audit --repo payments  # Inspect one repository's observed access (read-only)
 ```
 
 Import writes to `hayward.yaml` by default (use `--output path/to/file.yaml` to choose another path, or `--output -` for stdout) and refuses to overwrite an existing file.

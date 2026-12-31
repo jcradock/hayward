@@ -72,7 +72,7 @@ Commands:
   apply     Apply planned access changes to GitHub
   validate  Check configuration offline without GITHUB_TOKEN
   import    Export existing GitHub access as YAML
-  audit     Inspect observed GitHub access for one user (read-only)
+  audit     Inspect observed GitHub access for one user or repository (read-only)
   version   Print version and build information
 
 Flags:

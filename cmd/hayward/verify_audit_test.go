@@ -163,6 +163,99 @@ func TestCLIVerifyOffboardingAndAudit(t *testing.T) {
 	}
 }
 
+func TestCLIAuditRepo(t *testing.T) {
+	sim := newSimGitHub(t, "acme")
+	sim.oauthScopes = "admin:org, repo"
+	sim.defaultRepoPermission = "pull"
+	sim.addMember("alice", 1, true)
+	sim.addMember("bob", 2, false)
+	sim.addMember("carol", 3, false)
+	sim.addMember("dave", 4, false)
+	sim.addExternalUser("guest", 5)
+	sim.addTeam("billing", "Billing", "", true, "notifications_enabled")
+	sim.addTeam("billing-sub", "Billing Sub", "billing", true, "notifications_enabled")
+	sim.setTeamMember("billing", "bob", false)
+	sim.setTeamMember("billing-sub", "carol", false)
+	sim.addRepo("payments", false)
+	sim.addRepo("other", false)
+	sim.addRepo("secret", false)
+	sim.repoAliases["old-payments"] = "payments"
+	sim.setTeamGrant("billing", "payments", "push")
+	sim.setCollaborator("payments", "guest", "pull")
+	sim.repos["payments"].invitations = []simRepoInvitation{
+		{id: 91, login: "heidi", permission: "pull", createdAt: time.Date(2026, 1, 4, 0, 0, 0, 0, time.UTC)},
+	}
+	sim.repos["secret"].invitations = []simRepoInvitation{
+		{id: 92, login: "hidden", permission: "admin"},
+	}
+	sim.invitations = []simOrgInvite{
+		{id: 93, login: "ivan", role: "admin", createdAt: time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)},
+	}
+
+	cfg := "version: 1\norganization: acme\nmembers:\n  alice: {role: admin, id: 1}\n  bob: {id: 2}\nteams:\n  billing: {name: Billing, members: [bob]}\nrepositories:\n  payments:\n    teams: {billing: write}\n"
+	if err := os.WriteFile("hayward.yaml", []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	sim.resetLog()
+	auditJSON := runCLI(t, "audit", "--repo", "payments", "--json")
+	reqs, writes, _, _, _, _ := sim.snapshotLogs()
+	if len(writes) != 0 {
+		t.Fatalf("audit --repo made writes: %v", writes)
+	}
+	if !slices.Contains(reqs, "GET /repos/acme/payments/invitations") {
+		t.Fatalf("expected invitation check for payments, got %v", reqs)
+	}
+	for _, forbidden := range []string{"GET /repos/acme/other/invitations", "GET /repos/acme/secret/invitations"} {
+		if slices.Contains(reqs, forbidden) {
+			t.Fatalf("audit --repo checked unrelated repository invitations (%s): %v", forbidden, reqs)
+		}
+	}
+
+	var report access.JSONRepoAuditReport
+	if err := json.Unmarshal([]byte(auditJSON), &report); err != nil {
+		t.Fatalf("failed to decode repo audit JSON: %v\n%s", err, auditJSON)
+	}
+	if report.Mode != "audit" || !report.OK || report.Repo != "payments" || !report.Declared || !report.InvitationsChecked ||
+		report.BaseAccess == nil || report.BaseAccess.AdditionalMembers != 1 || len(report.Users) != 4 || len(report.Teams) != 2 ||
+		len(report.PendingRepoInvitations) != 1 || len(report.PendingOrgInvitations) != 1 {
+		t.Fatalf("unexpected repo audit JSON: %+v", report)
+	}
+
+	text := runCLI(t, "audit", "--repo", "old-payments", "--no-color")
+	for _, want := range []string{
+		"acme: audit payments",
+		"Repository: payments (declared)",
+		"alice (org owner, declared): admin via org owner, org base permission",
+		"carol (member, undeclared): push via org base permission, team:billing-sub (inherited from billing) [masked_team_grant]",
+		"guest (outside collaborator, undeclared): pull via direct",
+		"+ 1 other active organisation member: pull via org base permission",
+		"~ repository: heidi: pull (sent 4 Jan)",
+		"~ organisation: ivan (admin): admin (sent 5 Jan)",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("repo audit text missing %q:\n%s", want, text)
+		}
+	}
+
+	if out, err := runCLIErr(t, "audit", "--repo", "missing-repo", "--json"); !strings.Contains(err.Error(), `repository "missing-repo" was not found in acme`) || out != "" {
+		t.Fatalf("expected missing repo error with empty stdout: err=%v out=%q", err, out)
+	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"audit"}, "audit requires --user or --repo"},
+		{[]string{"audit", "--user", "alice", "--repo", "payments"}, "audit accepts either --user or --repo, not both"},
+		{[]string{"audit", "--repo", "bad/repo"}, "audit requires a valid --repo"},
+		{[]string{"audit", "--repo", ".."}, "audit requires a valid --repo"},
+	} {
+		if out, err := runCLIErr(t, tc.args...); !strings.Contains(err.Error(), tc.want) || out != "" {
+			t.Fatalf("%v: err=%v out=%q, want %q", tc.args, err, out, tc.want)
+		}
+	}
+}
+
 func TestCLIEnforceOffboarding(t *testing.T) {
 	for _, scenario := range []string{"declared only", "extra grant and invite", "email only"} {
 		t.Run(scenario, func(t *testing.T) {
