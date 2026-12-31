@@ -263,6 +263,20 @@ func (b *builder) resolveRepoCollaborators(repo *config.Repo) bool {
 	return true
 }
 
+func wasAndExpires(have, want string, expires config.Date) string {
+	changed := have != "" && have != want
+	if !changed && !expires.IsSet() {
+		return ""
+	}
+	if changed && expires.IsSet() {
+		return fmt.Sprintf(" (was %s, expires %s)", have, expires.String())
+	}
+	if changed {
+		return was(have)
+	}
+	return fmt.Sprintf(" (expires %s)", expires.String())
+}
+
 func (b *builder) repoCollaborators(key string, live *github.Repo, head config.Repo, managed bool) {
 	invited := map[string]github.RepoInvitation{}
 	for _, invitation := range b.live.RepoInvitations[key] {
@@ -276,8 +290,35 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 	if managed && (len(b.users) > 0 || len(b.conflicted) > 0) && !b.resolveRepoCollaborators(&head) {
 		return
 	}
-	revoked := head.RevokedCollaborators
-	for login, want := range head.Collaborators {
+	activeGrants := head.Collaborators
+	var expiredGrants map[string]config.Date
+	for _, grant := range head.Collaborators {
+		if grant.ExpiredAt(b.now) {
+			activeGrants = make(map[string]config.Collaborator, len(head.Collaborators))
+			expiredGrants = map[string]config.Date{}
+			for login, g := range head.Collaborators {
+				if g.ExpiredAt(b.now) {
+					expiredGrants[login] = g.Expires
+				} else {
+					activeGrants[login] = g
+				}
+			}
+			break
+		}
+	}
+	isRevoked := func(login string) bool {
+		return head.RevokedCollaborators[login] || expiredGrants[login].IsSet()
+	}
+	expiredDate := func(login string) string {
+		return expiredGrants[login].String()
+	}
+	expiredSuffix := func(login string) string {
+		if d := expiredGrants[login]; d.IsSet() {
+			return fmt.Sprintf(" (expired %s)", d.String())
+		}
+		return ""
+	}
+	for login, want := range activeGrants {
 		have, active := live.Direct[login]
 		if active && have.Overall {
 			continue
@@ -297,8 +338,9 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 				UserID:     b.lookupUserID(login, key),
 				Repo:       live.Name,
 				Permission: want.Permission,
+				Expires:    want.Expires.String(),
 				Removal:    isPermissionDowngrade(current, want.Permission),
-			}, "give collaborator %s %s on %s%s", want.Login, want.Permission, live.Name, wasOther(current, want.Permission))
+			}, "give collaborator %s %s on %s%s", want.Login, want.Permission, live.Name, wasAndExpires(current, want.Permission, want.Expires))
 			continue
 		}
 		if invitation, waiting := invited[login]; waiting {
@@ -307,8 +349,12 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 				continue
 			}
 			if !b.converted[login] || retained == "" || permCovers(want.Permission, retained) {
-				b.plan.Waiting = append(b.plan.Waiting, fmt.Sprintf("%s has not accepted access to %s, sent %s", want.Login, live.Name, invitation.CreatedAt.Format("2 Jan")))
-				b.plan.waiting = append(b.plan.waiting, waitingRecord{Kind: "repo", User: login, Repo: key, Permission: invitation.Permission})
+				suffix := ""
+				if want.Expires.IsSet() {
+					suffix = fmt.Sprintf(" (expires %s)", want.Expires.String())
+				}
+				b.plan.Waiting = append(b.plan.Waiting, fmt.Sprintf("%s has not accepted access to %s, sent %s%s", want.Login, live.Name, invitation.CreatedAt.Format("2 Jan"), suffix))
+				b.plan.waiting = append(b.plan.waiting, waitingRecord{Kind: "repo", User: login, Repo: key, Permission: invitation.Permission, Expires: want.Expires.String()})
 				continue
 			}
 		}
@@ -322,12 +368,14 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 			UserID:     b.lookupUserID(login, key),
 			Repo:       live.Name,
 			Permission: want.Permission,
+			Expires:    want.Expires.String(),
 			Removal:    retained != "" && isPermissionDowngrade(retained, want.Permission),
-		}, "give collaborator %s %s on %s%s", want.Login, want.Permission, live.Name, wasOther(retained, want.Permission))
+		}, "give collaborator %s %s on %s%s", want.Login, want.Permission, live.Name, wasAndExpires(retained, want.Permission, want.Expires))
 	}
 	for login, have := range live.Direct {
-		_, wanted := head.Collaborators[login]
-		if managed && have.Overall && (!partial || wanted || revoked[login]) {
+		_, wanted := activeGrants[login]
+		revoked := isRevoked(login)
+		if managed && have.Overall && (!partial || wanted || revoked) {
 			b.blocked("repository %s: cannot verify direct access for %s (classic tokens require admin:org)", live.Name, have.Login)
 			continue
 		}
@@ -345,14 +393,14 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 		switch {
 		case !managed:
 			b.undeclared("direct access on undeclared repositories", "%s: %s has %s", live.Name, have.Login, text)
-		case (partial || live.Archived) && !revoked[login]:
+		case (partial || live.Archived) && !revoked:
 			b.undeclared("direct access", "%s: %s has %s", live.Name, have.Login, text)
-		case revoked[login] || !b.hold(have.Login):
-			b.change(Change{Op: RemoveCollaborator, User: have.Login, UserID: b.lookupUserID(login, key), Repo: live.Name, Removal: true}, "take direct access to %s from %s, who has %s", live.Name, have.Login, text)
+		case revoked || !b.hold(have.Login):
+			b.change(Change{Op: RemoveCollaborator, User: have.Login, UserID: b.lookupUserID(login, key), Repo: live.Name, Expires: expiredDate(login), Removal: true}, "take direct access to %s from %s, who has %s%s", live.Name, have.Login, text, expiredSuffix(login))
 		}
 	}
 	for login := range b.converted {
-		if _, wanted := head.Collaborators[login]; wanted {
+		if _, wanted := activeGrants[login]; wanted {
 			continue
 		}
 		if _, alreadyDirect := live.Direct[login]; alreadyDirect {
@@ -363,26 +411,28 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 			continue
 		}
 		memberLogin := b.live.Members[login].Login
+		revoked := isRevoked(login)
 		switch {
 		case !managed:
 			b.undeclared("direct access on undeclared repositories", "%s: %s would retain %s after conversion", live.Name, memberLogin, retained)
-		case partial && !revoked[login]:
+		case partial && !revoked:
 			b.undeclared("direct access", "%s: %s would retain %s after conversion", live.Name, memberLogin, retained)
-		case revoked[login] || !b.hold(memberLogin):
-			b.change(Change{Op: RemoveCollaborator, User: memberLogin, UserID: b.live.Members[login].ID, Repo: live.Name, Removal: true}, "take direct access to %s from %s, retained from team access (%s)", live.Name, memberLogin, retained)
+		case revoked || !b.hold(memberLogin):
+			b.change(Change{Op: RemoveCollaborator, User: memberLogin, UserID: b.live.Members[login].ID, Repo: live.Name, Expires: expiredDate(login), Removal: true}, "take direct access to %s from %s, retained from team access (%s)%s", live.Name, memberLogin, retained, expiredSuffix(login))
 		}
 	}
 	for login, invitation := range invited {
-		if _, wanted := head.Collaborators[login]; wanted {
+		if _, wanted := activeGrants[login]; wanted {
 			continue
 		}
+		revoked := isRevoked(login)
 		switch {
 		case !managed:
 			b.undeclared("invitations to undeclared repositories", "%s: %s is invited with %s", live.Name, invitation.Login, invitation.Permission)
-		case partial && !revoked[login]:
+		case partial && !revoked:
 			b.undeclared("repository invitations", "%s: %s is invited with %s", live.Name, invitation.Login, invitation.Permission)
-		case revoked[login] || !b.hold(invitation.Login):
-			b.change(Change{Op: CancelRepoInvitation, User: invitation.Login, Repo: live.Name, InvitationID: invitation.ID, Removal: true}, "cancel the invitation for %s to %s", invitation.Login, live.Name)
+		case revoked || !b.hold(invitation.Login):
+			b.change(Change{Op: CancelRepoInvitation, User: invitation.Login, Repo: live.Name, InvitationID: invitation.ID, Expires: expiredDate(login), Removal: true}, "cancel the invitation for %s to %s%s", invitation.Login, live.Name, expiredSuffix(login))
 		}
 	}
 }

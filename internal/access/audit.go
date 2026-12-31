@@ -79,15 +79,20 @@ type auditContext struct {
 	emailOnlyRepo  int
 	uncheckedRepos int
 	rolesChecked   bool
+	now            time.Time
 }
 
-func newAuditContext(head *config.Org, live *github.Live) *auditContext {
+func newAuditContext(head *config.Org, live *github.Live, now time.Time) *auditContext {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
 	ctx := &auditContext{
 		head:          head,
 		live:          live,
 		state:         newAccessState(live),
 		declaredRepos: map[string]bool{},
 		rolesChecked:  head.ManagesRoles(),
+		now:           now.UTC(),
 	}
 	for key := range head.Repos {
 		ctx.declaredRepos[firstNonEmpty(live.RepoAliases[key], key)] = true
@@ -113,7 +118,11 @@ func newAuditContext(head *config.Org, live *github.Live) *auditContext {
 }
 
 func AuditUser(head *config.Org, live *github.Live, login string) JSONAuditReport {
-	ctx := newAuditContext(head, live)
+	return AuditUserAt(head, live, login, time.Now().UTC())
+}
+
+func AuditUserAt(head *config.Org, live *github.Live, login string, now time.Time) JSONAuditReport {
+	ctx := newAuditContext(head, live, now)
 	key := config.Key(login)
 	audit := ctx.auditUser(login)
 	if id := head.Members[key].ID; id != 0 && ctx.state.logins[key] == "" && audit.PendingOrgInvitation == nil && len(audit.PendingRepoInvitations) == 0 {
@@ -334,7 +343,7 @@ func (c *auditContext) auditUser(login string) UserAudit {
 		ActiveMember:           activeMember,
 		OrgRole:                orgRole,
 		BasePermission:         basePerm,
-		DeclaredInConfig:       userDeclaredInConfig(c.head, uk, member.ID),
+		DeclaredInConfig:       userDeclaredInConfig(c.head, uk, member.ID, c.now),
 		Teams:                  teams,
 		OrgRoles:               orgRoles,
 		PendingOrgInvitation:   pendingOrg,
@@ -347,7 +356,7 @@ func (c *auditContext) auditUser(login string) UserAudit {
 	}
 }
 
-func userDeclaredInConfig(head *config.Org, uk string, memberID int64) bool {
+func userDeclaredInConfig(head *config.Org, uk string, memberID int64, now time.Time) bool {
 	if _, ok := head.Members[uk]; ok {
 		return true
 	}
@@ -366,7 +375,7 @@ func userDeclaredInConfig(head *config.Org, uk string, memberID int64) bool {
 		}
 	}
 	for _, repo := range head.Repos {
-		if _, ok := repo.Collaborators[uk]; ok {
+		if collab, ok := repo.Collaborators[uk]; ok && !collab.ExpiredAt(now) {
 			return true
 		}
 	}

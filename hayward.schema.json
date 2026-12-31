@@ -99,7 +99,7 @@
         "properties": {
           "management": { "$ref": "#/$defs/scoped_mode" },
           "teams": { "$ref": "#/$defs/grants" },
-          "collaborators": { "$ref": "#/$defs/grants" }
+          "collaborators": { "$ref": "#/$defs/collaborator_grants" }
         }
       }
     }
@@ -172,10 +172,35 @@
     "identifier": { "type": "string", "pattern": "^[a-zA-Z0-9_][a-zA-Z0-9_-]*$" },
     "logins": { "type": "array", "items": { "$ref": "#/$defs/identifier" }, "uniqueItems": true },
     "permission": { "enum": ["read", "triage", "write", "maintain", "admin"] },
+    "utc_date": {
+      "type": "string",
+      "format": "date",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+    },
     "grants": {
       "type": "object",
       "propertyNames": { "$ref": "#/$defs/identifier" },
       "additionalProperties": { "anyOf": [{ "$ref": "#/$defs/permission" }, { "const": "none" }] }
+    },
+    "collaborator_grant": {
+      "anyOf": [
+        { "$ref": "#/$defs/permission" },
+        { "const": "none" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["permission", "expires"],
+          "properties": {
+            "permission": { "$ref": "#/$defs/permission" },
+            "expires": { "$ref": "#/$defs/utc_date" }
+          }
+        }
+      ]
+    },
+    "collaborator_grants": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/identifier" },
+      "additionalProperties": { "$ref": "#/$defs/collaborator_grant" }
     }
   }
 }

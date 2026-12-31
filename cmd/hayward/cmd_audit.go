@@ -46,6 +46,7 @@ func runAudit(ctx context.Context, args []string, out io.Writer) error {
 	}
 	client := github.NewClient(token, *maxWait, os.Stderr)
 	started := time.Now()
+	now := nowUTC().UTC()
 	live, err := client.Fetch(ctx, head.Name, head.ManagesRoles())
 	if err != nil {
 		return err
@@ -62,7 +63,7 @@ func runAudit(ctx context.Context, args []string, out io.Writer) error {
 	}
 	printRequestStats(client, started)
 
-	report := access.AuditUser(head, live, *user)
+	report := access.AuditUserAt(head, live, *user, now)
 	if *jsonOut {
 		return access.WriteAuditJSON(out, report)
 	}

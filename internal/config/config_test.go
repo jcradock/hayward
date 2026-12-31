@@ -1,8 +1,11 @@
 package config
 
 import (
+	"encoding/json"
+	"os"
 	"testing"
 	"testing/fstest"
+	"time"
 )
 
 func load(content string, extras map[string]string) (*Org, error) {
@@ -154,6 +157,122 @@ teams:
 	} {
 		if _, err := load(body, nil); err == nil {
 			t.Errorf("accepted %q", body)
+		}
+	}
+}
+
+func TestTemporaryCollaborators(t *testing.T) {
+	o, err := load(`
+repositories:
+  app:
+    collaborators:
+      alice: read
+      bob: {permission: write, expires: 2027-03-01}
+      carol: {permission: admin, expires: "2028-02-29"}
+      dave: {permission: triage, expires: 2020-01-01}
+      eve: {<<: {permission: maintain}, expires: 0001-01-01}
+      frank: none
+  ignored:
+    management: unmanaged
+    collaborators:
+      bob: {permission: write, expires: 2027-03-01}
+`, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := o.Repos["app"]
+	if app.Collaborators["alice"].Permission != "pull" || app.Collaborators["alice"].Expires.IsSet() {
+		t.Fatalf("unexpected scalar grant: %+v", app.Collaborators["alice"])
+	}
+	bob := app.Collaborators["bob"]
+	if bob.Permission != "push" || !bob.Expires.IsSet() || bob.Expires.String() != "2027-03-01" {
+		t.Fatalf("unexpected temporary grant: %+v", bob)
+	}
+	if bob.ExpiredAt(time.Date(2027, 2, 28, 23, 59, 59, 999999999, time.UTC)) {
+		t.Fatal("grant expired before 00:00:00Z")
+	}
+	if !bob.ExpiredAt(time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatal("grant not expired at 00:00:00Z")
+	}
+	plusTwo := time.FixedZone("UTC+2", 2*3600)
+	if bob.ExpiredAt(time.Date(2027, 3, 1, 1, 59, 59, 0, plusTwo)) {
+		t.Fatal("grant expired before UTC midnight for positive offset")
+	}
+	if !bob.ExpiredAt(time.Date(2027, 3, 1, 2, 0, 0, 0, plusTwo)) {
+		t.Fatal("grant not expired at UTC midnight for positive offset")
+	}
+	if app.Collaborators["carol"].Expires.String() != "2028-02-29" {
+		t.Fatalf("leap day failed: %+v", app.Collaborators["carol"])
+	}
+	if !app.Collaborators["eve"].Expires.IsSet() || !app.Collaborators["eve"].ExpiredAt(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("0001-01-01 should remain set and expired: %+v", app.Collaborators["eve"])
+	}
+	if !app.RevokedCollaborators["frank"] {
+		t.Fatalf("expected frank revocation: %+v", app.RevokedCollaborators)
+	}
+	if len(o.Repos["ignored"].Collaborators) != 0 {
+		t.Fatalf("expected unmanaged repo collaborators to be cleared: %+v", o.Repos["ignored"])
+	}
+
+	for _, body := range []string{
+		"repositories: {app: {collaborators: {bob: {}}}}",
+		"repositories: {app: {collaborators: {bob: {permission: write}}}}",
+		"repositories: {app: {collaborators: {bob: {expires: 2027-03-01}}}}",
+		"repositories: {app: {collaborators: {bob: {permission: none, expires: 2027-03-01}}}}",
+		"repositories: {app: {collaborators: {bob: {permission: push, expires: 2027-03-01}}}}",
+		`repositories: {app: {collaborators: {bob: {permission: "", expires: 2027-03-01}}}}`,
+		"repositories: {app: {collaborators: {bob: {permission: null, expires: 2027-03-01}}}}",
+		"repositories: {app: {collaborators: {bob: {permission: write, expires: null}}}}",
+		"repositories: {app: {collaborators: {bob: {permission: write, expires: ~}}}}",
+		`repositories: {app: {collaborators: {bob: {permission: write, expires: ""}}}}`,
+		"repositories: {app: {collaborators: {bob: {permission: write, expires: 2027-03-01, extra: true}}}}",
+		"repositories: {app: {collaborators: {bob: {permission: write, expires: 2027-03-01T00:00:00Z}}}}",
+		`repositories: {app: {collaborators: {bob: {permission: write, expires: "2027-03-01 00:00:00"}}}}`,
+		`repositories: {app: {collaborators: {bob: {permission: write, expires: "2027-3-1"}}}}`,
+		`repositories: {app: {collaborators: {bob: {permission: write, expires: " 2027-03-01"}}}}`,
+		`repositories: {app: {collaborators: {bob: {permission: write, expires: "2027-03-01 "}}}}`,
+		"repositories: {app: {collaborators: {bob: {permission: write, expires: 20270301}}}}",
+		"repositories: {app: {collaborators: {bob: {permission: write, expires: true}}}}",
+		"repositories: {app: {collaborators: {bob: {permission: write, expires: [2027-03-01]}}}}",
+		"repositories: {app: {collaborators: {bob: {permission: write, expires: 2027-02-29}}}}",
+		"repositories: {app: {collaborators: {bob: {permission: write, expires: 2100-02-29}}}}",
+		"repositories: {app: {collaborators: {bob: {permission: write, expires: 2027-04-31}}}}",
+		"repositories: {app: {collaborators: {bob: {permission: write, expires: 2027-13-01}}}}",
+		"repositories: {app: {collaborators: {bob: {permission: write, expires: 2027-00-01}}}}",
+		"repositories: {app: {collaborators: {bob: null}}}",
+		"repositories:\n  app:\n    collaborators:\n      bob:\n",
+		"repositories: {app: {collaborators: {bob: [write]}}}",
+		"repositories: {app: {collaborators: {bob: {<<: {expires: null}, permission: write}}}}",
+		"repositories: {app: {collaborators: {bob: {<<: {permission: write, expires: 2027-03-01}, expires: null}}}}",
+		"repositories: {app: {collaborators: {bob: {<<: {unknown: 1}, permission: write, expires: 2027-03-01}}}}",
+		"repositories: {app: {collaborators: {Bob: {permission: write, expires: 2027-03-01}, bob: read}}}",
+		"repositories: {app: {collaborators: {Bob: {permission: write, expires: 2027-03-01}, bob: none}}}",
+		"repositories: {app: {management: unmanaged, collaborators: {bob: {permission: write, expires: 2027-02-29}}}}",
+		"teams: {core: {name: Core}}\nrepositories: {app: {teams: {core: {permission: write, expires: 2027-03-01}}}}",
+		"defaults: {repositories: {teams: {core: {permission: write, expires: 2027-03-01}}}}",
+	} {
+		if _, err := load(body, nil); err == nil {
+			t.Errorf("accepted %q", body)
+		}
+	}
+}
+
+func TestSchemaDefinesTemporaryCollaboratorGrants(t *testing.T) {
+	data, err := os.ReadFile("../../hayward.schema.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatalf("invalid schema JSON: %v", err)
+	}
+	defs, ok := doc["$defs"].(map[string]any)
+	if !ok {
+		t.Fatal("missing $defs")
+	}
+	for _, key := range []string{"utc_date", "collaborator_grant", "collaborator_grants"} {
+		if _, exists := defs[key]; !exists {
+			t.Errorf("missing $defs.%s", key)
 		}
 	}
 }

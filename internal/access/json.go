@@ -92,6 +92,7 @@ type JSONChange struct {
 	User       string       `json:"user,omitempty"`
 	Repo       string       `json:"repo,omitempty"`
 	Permission string       `json:"permission,omitempty"`
+	Expires    string       `json:"expires,omitempty"`
 	Teams      []string     `json:"teams,omitempty"`
 }
 
@@ -234,6 +235,7 @@ func toJSONChange(change Change, origin ChangeOrigin) JSONChange {
 		User:       change.User,
 		Repo:       change.Repo,
 		Permission: change.Permission,
+		Expires:    change.Expires,
 		Teams:      teams,
 	}
 }

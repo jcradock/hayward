@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/jcradock/hayward/internal/config"
 	"github.com/jcradock/hayward/internal/github"
@@ -44,6 +45,7 @@ type Change struct {
 	UserID       int64
 	Repo         string
 	Permission   string
+	Expires      string
 	Teams        []string
 	InvitationID int64
 	Settings     config.Team
@@ -54,6 +56,7 @@ type Change struct {
 
 type BuildOptions struct {
 	OnlyInvites bool
+	Now         time.Time
 }
 
 type Finding struct {
@@ -110,6 +113,7 @@ type builder struct {
 	seats            int
 	limited          bool
 	onlyInvites      bool
+	now              time.Time
 }
 
 func Build(head *config.Org, live *github.Live) *Plan {
@@ -117,6 +121,11 @@ func Build(head *config.Org, live *github.Live) *Plan {
 }
 
 func BuildWithOptions(head *config.Org, live *github.Live, opts BuildOptions) *Plan {
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	now = now.UTC()
 	b := &builder{
 		head: head, live: live,
 		plan: &Plan{
@@ -139,6 +148,7 @@ func BuildWithOptions(head *config.Org, live *github.Live, opts BuildOptions) *P
 		seats:        live.Seats - live.FilledSeats,
 		limited:      live.Seats > 0,
 		onlyInvites:  opts.OnlyInvites,
+		now:          now,
 	}
 
 	if head.Management.Teams != config.Unmanaged {
