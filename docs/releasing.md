@@ -4,6 +4,8 @@
 
 Run `./script/check` from a checkout with Bash, Git, OpenSSH, and the Go toolchain in [go.mod](../go.mod) (with a C compiler for `-race`). It runs least-privilege permission tests, `gofmt`, `go mod tidy -diff`, pinned `actionlint`, offline release-script tests, `go vet`, pinned `golangci-lint`, race tests, and a temporary build. CI runs the same script alongside a separate `govulncheck` job.
 
+The weekly [update workflow](../.github/workflows/update-go-version.yml) opens one pull request for new stable versions of actionlint, golangci-lint, govulncheck and GoReleaser. Go updates have their own pull request.
+
 CLI tests validate outgoing REST requests offline against a pinned extract of [GitHub's OpenAPI description](https://github.com/github/rest-api-description) in `cmd/hayward/testdata/github`. To refresh the extract (or add a new REST operation ID), update `script/update-rest-contract`, run `python3 script/update-rest-contract`, and review the diff.
 
 ### README demo
@@ -22,7 +24,7 @@ go test -run '^$' -bench '^BenchmarkBuildSingleTeamJoin$' -benchmem ./internal/a
 
 ## Release builds
 
-[GoReleaser](../.goreleaser.yaml) and [.github/workflows/release.yml](../.github/workflows/release.yml) build reproducible archives and SHA-256 `checksums.txt` for Linux (`amd64`, `arm64`), macOS (`amd64`, `arm64`), and Windows (`amd64`), using `CGO_ENABLED=0`, `-trimpath`, `-buildvcs=false`, commit-derived timestamps, pinned Go, pinned GoReleaser `v2.20.7`, and SHA-pinned Actions.
+[GoReleaser](../.goreleaser.yaml) and [.github/workflows/release.yml](../.github/workflows/release.yml) build reproducible archives and SHA-256 `checksums.txt` for Linux (`amd64`, `arm64`), macOS (`amd64`, `arm64`), and Windows (`amd64`), using `CGO_ENABLED=0`, `-trimpath`, `-buildvcs=false`, commit-derived timestamps, pinned Go, [pinned GoReleaser](../.goreleaser-version), and SHA-pinned Actions.
 
 The workflow never runs on pull requests and always creates **draft** releases (`release.draft: true`, `release.prerelease: auto`). Privileged `release` and `attest` jobs run only on newly created `v*` tags; `workflow_dispatch` runs only the read-only `snapshot` job.
 

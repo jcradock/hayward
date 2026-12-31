@@ -17,7 +17,7 @@ fi
 go mod tidy -diff
 
 echo 'Linting GitHub Actions workflows'
-go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+go run "github.com/rhysd/actionlint/cmd/actionlint@$(<.actionlint-version)"
 echo 'Testing the release script offline'
 ./script/test-release
 echo 'Checking Go code and running the race detector'

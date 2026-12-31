@@ -159,7 +159,7 @@ func TestLeastPrivilegeWorkflows(t *testing.T) {
 				if level == "none" || scope == "contents" && level == "read" {
 					continue
 				}
-				if filepath.Base(path) == "update-go-version.yml" && job == "update" && (scope == "contents" || scope == "pull-requests") && level == "write" {
+				if filepath.Base(path) == "update-go-version.yml" && (job == "update" || job == "tools") && (scope == "contents" || scope == "pull-requests") && level == "write" {
 					continue
 				}
 				if filepath.Base(path) == "release.yml" && job == "release" && scope == "contents" && level == "write" {

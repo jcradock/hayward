@@ -1,5 +1,5 @@
 ---
-name: Update Go version
+name: Update Go and tool versions
 
 'on':
   schedule:
@@ -72,5 +72,46 @@ jobs:
             Updates Go from ${{ steps.go.outputs.current }} to ${{ steps.go.outputs.latest }}. Formatting, vet and race-enabled tests passed with the new version before this was opened.
 
             GitHub holds CI on pull requests opened by a workflow until someone approves the run.
+          labels: dependencies
+          reviewers: jcradock
+
+  tools:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check for stable tool releases
+        id: tools
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          ./script/update-tool-versions | tee "$RUNNER_TEMP/tool-updates.md"
+          if [[ -s "$RUNNER_TEMP/tool-updates.md" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open tooling pull request
+        if: steps.tools.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03  # v8.1.4
+        with:
+          add-paths: |
+            .actionlint-version
+            .golangci-lint-version
+            .goreleaser-version
+            .govulncheck-version
+          branch: chore/update-tools
+          delete-branch: true
+          title: 'chore: update pinned tools'
+          commit-message: 'chore: update pinned tools'
+          body-path: ${{ runner.temp }}/tool-updates.md
           labels: dependencies
           reviewers: jcradock
