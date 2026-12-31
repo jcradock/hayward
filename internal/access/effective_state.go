@@ -106,52 +106,16 @@ func newAccessState(live *github.Live) *accessState {
 		if r == nil {
 			continue
 		}
-		rk := config.Key(k)
-		s.repos[rk] = firstNonEmpty(r.Name, k)
-		for uk, d := range r.Direct {
-			login := firstNonEmpty(d.Login, uk)
-			userKey := config.Key(login)
-			s.setDirect(userKey, rk, simDirect{perm: d.Permission, overall: d.Overall})
-			s.recordLogin(userKey, login)
-		}
+		s.recordRepoDirect(config.Key(k), r)
 	}
 	for slug, team := range live.Teams {
 		if team == nil {
 			continue
 		}
-		st := &simTeam{parent: team.Parent}
-		s.teams[slug] = st
-		for uk, tm := range team.Members {
-			login := firstNonEmpty(tm.Login, uk)
-			userKey := config.Key(login)
-			s.addTeamMember(slug, userKey)
-			s.recordLogin(userKey, login)
-		}
+		s.teams[slug] = &simTeam{parent: team.Parent}
+		s.recordTeamMembers(slug, team)
 		for rk, perm := range team.Repos {
-			if perm == "" {
-				continue
-			}
-			repoKey := config.Key(rk)
-			s.ensureRepo(repoKey, rk)
-			if team.Parent == "" {
-				if st.direct == nil {
-					st.direct = map[string]string{}
-				}
-				st.direct[repoKey] = perm
-				continue
-			}
-			inh := liveInherited(live, slug, rk)
-			if perm != inh {
-				if st.direct == nil {
-					st.direct = map[string]string{}
-				}
-				st.direct[repoKey] = perm
-			} else if inh != "" {
-				if st.masked == nil {
-					st.masked = map[string]string{}
-				}
-				st.masked[repoKey] = inh
-			}
+			s.recordTeamRepo(live, slug, team, rk, perm)
 		}
 	}
 	for slug, team := range live.Teams {
@@ -184,19 +148,8 @@ func newAccessState(live *github.Live) *accessState {
 	return s
 }
 
-func newRepoAccessState(live *github.Live, rk string, repo *github.Repo) (*accessState, int) {
-	basePerm, basePermKnown := parseBasePermission(live.DefaultRepoPermission)
-	s := &accessState{
-		members:       map[string]github.Member{},
-		teams:         make(map[string]*simTeam, len(live.Teams)),
-		userTeams:     map[string]map[string]bool{},
-		repos:         map[string]string{rk: firstNonEmpty(repo.Name, rk)},
-		direct:        map[string]map[string]simDirect{},
-		logins:        map[string]string{},
-		basePerm:      basePerm,
-		basePermKnown: basePermKnown,
-	}
-	candidates := map[string]bool{}
+func (s *accessState) recordRepoDirect(rk string, repo *github.Repo) {
+	s.repos[rk] = firstNonEmpty(repo.Name, rk)
 	for uk, d := range repo.Direct {
 		if d.Permission == "" {
 			continue
@@ -205,67 +158,108 @@ func newRepoAccessState(live *github.Live, rk string, repo *github.Repo) (*acces
 		userKey := config.Key(login)
 		s.setDirect(userKey, rk, simDirect{perm: d.Permission, overall: d.Overall})
 		s.recordLogin(userKey, login)
-		candidates[userKey] = true
 	}
+}
+
+func (s *accessState) recordTeamMembers(slug string, team *github.Team) {
+	for uk, tm := range team.Members {
+		login := firstNonEmpty(tm.Login, uk)
+		userKey := config.Key(login)
+		s.addTeamMember(slug, userKey)
+		s.recordLogin(userKey, login)
+	}
+}
+
+func (s *accessState) recordTeamRepo(live *github.Live, slug string, team *github.Team, rk, perm string) {
+	if perm == "" {
+		return
+	}
+	st := s.teams[slug]
+	repoKey := config.Key(rk)
+	s.ensureRepo(repoKey, rk)
+	if team.Parent == "" {
+		if st.direct == nil {
+			st.direct = map[string]string{}
+		}
+		st.direct[repoKey] = perm
+		return
+	}
+	inh := liveInherited(live, slug, rk)
+	if perm != inh {
+		if st.direct == nil {
+			st.direct = map[string]string{}
+		}
+		st.direct[repoKey] = perm
+	} else if inh != "" {
+		if st.masked == nil {
+			st.masked = map[string]string{}
+		}
+		st.masked[repoKey] = inh
+	}
+}
+
+func newRepoAccessState(live *github.Live, rk string, repo *github.Repo, collectBaseLogins bool) (*accessState, int, []string) {
+	basePerm, basePermKnown := parseBasePermission(live.DefaultRepoPermission)
+	s := &accessState{
+		members:       map[string]github.Member{},
+		teams:         make(map[string]*simTeam, len(live.Teams)),
+		userTeams:     map[string]map[string]bool{},
+		repos:         map[string]string{},
+		direct:        map[string]map[string]simDirect{},
+		logins:        map[string]string{},
+		basePerm:      basePerm,
+		basePermKnown: basePermKnown,
+	}
+	s.recordRepoDirect(rk, repo)
 	for slug, team := range live.Teams {
 		if team == nil {
 			continue
 		}
-		st := &simTeam{parent: team.Parent}
-		s.teams[slug] = st
-		perm := team.Repos[rk]
-		if perm == "" {
-			continue
-		}
-		if team.Parent == "" {
-			st.direct = map[string]string{rk: perm}
-			continue
-		}
-		inh := liveInherited(live, slug, rk)
-		if perm != inh {
-			st.direct = map[string]string{rk: perm}
-		} else if inh != "" {
-			st.masked = map[string]string{rk: inh}
-		}
+		s.teams[slug] = &simTeam{parent: team.Parent}
+		s.recordTeamRepo(live, slug, team, rk, team.Repos[rk])
 	}
 	for slug, team := range live.Teams {
 		if team == nil || team.Parent == "" {
 			continue
 		}
 		st := s.teams[slug]
-		if st.direct[rk] != "" {
-			continue
-		}
-		if inh := liveInherited(live, slug, rk); inh != "" {
-			st.masked = map[string]string{rk: maxPerm(st.masked[rk], inh)}
+		if st.direct[rk] == "" {
+			if inh := liveInherited(live, slug, rk); inh != "" {
+				st.masked = map[string]string{rk: maxPerm(st.masked[rk], inh)}
+			}
 		}
 	}
 	for slug, team := range live.Teams {
 		if team == nil {
 			continue
 		}
-		st := s.teams[slug]
-		if st.direct[rk] == "" && st.masked[rk] == "" {
-			continue
+		if st := s.teams[slug]; st.direct[rk] != "" || st.masked[rk] != "" {
+			s.recordTeamMembers(slug, team)
 		}
-		for uk, tm := range team.Members {
-			login := firstNonEmpty(tm.Login, uk)
-			userKey := config.Key(login)
-			s.addTeamMember(slug, userKey)
-			s.recordLogin(userKey, login)
-			candidates[userKey] = true
-		}
+	}
+	wantLogins := collectBaseLogins && s.basePerm != ""
+	var baseOnlyLogins []string
+	if wantLogins {
+		baseOnlyLogins = make([]string, 0, len(live.Members))
 	}
 	totalActiveMembers := 0
 	for k, m := range live.Members {
-		key := config.Key(firstNonEmpty(m.Login, k))
+		login := firstNonEmpty(m.Login, k)
+		key := config.Key(login)
 		totalActiveMembers++
-		if m.Admin || candidates[key] {
+		if m.Admin || len(s.direct[key]) > 0 || len(s.userTeams[key]) > 0 {
 			s.members[key] = m
-			s.recordLogin(key, firstNonEmpty(m.Login, k))
+			s.recordLogin(key, login)
+		} else if wantLogins {
+			baseOnlyLogins = append(baseOnlyLogins, login)
 		}
 	}
-	return s, totalActiveMembers
+	if len(baseOnlyLogins) > 1 {
+		slices.SortFunc(baseOnlyLogins, func(a, b string) int {
+			return cmp.Or(strings.Compare(config.Key(a), config.Key(b)), strings.Compare(a, b))
+		})
+	}
+	return s, totalActiveMembers, baseOnlyLogins
 }
 
 func (s *accessState) clone() *accessState {

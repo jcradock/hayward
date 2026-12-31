@@ -12,10 +12,15 @@ import (
 	"github.com/jcradock/hayward/internal/github"
 )
 
+type AuditRepoOptions struct {
+	CompactBaseMembers bool
+}
+
 type AuditRepoBaseAccess struct {
-	Permission        string `json:"permission"`
-	ActiveMembers     int    `json:"active_members"`
-	AdditionalMembers int    `json:"additional_members"`
+	Permission        string   `json:"permission"`
+	ActiveMembers     int      `json:"active_members"`
+	AdditionalMembers int      `json:"additional_members"`
+	AdditionalLogins  []string `json:"additional_logins"`
 }
 
 type AuditRepoTeamAccess struct {
@@ -57,20 +62,21 @@ type AuditRepoPendingOrgInvitation struct {
 }
 
 type RepoAudit struct {
-	Repo                   string                          `json:"repo"`
-	Declared               bool                            `json:"declared"`
-	Archived               bool                            `json:"archived"`
-	BasePermission         string                          `json:"base_permission,omitempty"`
-	BaseAccess             *AuditRepoBaseAccess            `json:"base_access,omitempty"`
-	OrgRoles               []string                        `json:"org_roles"`
-	Teams                  []AuditRepoTeamAccess           `json:"teams"`
-	Users                  []AuditRepoUserAccess           `json:"users"`
-	PendingRepoInvitations []AuditRepoPendingInvitation    `json:"pending_repo_invitations"`
-	PendingOrgInvitations  []AuditRepoPendingOrgInvitation `json:"pending_org_invitations"`
-	InvitationsChecked     bool                            `json:"invitations_checked"`
-	EmailOnlyInvitations   int                             `json:"email_only_invitations"`
-	Unknowns               []string                        `json:"unknowns"`
-	Notes                  []string                        `json:"notes"`
+	Repo                     string                          `json:"repo"`
+	Declared                 bool                            `json:"declared"`
+	Archived                 bool                            `json:"archived"`
+	BasePermission           string                          `json:"base_permission,omitempty"`
+	BaseAccess               *AuditRepoBaseAccess            `json:"base_access,omitempty"`
+	OrgRoles                 []string                        `json:"org_roles"`
+	Teams                    []AuditRepoTeamAccess           `json:"teams"`
+	Users                    []AuditRepoUserAccess           `json:"users"`
+	PendingRepoInvitations   []AuditRepoPendingInvitation    `json:"pending_repo_invitations"`
+	PendingOrgInvitations    []AuditRepoPendingOrgInvitation `json:"pending_org_invitations"`
+	InvitationsChecked       bool                            `json:"invitations_checked"`
+	InvitationsSkippedReason string                          `json:"invitations_skipped_reason,omitempty"`
+	EmailOnlyInvitations     int                             `json:"email_only_invitations"`
+	Unknowns                 []string                        `json:"unknowns"`
+	Notes                    []string                        `json:"notes"`
 }
 
 type JSONRepoAuditReport struct {
@@ -80,51 +86,6 @@ type JSONRepoAuditReport struct {
 	DefaultRepoPermission string `json:"default_repository_permission,omitempty"`
 	OK                    bool   `json:"ok"`
 	RepoAudit
-}
-
-type declaredUserIndex struct {
-	byKey map[string]bool
-	byID  map[int64]bool
-}
-
-func newDeclaredUserIndex(head *config.Org) declaredUserIndex {
-	idx := declaredUserIndex{
-		byKey: map[string]bool{},
-		byID:  map[int64]bool{},
-	}
-	if head == nil {
-		return idx
-	}
-	for k, m := range head.Members {
-		idx.byKey[config.Key(firstNonEmpty(m.Login, k))] = true
-		if m.ID != 0 {
-			idx.byID[m.ID] = true
-		}
-	}
-	for _, team := range head.Teams {
-		if head.TeamMemberManagement(team) == config.Unmanaged {
-			continue
-		}
-		for _, login := range team.Members {
-			idx.byKey[config.Key(login)] = true
-		}
-		for _, login := range team.Maintainers {
-			idx.byKey[config.Key(login)] = true
-		}
-	}
-	for _, repo := range head.Repos {
-		for k, collab := range repo.Collaborators {
-			idx.byKey[config.Key(firstNonEmpty(collab.Login, k))] = true
-		}
-	}
-	return idx
-}
-
-func (d declaredUserIndex) contains(uk string, id int64) bool {
-	if d.byKey[uk] {
-		return true
-	}
-	return id != 0 && d.byID[id]
 }
 
 func resolveLiveRepo(live *github.Live, name string) (string, *github.Repo) {
@@ -160,6 +121,10 @@ func repoDeclaredInConfig(head *config.Org, live *github.Live, rk string) bool {
 }
 
 func AuditRepo(head *config.Org, live *github.Live, name string) (JSONRepoAuditReport, error) {
+	return AuditRepoWithOptions(head, live, name, AuditRepoOptions{})
+}
+
+func AuditRepoWithOptions(head *config.Org, live *github.Live, name string, opts AuditRepoOptions) (JSONRepoAuditReport, error) {
 	if head == nil {
 		head = &config.Org{}
 	}
@@ -168,7 +133,7 @@ func AuditRepo(head *config.Org, live *github.Live, name string) (JSONRepoAuditR
 		return JSONRepoAuditReport{}, fmt.Errorf("repository %q was not found in %s", name, head.Name)
 	}
 
-	state, totalActiveMembers := newRepoAccessState(live, rk, repo)
+	state, totalActiveMembers, baseOnlyLogins := newRepoAccessState(live, rk, repo, !opts.CompactBaseMembers)
 	canonicalRepo := firstNonEmpty(repo.Name, rk)
 
 	teams := []AuditRepoTeamAccess{}
@@ -227,7 +192,6 @@ func AuditRepo(head *config.Org, live *github.Live, name string) (JSONRepoAuditR
 		}
 	}
 
-	declaredUsers := newDeclaredUserIndex(head)
 	users := make([]AuditRepoUserAccess, 0, len(userKeys))
 	explicitActiveMembers := 0
 	for uk := range userKeys {
@@ -257,7 +221,7 @@ func AuditRepo(head *config.Org, live *github.Live, name string) (JSONRepoAuditR
 			ActiveMember:        activeMember,
 			OutsideCollaborator: !activeMember,
 			OrgRole:             orgRole,
-			DeclaredInConfig:    declaredUsers.contains(uk, userID),
+			DeclaredInConfig:    userDeclaredInConfig(head, uk, userID),
 			Permission:          eval.permission,
 			Sources:             eval.sources,
 			Uncertainties:       eval.uncertainties,
@@ -281,18 +245,24 @@ func AuditRepo(head *config.Org, live *github.Live, name string) (JSONRepoAuditR
 	var baseAccess *AuditRepoBaseAccess
 	if state.basePerm != "" {
 		additional := max(totalActiveMembers-explicitActiveMembers, 0)
+		var logins []string
+		if !opts.CompactBaseMembers {
+			logins = nonNilSlice(baseOnlyLogins)
+		}
 		baseAccess = &AuditRepoBaseAccess{
 			Permission:        state.basePerm,
 			ActiveMembers:     totalActiveMembers,
 			AdditionalMembers: additional,
+			AdditionalLogins:  logins,
 		}
 	}
 
 	pendingRepoInvs := []AuditRepoPendingInvitation{}
 	emailOnlyRepo := 0
 	invitations, invitationsChecked := live.RepoInvitations[rk]
-	if repo.Archived {
-		invitationsChecked = true
+	invitationsSkippedReason := ""
+	if !invitationsChecked && repo.Archived {
+		invitationsSkippedReason = "archived"
 	}
 	for _, inv := range invitations {
 		if inv.Login == "" {
@@ -393,7 +363,11 @@ func AuditRepo(head *config.Org, live *github.Live, name string) (JSONRepoAuditR
 	}
 	if !invitationsChecked {
 		unknownSet["unchecked_repo_invitations"] = true
-		notes = append(notes, fmt.Sprintf("Pending repository invitations were not checked on %s.", canonicalRepo))
+		if repo.Archived {
+			notes = append(notes, fmt.Sprintf("Pending repository invitations were skipped on %s because the repository is archived.", canonicalRepo))
+		} else {
+			notes = append(notes, fmt.Sprintf("Pending repository invitations were not checked on %s.", canonicalRepo))
+		}
 	}
 	if nonAdminOrgInvites > 0 && state.basePerm != "admin" {
 		unknownSet["pending_org_invitation_teams"] = true
@@ -426,20 +400,21 @@ func AuditRepo(head *config.Org, live *github.Live, name string) (JSONRepoAuditR
 		DefaultRepoPermission: displayBasePermission(live.DefaultRepoPermission),
 		OK:                    true,
 		RepoAudit: RepoAudit{
-			Repo:                   canonicalRepo,
-			Declared:               repoDeclaredInConfig(head, live, rk),
-			Archived:               repo.Archived,
-			BasePermission:         state.basePerm,
-			BaseAccess:             baseAccess,
-			OrgRoles:               orgRoles,
-			Teams:                  teams,
-			Users:                  users,
-			PendingRepoInvitations: pendingRepoInvs,
-			PendingOrgInvitations:  pendingOrgInvs,
-			InvitationsChecked:     invitationsChecked,
-			EmailOnlyInvitations:   emailOnlyTotal,
-			Unknowns:               slices.Sorted(maps.Keys(unknownSet)),
-			Notes:                  notes,
+			Repo:                     canonicalRepo,
+			Declared:                 repoDeclaredInConfig(head, live, rk),
+			Archived:                 repo.Archived,
+			BasePermission:           state.basePerm,
+			BaseAccess:               baseAccess,
+			OrgRoles:                 orgRoles,
+			Teams:                    teams,
+			Users:                    users,
+			PendingRepoInvitations:   pendingRepoInvs,
+			PendingOrgInvitations:    pendingOrgInvs,
+			InvitationsChecked:       invitationsChecked,
+			InvitationsSkippedReason: invitationsSkippedReason,
+			EmailOnlyInvitations:     emailOnlyTotal,
+			Unknowns:                 slices.Sorted(maps.Keys(unknownSet)),
+			Notes:                    notes,
 		},
 	}, nil
 }
@@ -455,6 +430,11 @@ func compareBool(a, b bool) int {
 }
 
 func WriteRepoAuditJSON(w io.Writer, report JSONRepoAuditReport) error {
+	if report.BaseAccess != nil && report.BaseAccess.AdditionalLogins == nil {
+		baseCopy := *report.BaseAccess
+		baseCopy.AdditionalLogins = []string{}
+		report.BaseAccess = &baseCopy
+	}
 	return encodeAuditJSON(w, report)
 }
 
@@ -492,6 +472,13 @@ func RenderRepoAudit(w io.Writer, report JSONRepoAuditReport, opts RenderOptions
 	}
 	if len(report.OrgRoles) > 0 {
 		fmt.Fprintf(w, "  Organisation roles: %s\n", strings.Join(report.OrgRoles, ", "))
+	}
+	if !report.InvitationsChecked {
+		if report.Archived {
+			fmt.Fprintf(w, "  Pending repository invitations: skipped (archived)\n")
+		} else {
+			fmt.Fprintf(w, "  Pending repository invitations: not checked\n")
+		}
 	}
 
 	if len(report.Teams) > 0 {
@@ -571,7 +558,17 @@ func RenderRepoAudit(w io.Writer, report JSONRepoAuditReport, opts RenderOptions
 			if report.BaseAccess.Permission == "admin" {
 				permColor = ansiBoldRed
 			}
-			fmt.Fprintf(w, "  + %s: %s via org base permission\n", plural(report.BaseAccess.AdditionalMembers, "other active organisation member", "other active organisation members"), paint(c, permColor, report.BaseAccess.Permission))
+			baseLine := fmt.Sprintf("+ %s: %s via org base permission", plural(report.BaseAccess.AdditionalMembers, "other active organisation member", "other active organisation members"), paint(c, permColor, report.BaseAccess.Permission))
+			if opts.All && len(report.BaseAccess.AdditionalLogins) > 0 {
+				fmt.Fprintf(w, "  %s\n", baseLine)
+				for _, login := range report.BaseAccess.AdditionalLogins {
+					fmt.Fprintf(w, "    %s\n", login)
+				}
+			} else if !opts.All {
+				fmt.Fprintf(w, "  %s. %s\n", baseLine, paint(c, ansiDim, "Run with --all to list them."))
+			} else {
+				fmt.Fprintf(w, "  %s\n", baseLine)
+			}
 		}
 	}
 

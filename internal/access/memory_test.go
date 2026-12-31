@@ -8,12 +8,13 @@ import (
 	"github.com/jcradock/hayward/internal/github"
 )
 
-func benchmarkSingleTeamJoin(b *testing.B, defaultRepoPerm string) {
+func largeOrgFixture(defaultRepoPerm string) (*config.Org, *github.Live) {
 	live := &github.Live{
 		DefaultRepoPermission: defaultRepoPerm,
 		Members:               map[string]github.Member{},
 		Teams:                 map[string]*github.Team{},
 		Repos:                 map[string]*github.Repo{},
+		RepoInvitations:       map[string][]github.RepoInvitation{"repo0": {}},
 	}
 	head := &config.Org{
 		Name:       "acme",
@@ -36,6 +37,11 @@ func benchmarkSingleTeamJoin(b *testing.B, defaultRepoPerm string) {
 		}
 		head.Teams[slug] = config.Team{Name: slug}
 	}
+	return head, live
+}
+
+func benchmarkSingleTeamJoin(b *testing.B, defaultRepoPerm string) {
+	head, live := largeOrgFixture(defaultRepoPerm)
 	head.Teams["team0"] = config.Team{Name: "team0", Members: []string{"user0"}}
 
 	b.ReportAllocs()
@@ -75,60 +81,22 @@ func TestBuildSingleTeamJoinMemory(t *testing.T) {
 	}
 }
 
-func benchmarkAuditRepo(b *testing.B, defaultRepoPerm string) {
-	live := &github.Live{
-		DefaultRepoPermission: defaultRepoPerm,
-		Members:               map[string]github.Member{},
-		Teams:                 map[string]*github.Team{},
-		Repos:                 map[string]*github.Repo{},
-		RepoInvitations:       map[string][]github.RepoInvitation{"repo0": {}},
-	}
-	head := &config.Org{
-		Name:       "acme",
-		Management: config.Management{Members: config.Unmanaged, Teams: config.Authoritative, Repositories: config.Authoritative},
-		Teams:      map[string]config.Team{},
-		Repos:      map[string]config.Repo{"repo0": {Name: "repo0"}},
-	}
-	for i := range 200 {
-		login := fmt.Sprintf("user%d", i)
-		live.Members[login] = github.Member{Login: login, ID: int64(i + 1), Admin: i == 1}
-	}
-	for i := range 250 {
-		name := fmt.Sprintf("repo%d", i)
-		direct := map[string]github.DirectAccess{}
-		if i == 0 {
-			direct["guest"] = github.DirectAccess{Login: "guest", ID: 999, Permission: "pull"}
-		} else {
-			direct[fmt.Sprintf("user%d", i%200)] = github.DirectAccess{Login: fmt.Sprintf("user%d", i%200), Permission: "push"}
-		}
-		live.Repos[name] = &github.Repo{ID: int64(i + 1), Name: name, Direct: direct}
-	}
-	for i := range 50 {
-		slug := fmt.Sprintf("team%d", i)
-		members := map[string]github.TeamMember{
-			fmt.Sprintf("user%d", i):     {Login: fmt.Sprintf("user%d", i)},
-			fmt.Sprintf("user%d", i+50):  {Login: fmt.Sprintf("user%d", i+50)},
-			fmt.Sprintf("user%d", i+100): {Login: fmt.Sprintf("user%d", i+100)},
-		}
-		live.Teams[slug] = &github.Team{
-			ID: int64(i + 1), Slug: slug, Name: slug, Closed: true, Notifications: "notifications_enabled",
-			Members: members,
-			Repos:   map[string]string{fmt.Sprintf("repo%d", i): "admin"},
-		}
-		head.Teams[slug] = config.Team{Name: slug}
-	}
+func benchmarkAuditRepo(b *testing.B, defaultRepoPerm string, opts AuditRepoOptions) {
+	head, live := largeOrgFixture(defaultRepoPerm)
+	live.Repos["repo0"].Direct = map[string]github.DirectAccess{"guest": {Login: "guest", ID: 999, Permission: "pull"}}
+	live.Teams["team0"].Members = map[string]github.TeamMember{"user0": {Login: "user0"}, "user2": {Login: "user2"}}
 
 	b.ReportAllocs()
 	for b.Loop() {
-		rep, err := AuditRepo(head, live, "repo0")
-		if err != nil || len(rep.Users) != 5 || len(rep.Teams) != 1 {
+		rep, err := AuditRepoWithOptions(head, live, "repo0", opts)
+		if err != nil || len(rep.Users) != 4 || len(rep.Teams) != 1 {
 			b.Fatalf("unexpected repo audit: err=%v users=%d teams=%d", err, len(rep.Users), len(rep.Teams))
 		}
 	}
 }
 
 func BenchmarkAuditRepo(b *testing.B) {
-	benchmarkAuditRepo(b, "pull")
+	benchmarkAuditRepo(b, "pull", AuditRepoOptions{CompactBaseMembers: true})
 }
 
 func TestAuditRepoMemory(t *testing.T) {
@@ -136,13 +104,15 @@ func TestAuditRepoMemory(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		perm string
+		opts AuditRepoOptions
 	}{
-		{"unknown base permission", ""},
-		{"read base permission", "pull"},
+		{"unknown base permission", "", AuditRepoOptions{CompactBaseMembers: true}},
+		{"read base permission compact", "pull", AuditRepoOptions{CompactBaseMembers: true}},
+		{"read base permission expanded", "pull", AuditRepoOptions{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			result := testing.Benchmark(func(b *testing.B) {
-				benchmarkAuditRepo(b, tc.perm)
+				benchmarkAuditRepo(b, tc.perm, tc.opts)
 			})
 			if result.N == 0 {
 				t.Fatal("benchmark failed to produce an audit report")

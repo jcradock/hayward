@@ -87,7 +87,9 @@ func runAudit(ctx context.Context, args []string, out io.Writer) error {
 			return err
 		}
 		printRequestStats(client, started)
-		report, err := access.AuditRepo(head, live, *repo)
+		report, err := access.AuditRepoWithOptions(head, live, *repo, access.AuditRepoOptions{
+			CompactBaseMembers: !*all && !*jsonOut,
+		})
 		if err != nil {
 			return err
 		}

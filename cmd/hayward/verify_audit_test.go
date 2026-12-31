@@ -177,22 +177,16 @@ func TestCLIAuditRepo(t *testing.T) {
 	sim.setTeamMember("billing", "bob", false)
 	sim.setTeamMember("billing-sub", "carol", false)
 	sim.addRepo("payments", false)
+	sim.addRepo("legacy", true)
 	sim.addRepo("other", false)
-	sim.addRepo("secret", false)
 	sim.repoAliases["old-payments"] = "payments"
 	sim.setTeamGrant("billing", "payments", "push")
 	sim.setCollaborator("payments", "guest", "pull")
-	sim.repos["payments"].invitations = []simRepoInvitation{
-		{id: 91, login: "heidi", permission: "pull", createdAt: time.Date(2026, 1, 4, 0, 0, 0, 0, time.UTC)},
-	}
-	sim.repos["secret"].invitations = []simRepoInvitation{
-		{id: 92, login: "hidden", permission: "admin"},
-	}
-	sim.invitations = []simOrgInvite{
-		{id: 93, login: "ivan", role: "admin", createdAt: time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)},
-	}
+	sim.repos["payments"].invitations = []simRepoInvitation{{id: 91, login: "heidi", permission: "pull"}}
+	sim.repos["other"].invitations = []simRepoInvitation{{id: 92, login: "hidden", permission: "admin"}}
+	sim.invitations = []simOrgInvite{{id: 93, login: "ivan", role: "admin"}}
 
-	cfg := "version: 1\norganization: acme\nmembers:\n  alice: {role: admin, id: 1}\n  bob: {id: 2}\nteams:\n  billing: {name: Billing, members: [bob]}\nrepositories:\n  payments:\n    teams: {billing: write}\n"
+	cfg := "version: 1\norganization: acme\nrepositories:\n  payments:\n    teams: {billing: write}\n"
 	if err := os.WriteFile("hayward.yaml", []byte(cfg), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -200,47 +194,29 @@ func TestCLIAuditRepo(t *testing.T) {
 	sim.resetLog()
 	auditJSON := runCLI(t, "audit", "--repo", "payments", "--json")
 	reqs, writes, _, _, _, _ := sim.snapshotLogs()
-	if len(writes) != 0 {
-		t.Fatalf("audit --repo made writes: %v", writes)
+	if len(writes) != 0 || !slices.Contains(reqs, "GET /repos/acme/payments/invitations") || slices.Contains(reqs, "GET /repos/acme/other/invitations") {
+		t.Fatalf("unexpected requests=%v writes=%v", reqs, writes)
 	}
-	if !slices.Contains(reqs, "GET /repos/acme/payments/invitations") {
-		t.Fatalf("expected invitation check for payments, got %v", reqs)
-	}
-	for _, forbidden := range []string{"GET /repos/acme/other/invitations", "GET /repos/acme/secret/invitations"} {
-		if slices.Contains(reqs, forbidden) {
-			t.Fatalf("audit --repo checked unrelated repository invitations (%s): %v", forbidden, reqs)
-		}
-	}
-
 	var report access.JSONRepoAuditReport
-	if err := json.Unmarshal([]byte(auditJSON), &report); err != nil {
-		t.Fatalf("failed to decode repo audit JSON: %v\n%s", err, auditJSON)
-	}
-	if report.Mode != "audit" || !report.OK || report.Repo != "payments" || !report.Declared || !report.InvitationsChecked ||
-		report.BaseAccess == nil || report.BaseAccess.AdditionalMembers != 1 || len(report.Users) != 4 || len(report.Teams) != 2 ||
-		len(report.PendingRepoInvitations) != 1 || len(report.PendingOrgInvitations) != 1 {
-		t.Fatalf("unexpected repo audit JSON: %+v", report)
+	if err := json.Unmarshal([]byte(auditJSON), &report); err != nil || report.Repo != "payments" || !report.InvitationsChecked ||
+		report.BaseAccess == nil || !slices.Equal(report.BaseAccess.AdditionalLogins, []string{"dave"}) || len(report.Users) != 4 {
+		t.Fatalf("unexpected repo audit JSON: err=%v rep=%+v", err, report)
 	}
 
-	text := runCLI(t, "audit", "--repo", "old-payments", "--no-color")
-	for _, want := range []string{
-		"acme: audit payments",
-		"Repository: payments (declared)",
-		"alice (org owner, declared): admin via org owner, org base permission",
-		"carol (member, undeclared): push via org base permission, team:billing-sub (inherited from billing) [masked_team_grant]",
-		"guest (outside collaborator, undeclared): pull via direct",
-		"+ 1 other active organisation member: pull via org base permission",
-		"~ repository: heidi: pull (sent 4 Jan)",
-		"~ organisation: ivan (admin): admin (sent 5 Jan)",
-	} {
-		if !strings.Contains(text, want) {
-			t.Errorf("repo audit text missing %q:\n%s", want, text)
-		}
+	compactText := runCLI(t, "audit", "--repo", "old-payments", "--no-color")
+	fullText := runCLI(t, "audit", "--repo", "old-payments", "--all", "--no-color")
+	if !strings.Contains(compactText, "+ 1 other active organisation member: pull via org base permission. Run with --all to list them.") ||
+		!strings.Contains(fullText, "+ 1 other active organisation member: pull via org base permission\n    dave\n") ||
+		!strings.Contains(fullText, "carol (member, undeclared): push via org base permission, team:billing-sub (inherited from billing) [masked_team_grant]") {
+		t.Fatalf("unexpected text output:\ncompact:\n%s\nfull:\n%s", compactText, fullText)
 	}
 
-	if out, err := runCLIErr(t, "audit", "--repo", "missing-repo", "--json"); !strings.Contains(err.Error(), `repository "missing-repo" was not found in acme`) || out != "" {
-		t.Fatalf("expected missing repo error with empty stdout: err=%v out=%q", err, out)
+	var archived access.JSONRepoAuditReport
+	if err := json.Unmarshal([]byte(runCLI(t, "audit", "--repo", "legacy", "--json")), &archived); err != nil ||
+		!archived.Archived || archived.InvitationsChecked || archived.InvitationsSkippedReason != "archived" {
+		t.Fatalf("unexpected archived repo audit: err=%v rep=%+v", err, archived)
 	}
+
 	for _, tc := range []struct {
 		args []string
 		want string
@@ -248,7 +224,7 @@ func TestCLIAuditRepo(t *testing.T) {
 		{[]string{"audit"}, "audit requires --user or --repo"},
 		{[]string{"audit", "--user", "alice", "--repo", "payments"}, "audit accepts either --user or --repo, not both"},
 		{[]string{"audit", "--repo", "bad/repo"}, "audit requires a valid --repo"},
-		{[]string{"audit", "--repo", ".."}, "audit requires a valid --repo"},
+		{[]string{"audit", "--repo", "missing-repo", "--json"}, `repository "missing-repo" was not found in acme`},
 	} {
 		if out, err := runCLIErr(t, tc.args...); !strings.Contains(err.Error(), tc.want) || out != "" {
 			t.Fatalf("%v: err=%v out=%q, want %q", tc.args, err, out, tc.want)

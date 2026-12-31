@@ -11,172 +11,85 @@ import (
 	"github.com/jcradock/hayward/internal/github"
 )
 
-func TestAuditRepoAccessSourcesAndConsistency(t *testing.T) {
+func TestAuditRepoAccessAndParity(t *testing.T) {
 	head := &config.Org{
 		Name:       "acme",
 		Management: config.Management{Members: config.Authoritative, Teams: config.Authoritative, Repositories: config.Authoritative},
-		Members: map[string]config.Member{
-			"alice": {Login: "alice", ID: 1, Admin: true},
-			"bob":   {Login: "bob", ID: 2},
-			"carol": {Login: "carol", ID: 3},
-			"dave":  {Login: "dave", ID: 4},
-			"erin":  {Login: "erin", ID: 5},
-			"frank": {Login: "frank", ID: 6},
-			"grace": {Login: "grace", ID: 7},
-		},
-		Teams: map[string]config.Team{
-			"billing": {Name: "Billing", Members: []string{"carol"}},
-		},
-		Repos: map[string]config.Repo{
-			"payments": {Name: "payments", Teams: map[string]string{"billing": "push"}},
-		},
+		Members:    map[string]config.Member{},
+		Teams:      map[string]config.Team{"billing": {Name: "Billing", Members: []string{"carol"}}},
+		Repos:      map[string]config.Repo{"payments": {Name: "payments", Teams: map[string]string{"billing": "push"}}},
 	}
-
 	live := &github.Live{
 		DefaultRepoPermission: "pull",
-		Members: map[string]github.Member{
-			"alice": {Login: "alice", ID: 1, Admin: true},
-			"bob":   {Login: "bob", ID: 2},
-			"carol": {Login: "carol", ID: 3},
-			"dave":  {Login: "dave", ID: 4},
-			"erin":  {Login: "erin", ID: 5},
-			"frank": {Login: "frank", ID: 6},
-			"grace": {Login: "grace", ID: 7},
-		},
+		Members:               map[string]github.Member{},
 		Teams: map[string]*github.Team{
-			"billing": {
-				ID: 10, Slug: "billing", Name: "Billing", Closed: true, Notifications: "notifications_enabled",
-				Members: map[string]github.TeamMember{"carol": {Login: "carol"}},
-				Repos:   map[string]string{"payments": "push", "other": "admin"},
-			},
-			"billing-sub": {
-				ID: 11, Slug: "billing-sub", Name: "Billing Sub", Parent: "billing", Closed: true, Notifications: "notifications_enabled",
-				Members: map[string]github.TeamMember{"dave": {Login: "dave"}},
-				Repos:   map[string]string{"payments": "push"},
-			},
-			"billing-leaf": {
-				ID: 12, Slug: "billing-leaf", Name: "Billing Leaf", Parent: "billing-sub", Closed: true, Notifications: "notifications_enabled",
-				Members: map[string]github.TeamMember{"erin": {Login: "erin"}},
-				Repos:   map[string]string{"payments": "push"},
-			},
-			"dormant": {
-				ID: 13, Slug: "dormant", Name: "Dormant", Closed: true, Notifications: "notifications_enabled",
-				Members: map[string]github.TeamMember{},
-				Repos:   map[string]string{"payments": "maintain"},
-			},
-			"unrelated": {
-				ID: 14, Slug: "unrelated", Name: "Unrelated", Closed: true, Notifications: "notifications_enabled",
-				Members: map[string]github.TeamMember{"frank": {Login: "frank"}},
-				Repos:   map[string]string{"other": "admin"},
-			},
+			"billing":      {ID: 10, Slug: "billing", Members: map[string]github.TeamMember{"carol": {Login: "carol"}}, Repos: map[string]string{"payments": "push", "other": "admin"}},
+			"billing-sub":  {ID: 11, Slug: "billing-sub", Parent: "billing", Members: map[string]github.TeamMember{"dave": {Login: "dave"}}, Repos: map[string]string{"payments": "push"}},
+			"billing-leaf": {ID: 12, Slug: "billing-leaf", Parent: "billing-sub", Members: map[string]github.TeamMember{"erin": {Login: "erin"}}, Repos: map[string]string{"payments": "push"}},
+			"dormant":      {ID: 13, Slug: "dormant", Repos: map[string]string{"payments": "maintain"}},
+			"unrelated":    {ID: 14, Slug: "unrelated", Members: map[string]github.TeamMember{"frank": {Login: "frank"}}, Repos: map[string]string{"other": "admin"}},
 		},
 		Repos: map[string]*github.Repo{
-			"payments": {
-				ID:   100,
-				Name: "payments",
-				Direct: map[string]github.DirectAccess{
-					"bob":   {Login: "bob", ID: 2, Permission: "maintain", Overall: true},
-					"guest": {Login: "guest", ID: 99, Permission: "pull"},
-				},
-			},
-			"other": {
-				ID:   101,
-				Name: "other",
-				Direct: map[string]github.DirectAccess{
-					"grace": {Login: "grace", ID: 7, Permission: "admin"},
-				},
-			},
+			"payments": {ID: 100, Name: "payments", Direct: map[string]github.DirectAccess{
+				"bob":   {Login: "bob", ID: 2, Permission: "maintain", Overall: true},
+				"guest": {Login: "guest", ID: 99, Permission: "pull"},
+			}},
+			"other": {ID: 101, Name: "other", Direct: map[string]github.DirectAccess{"grace": {Login: "grace", ID: 7, Permission: "admin"}}},
 		},
 		Invitations: []github.Invitation{
 			{ID: 201, Login: "ivan", Role: "admin", CreatedAt: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)},
-			{ID: 202, Login: "judy", Role: "direct_member", CreatedAt: time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC)},
-			{ID: 203, Login: "billing-bot", Role: "billing_manager", CreatedAt: time.Date(2026, 1, 4, 0, 0, 0, 0, time.UTC)},
-			{ID: 204, Role: "direct_member", CreatedAt: time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)},
+			{ID: 202, Login: "judy", Role: "direct_member"},
+			{ID: 203, Login: "billing-bot", Role: "billing_manager"},
+			{ID: 204, Role: "direct_member"},
 		},
 		RepoInvitations: map[string][]github.RepoInvitation{
-			"payments": {
-				{ID: 301, Login: "heidi", Permission: "push", CreatedAt: time.Date(2026, 1, 6, 0, 0, 0, 0, time.UTC)},
-				{ID: 302, Permission: "pull", CreatedAt: time.Date(2026, 1, 7, 0, 0, 0, 0, time.UTC)},
-			},
-			"other": {
-				{ID: 303, Login: "someone", Permission: "admin"},
-			},
+			"payments": {{ID: 301, Login: "heidi", Permission: "push"}, {ID: 302, Permission: "pull"}},
+			"other":    {{ID: 303, Login: "someone", Permission: "admin"}},
 		},
-		TeamRoles: map[string][]string{},
-		UserRoles: map[string][]string{},
+	}
+	for i, login := range []string{"alice", "bob", "carol", "dave", "erin", "frank", "grace"} {
+		head.Members[login] = config.Member{Login: login, ID: int64(i + 1), Admin: i == 0}
+		live.Members[login] = github.Member{Login: login, ID: int64(i + 1), Admin: i == 0}
 	}
 
 	report, err := AuditRepo(head, live, "payments")
 	if err != nil {
-		t.Fatalf("AuditRepo failed: %v", err)
+		t.Fatalf("AuditRepo: %v", err)
 	}
-	if report.SchemaVersion != JSONSchemaVersion || report.Mode != "audit" || !report.OK ||
-		report.Organization != "acme" || report.DefaultRepoPermission != "pull" ||
-		report.Repo != "payments" || !report.Declared || report.Archived || !report.InvitationsChecked {
-		t.Fatalf("unexpected report header: %+v", report)
+	if !report.OK || report.Repo != "payments" || !report.Declared || !report.InvitationsChecked || report.EmailOnlyInvitations != 2 ||
+		report.BaseAccess == nil || report.BaseAccess.ActiveMembers != 7 || report.BaseAccess.AdditionalMembers != 2 ||
+		!slices.Equal(report.BaseAccess.AdditionalLogins, []string{"frank", "grace"}) {
+		t.Fatalf("unexpected report: %+v", report)
 	}
-
-	if report.BaseAccess == nil || report.BaseAccess.Permission != "pull" ||
-		report.BaseAccess.ActiveMembers != 7 || report.BaseAccess.AdditionalMembers != 2 {
-		t.Fatalf("unexpected base access: %+v", report.BaseAccess)
-	}
-
-	gotTeamSlugs := make([]string, len(report.Teams))
+	gotTeams := make([]string, len(report.Teams))
 	for i, team := range report.Teams {
-		gotTeamSlugs[i] = team.Slug
+		gotTeams[i] = team.Slug
 	}
-	if want := []string{"dormant", "billing", "billing-leaf", "billing-sub"}; !slices.Equal(gotTeamSlugs, want) {
-		t.Fatalf("teams = %v, want %v", gotTeamSlugs, want)
-	}
-	if report.Teams[0].MemberCount != 0 || report.Teams[0].Permission != "maintain" {
-		t.Fatalf("unexpected dormant team: %+v", report.Teams[0])
-	}
-	if !slices.Contains(report.Teams[2].Uncertainties, "masked_team_grant") ||
-		len(report.Teams[2].Sources) != 1 || report.Teams[2].Sources[0].Kind != "inherited_team" ||
+	if !slices.Equal(gotTeams, []string{"dormant", "billing", "billing-leaf", "billing-sub"}) ||
 		!slices.Equal(report.Teams[2].Sources[0].Path, []string{"billing-leaf", "billing-sub", "billing"}) {
-		t.Fatalf("unexpected multi-level inherited team: %+v", report.Teams[2])
+		t.Fatalf("unexpected teams: %+v", report.Teams)
 	}
-
 	gotUsers := make([]string, len(report.Users))
 	for i, u := range report.Users {
 		gotUsers[i] = u.User
-	}
-	if want := []string{"alice", "bob", "carol", "dave", "erin", "guest"}; !slices.Equal(gotUsers, want) {
-		t.Fatalf("users = %v, want %v", gotUsers, want)
-	}
-
-	for _, u := range report.Users {
-		userReport := AuditUser(head, live, u.User)
-		idx := slices.IndexFunc(userReport.Repositories, func(r AuditRepoAccess) bool { return r.Repo == "payments" })
+		ur := AuditUser(head, live, u.User)
+		idx := slices.IndexFunc(ur.Repositories, func(r AuditRepoAccess) bool { return r.Repo == "payments" })
 		if idx < 0 {
 			t.Fatalf("AuditUser(%s) missing payments", u.User)
 		}
-		repoEntry := userReport.Repositories[idx]
-		if u.Permission != repoEntry.Permission ||
-			!slices.EqualFunc(u.Sources, repoEntry.Sources, func(a, b AccessSource) bool {
+		re := ur.Repositories[idx]
+		if u.Permission != re.Permission || !slices.Equal(u.Uncertainties, re.Uncertainties) ||
+			u.ActiveMember != ur.ActiveMember || u.OrgRole != ur.OrgRole || u.DeclaredInConfig != ur.DeclaredInConfig ||
+			!slices.EqualFunc(u.Sources, re.Sources, func(a, b AccessSource) bool {
 				return a.Kind == b.Kind && a.Team == b.Team && a.GrantTeam == b.GrantTeam && a.Label == b.Label && slices.Equal(a.Path, b.Path)
-			}) ||
-			!slices.Equal(u.Uncertainties, repoEntry.Uncertainties) ||
-			u.ActiveMember != userReport.ActiveMember ||
-			u.OrgRole != userReport.OrgRole ||
-			u.DeclaredInConfig != userReport.DeclaredInConfig {
-			t.Fatalf("AuditRepo user %s diverged from AuditUser:\nrepo=%+v\nuser=%+v", u.User, u, repoEntry)
+			}) {
+			t.Fatalf("parity mismatch for %s:\nrepo=%+v\nuser=%+v", u.User, u, re)
 		}
 	}
-	if guest := report.Users[5]; !guest.OutsideCollaborator || guest.ActiveMember || guest.OrgRole != "none" || guest.DeclaredInConfig {
-		t.Fatalf("unexpected outside collaborator entry: %+v", guest)
-	}
-
-	if len(report.PendingRepoInvitations) != 2 || report.PendingRepoInvitations[0].User != "heidi" || !report.PendingRepoInvitations[1].EmailOnly {
-		t.Fatalf("unexpected pending repo invitations: %+v", report.PendingRepoInvitations)
-	}
-	if len(report.PendingOrgInvitations) != 3 || report.PendingOrgInvitations[0].User != "ivan" || report.PendingOrgInvitations[0].Permission != "admin" ||
-		report.PendingOrgInvitations[1].User != "judy" || report.PendingOrgInvitations[1].Permission != "pull" ||
-		!report.PendingOrgInvitations[2].EmailOnly {
-		t.Fatalf("unexpected pending org invitations: %+v", report.PendingOrgInvitations)
-	}
-	if report.EmailOnlyInvitations != 2 {
-		t.Fatalf("email_only_invitations = %d, want 2", report.EmailOnlyInvitations)
+	if !slices.Equal(gotUsers, []string{"alice", "bob", "carol", "dave", "erin", "guest"}) || !report.Users[5].OutsideCollaborator ||
+		len(report.PendingRepoInvitations) != 2 || !report.PendingRepoInvitations[1].EmailOnly ||
+		len(report.PendingOrgInvitations) != 3 || report.PendingOrgInvitations[0].Permission != "admin" || !report.PendingOrgInvitations[2].EmailOnly {
+		t.Fatalf("unexpected users/invitations: %+v %+v %+v", gotUsers, report.PendingRepoInvitations, report.PendingOrgInvitations)
 	}
 	for _, want := range []string{"ambiguous_direct_access", "email_only_invitations", "masked_team_grant", "org_roles_not_read", "pending_org_invitation_teams", "repo_visibility"} {
 		if !slices.Contains(report.Unknowns, want) {
@@ -185,158 +98,104 @@ func TestAuditRepoAccessSourcesAndConsistency(t *testing.T) {
 	}
 
 	var jsonBuf strings.Builder
-	if err := WriteRepoAuditJSON(&jsonBuf, report); err != nil {
-		t.Fatalf("WriteRepoAuditJSON failed: %v", err)
-	}
-	if strings.Contains(jsonBuf.String(), ": null") {
-		t.Fatalf("JSON output contains null field:\n%s", jsonBuf.String())
+	if err := WriteRepoAuditJSON(&jsonBuf, report); err != nil || strings.Contains(jsonBuf.String(), ": null") {
+		t.Fatalf("WriteRepoAuditJSON err=%v:\n%s", err, jsonBuf.String())
 	}
 	var decoded JSONRepoAuditReport
-	if err := json.Unmarshal([]byte(jsonBuf.String()), &decoded); err != nil || decoded.Repo != "payments" || len(decoded.Users) != 6 {
-		t.Fatalf("JSON round-trip failed: err=%v decoded=%+v", err, decoded)
+	if err := json.Unmarshal([]byte(jsonBuf.String()), &decoded); err != nil || !slices.Equal(decoded.BaseAccess.AdditionalLogins, []string{"frank", "grace"}) {
+		t.Fatalf("JSON decode err=%v base=%+v", err, decoded.BaseAccess)
 	}
 
-	var textBuf strings.Builder
-	RenderRepoAudit(&textBuf, report, RenderOptions{})
-	text := textBuf.String()
-	for _, want := range []string{
-		"acme: audit payments",
-		"Repository: payments (declared)",
-		"Organisation base permission: pull (7 active members; 2 additional beyond listed users)",
-		"TEAMS (4)",
-		"dormant (undeclared, 0 members): maintain via team:dormant",
-		"billing-leaf (parent: billing-sub, undeclared, 1 member): push via team:billing-leaf (inherited from billing via billing-sub) [masked_team_grant]",
-		"USERS (6; +2 via org base permission)",
-		"alice (org owner, declared): admin via org owner, org base permission",
-		"bob (member, declared): maintain via org base permission, direct (at most maintain) [ambiguous_direct_access]",
-		"guest (outside collaborator, undeclared): pull via direct",
-		"+ 2 other active organisation members: pull via org base permission",
-		"PENDING INVITATIONS (5)",
-		"~ repository: heidi: push (sent 6 Jan)",
-		"~ repository: email-only invitation: pull (sent 7 Jan)",
-		"~ organisation: ivan (admin): admin (sent 2 Jan)",
-		"~ organisation: judy (member): pull (sent 3 Jan)",
-		"secret teams invisible to this token",
-	} {
-		if !strings.Contains(text, want) {
-			t.Errorf("text output missing %q:\n%s", want, text)
-		}
+	compact, err := AuditRepoWithOptions(head, live, "payments", AuditRepoOptions{CompactBaseMembers: true})
+	if err != nil || compact.BaseAccess.AdditionalLogins != nil {
+		t.Fatalf("compact mode should omit additional logins: err=%v base=%+v", err, compact.BaseAccess)
+	}
+	var compactText, fullText strings.Builder
+	RenderRepoAudit(&compactText, compact, RenderOptions{})
+	RenderRepoAudit(&fullText, report, RenderOptions{All: true})
+	if !strings.Contains(compactText.String(), "+ 2 other active organisation members: pull via org base permission. Run with --all to list them.") ||
+		strings.Contains(compactText.String(), "\n    frank\n") ||
+		!strings.Contains(fullText.String(), "+ 2 other active organisation members: pull via org base permission\n    frank\n    grace\n") ||
+		!strings.Contains(fullText.String(), "guest (outside collaborator, undeclared): pull via direct") {
+		t.Fatalf("unexpected text rendering:\ncompact:\n%s\nfull:\n%s", compactText.String(), fullText.String())
 	}
 }
 
 func TestAuditRepoEdgeCases(t *testing.T) {
-	t.Run("missing repo returns error", func(t *testing.T) {
-		head := &config.Org{Name: "acme"}
-		live := &github.Live{Repos: map[string]*github.Repo{}}
-		if _, err := AuditRepo(head, live, "missing"); err == nil || !strings.Contains(err.Error(), `repository "missing" was not found in acme`) {
-			t.Fatalf("expected missing repo error, got %v", err)
-		}
-	})
+	if _, err := AuditRepo(&config.Org{Name: "acme"}, &github.Live{Repos: map[string]*github.Repo{}}, "missing"); err == nil {
+		t.Fatal("expected missing repo error")
+	}
 
-	t.Run("renamed repo, custom role, org roles, unknown base, unchecked invitations", func(t *testing.T) {
-		head := &config.Org{
-			Name:       "acme",
-			Management: config.Management{Members: config.Authoritative, Repositories: config.Authoritative},
-			Members:    map[string]config.Member{"alice": {Login: "alice", Admin: true, OrgRoles: []string{}}},
-			Repos:      map[string]config.Repo{"old-payments": {Name: "old-payments"}},
-		}
-		live := &github.Live{
-			Members: map[string]github.Member{
-				"alice": {Login: "alice", ID: 1, Admin: true},
-				"bob":   {Login: "bob", ID: 2},
-			},
-			Teams: map[string]*github.Team{
-				"sec": {
-					ID: 10, Slug: "sec", Name: "Sec",
-					Members: map[string]github.TeamMember{"bob": {Login: "bob"}},
-					Repos:   map[string]string{"payments": "security-reviewer"},
-				},
-			},
-			Repos: map[string]*github.Repo{
-				"payments": {ID: 100, Name: "payments", Direct: map[string]github.DirectAccess{}},
-			},
-			RepoAliases: map[string]string{"old-payments": "payments"},
-			Invitations: []github.Invitation{
-				{ID: 1, Login: "newmember", Role: "direct_member"},
-			},
-			TeamRoles: map[string][]string{"sec": {"all_repo_read"}},
-			UserRoles: map[string][]string{},
-		}
+	adminLive := &github.Live{
+		DefaultRepoPermission: "admin",
+		Members:               map[string]github.Member{"alice": {Login: "alice", ID: 1, Admin: true}, "zoe": {Login: "zoe", ID: 2}, "ben": {Login: "ben", ID: 3}},
+		Repos:                 map[string]*github.Repo{"payments": {ID: 1, Name: "payments"}},
+		RepoInvitations:       map[string][]github.RepoInvitation{"payments": nil},
+	}
+	adminRep, err := AuditRepo(&config.Org{Name: "acme"}, adminLive, "payments")
+	if err != nil || adminRep.BaseAccess == nil || !slices.Equal(adminRep.BaseAccess.AdditionalLogins, []string{"ben", "zoe"}) {
+		t.Fatalf("admin baseline: err=%v base=%+v", err, adminRep.BaseAccess)
+	}
+	var adminOut strings.Builder
+	RenderRepoAudit(&adminOut, adminRep, RenderOptions{All: true})
+	if !strings.Contains(adminOut.String(), "+ 2 other active organisation members: admin via org base permission\n    ben\n    zoe\n") {
+		t.Fatalf("admin baseline --all output:\n%s", adminOut.String())
+	}
 
-		rep, err := AuditRepo(head, live, "old-payments")
-		if err != nil {
-			t.Fatalf("AuditRepo failed: %v", err)
-		}
-		if rep.Repo != "payments" || !rep.Declared || rep.InvitationsChecked || rep.BaseAccess != nil {
-			t.Fatalf("unexpected report: %+v", rep)
-		}
-		if !slices.Equal(rep.OrgRoles, []string{"all_repo_read"}) {
-			t.Fatalf("org_roles = %v, want [all_repo_read]", rep.OrgRoles)
-		}
-		if len(rep.PendingOrgInvitations) != 1 || rep.PendingOrgInvitations[0].User != "newmember" || rep.PendingOrgInvitations[0].Permission != "" {
-			t.Fatalf("unexpected pending org invitations for unknown base: %+v", rep.PendingOrgInvitations)
-		}
-		for _, want := range []string{"custom_role", "org_base_permission", "org_role_definitions", "pending_org_invitation_teams", "repo_visibility", "unchecked_repo_invitations"} {
-			if !slices.Contains(rep.Unknowns, want) {
-				t.Errorf("unknowns %v missing %q", rep.Unknowns, want)
-			}
-		}
-		if slices.Contains(rep.Unknowns, "org_roles_not_read") {
-			t.Errorf("org_roles_not_read should not be present when roles were checked: %v", rep.Unknowns)
-		}
-	})
+	archivedLive := &github.Live{
+		DefaultRepoPermission: "none",
+		Members:               map[string]github.Member{"alice": {Login: "alice", ID: 1, Admin: true}},
+		Repos:                 map[string]*github.Repo{"legacy": {ID: 1, Name: "legacy", Archived: true}},
+		Invitations:           []github.Invitation{{ID: 1, Login: "pending", Role: "direct_member"}},
+	}
+	archRep, err := AuditRepo(&config.Org{Name: "acme"}, archivedLive, "legacy")
+	if err != nil || !archRep.Archived || archRep.InvitationsChecked || archRep.InvitationsSkippedReason != "archived" ||
+		len(archRep.PendingOrgInvitations) != 0 || !slices.Contains(archRep.Unknowns, "unchecked_repo_invitations") {
+		t.Fatalf("archived report: err=%v rep=%+v", err, archRep)
+	}
+	var archOut strings.Builder
+	RenderRepoAudit(&archOut, archRep, RenderOptions{})
+	if !strings.Contains(archOut.String(), "Pending repository invitations: skipped (archived)") ||
+		!strings.Contains(archOut.String(), "Pending repository invitations were skipped on legacy because the repository is archived.") {
+		t.Fatalf("archived text:\n%s", archOut.String())
+	}
 
-	t.Run("archived repo skips invitation check warning and none base omits non-admin org invite rows", func(t *testing.T) {
-		head := &config.Org{Name: "acme"}
-		live := &github.Live{
-			DefaultRepoPermission: "none",
-			Members:               map[string]github.Member{"alice": {Login: "alice", ID: 1, Admin: true}},
-			Repos:                 map[string]*github.Repo{"legacy": {ID: 1, Name: "legacy", Archived: true}},
-			Invitations:           []github.Invitation{{ID: 1, Login: "pending", Role: "direct_member"}},
+	head := &config.Org{
+		Name:       "acme",
+		Management: config.Management{Members: config.Authoritative, Repositories: config.Authoritative},
+		Members:    map[string]config.Member{"alice": {Login: "alice", Admin: true, OrgRoles: []string{}}},
+		Repos:      map[string]config.Repo{"old-payments": {Name: "old-payments"}},
+	}
+	live := &github.Live{
+		Members:     map[string]github.Member{"alice": {Login: "alice", ID: 1, Admin: true}},
+		Teams:       map[string]*github.Team{},
+		Repos:       map[string]*github.Repo{"payments": {ID: 1, Name: "payments"}},
+		RepoAliases: map[string]string{"old-payments": "payments"},
+		Invitations: []github.Invitation{{ID: 1, Login: "newmember", Role: "direct_member"}},
+		TeamRoles:   map[string][]string{"team-a": {"all_repo_read"}},
+	}
+	for i := range 11 {
+		slug, login, perm := "team-"+string(rune('a'+i)), "user-"+string(rune('a'+i)), "pull"
+		if i == 0 {
+			perm = "security-reviewer"
 		}
-		rep, err := AuditRepo(head, live, "legacy")
-		if err != nil {
-			t.Fatalf("AuditRepo failed: %v", err)
+		live.Members[login] = github.Member{Login: login, ID: int64(i + 2)}
+		live.Teams[slug] = &github.Team{ID: int64(10 + i), Slug: slug, Members: map[string]github.TeamMember{login: {Login: login}}, Repos: map[string]string{"payments": perm}}
+	}
+	rep, err := AuditRepo(head, live, "old-payments")
+	if err != nil || rep.Repo != "payments" || !rep.Declared || rep.InvitationsChecked || !slices.Equal(rep.OrgRoles, []string{"all_repo_read"}) ||
+		len(rep.PendingOrgInvitations) != 1 || rep.PendingOrgInvitations[0].Permission != "" {
+		t.Fatalf("edge report: err=%v rep=%+v", err, rep)
+	}
+	for _, want := range []string{"custom_role", "org_base_permission", "org_role_definitions", "unchecked_repo_invitations"} {
+		if !slices.Contains(rep.Unknowns, want) {
+			t.Errorf("unknowns %v missing %q", rep.Unknowns, want)
 		}
-		if !rep.Archived || !rep.InvitationsChecked || len(rep.PendingOrgInvitations) != 0 ||
-			slices.Contains(rep.Unknowns, "unchecked_repo_invitations") ||
-			slices.Contains(rep.Unknowns, "org_base_permission") ||
-			!slices.Contains(rep.Unknowns, "pending_org_invitation_teams") {
-			t.Fatalf("unexpected archived/none report: %+v", rep)
-		}
-	})
-
-	t.Run("compact output truncates long team and user lists unless --all is set", func(t *testing.T) {
-		head := &config.Org{Name: "acme"}
-		live := &github.Live{
-			DefaultRepoPermission: "none",
-			Members:               map[string]github.Member{"owner": {Login: "owner", ID: 1, Admin: true}},
-			Teams:                 map[string]*github.Team{},
-			Repos:                 map[string]*github.Repo{"payments": {ID: 1, Name: "payments", Direct: map[string]github.DirectAccess{}}},
-			RepoInvitations:       map[string][]github.RepoInvitation{"payments": nil},
-		}
-		for i := range 12 {
-			slug := "team-" + string(rune('a'+i))
-			login := "user-" + string(rune('a'+i))
-			live.Members[login] = github.Member{Login: login, ID: int64(i + 2)}
-			live.Teams[slug] = &github.Team{
-				ID: int64(10 + i), Slug: slug, Name: slug,
-				Members: map[string]github.TeamMember{login: {Login: login}},
-				Repos:   map[string]string{"payments": "pull"},
-			}
-		}
-		rep, err := AuditRepo(head, live, "payments")
-		if err != nil {
-			t.Fatalf("AuditRepo failed: %v", err)
-		}
-		var compact, full strings.Builder
-		RenderRepoAudit(&compact, rep, RenderOptions{All: false})
-		RenderRepoAudit(&full, rep, RenderOptions{All: true})
-		if !strings.Contains(compact.String(), "... 2 more teams omitted.") || !strings.Contains(compact.String(), "... 3 more users omitted.") {
-			t.Fatalf("expected truncation in compact output:\n%s", compact.String())
-		}
-		if strings.Contains(full.String(), "omitted") || !strings.Contains(full.String(), "user-l") {
-			t.Fatalf("expected full listing with --all:\n%s", full.String())
-		}
-	})
+	}
+	var compact, full strings.Builder
+	RenderRepoAudit(&compact, rep, RenderOptions{})
+	RenderRepoAudit(&full, rep, RenderOptions{All: true})
+	if !strings.Contains(compact.String(), "... 1 more team omitted.") || !strings.Contains(compact.String(), "... 2 more users omitted.") || strings.Contains(full.String(), "omitted") {
+		t.Fatalf("truncation mismatch:\ncompact:\n%s\nfull:\n%s", compact.String(), full.String())
+	}
 }

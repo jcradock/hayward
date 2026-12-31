@@ -353,12 +353,12 @@ If the requested login has no observed grants, membership or invitations, Haywar
 
 ### Repository audit (`--repo`)
 
-`hayward audit --repo <repo>` inspects one repository without checking pending invitations on unrelated repositories or expanding baseline-only organisation members into per-user rows. It reports:
+`hayward audit --repo <repo>` inspects one repository without checking pending invitations on unrelated repositories or performing org-wide per-user scans. It reports:
 
-- **Status and baseline access:** repository name, declared/undeclared and archived state, observed organisation roles (when configured), and `base_access` (`permission`, `active_members`, and `additional_members` for active organisation members whose only observed access is the organisation base permission; outside collaborators never receive base permissions).
+- **Status and baseline access:** repository name, declared/undeclared and archived state, observed organisation roles (when configured), and `base_access` (`permission`, `active_members`, `additional_members`, and in `--json` / `--all` a deterministic sorted `additional_logins` list of active organisation members whose only observed access is the organisation base permission; default text output prints a compact count, and outside collaborators never receive base permissions).
 - **Teams (`teams`):** teams with direct or inherited grants on the repository (including empty teams), with immediate member counts, source paths, and per-team uncertainties (such as `masked_team_grant` on child teams).
 - **Users (`users`):** every direct collaborator (both active organisation members and outside collaborators, marked via `outside_collaborator`), member of a team with direct or inherited access, and organisation owner, with their effective permission, all observed source paths (`org_owner`, `org_base`, `direct`, `direct_overall`, `team`, `inherited_team`), and uncertainties.
-- **Pending invitations:** `pending_repo_invitations` on the target repository (including email-only invitations) and `pending_org_invitations` that grant owner, baseline, or unknown-baseline access on acceptance.
+- **Pending invitations:** `pending_repo_invitations` on the target repository (including email-only invitations) and `pending_org_invitations` that grant owner, baseline, or unknown-baseline access on acceptance. When a repository is archived, Hayward skips fetching repository invitations and reports `invitations_checked: false`, `invitations_skipped_reason: "archived"`, and `unchecked_repo_invitations`.
 
 If the requested repository name was renamed in the organisation, Hayward resolves it to the current repository name. If the repository is not found in the organisation, `hayward audit --repo` exits non-zero with empty stdout.
 
@@ -371,5 +371,5 @@ Audit and post-apply offboarding reports describe observed access in the fetched
 - **Repository visibility** is not read; public repositories remain readable regardless of account grants.
 - **Email-only invitations** have no GitHub login and cannot be matched to or ruled out for a specific username.
 - **Organisation invitation team lists** are not read; for repository audits, non-admin pending organisation invitations are flagged with `pending_org_invitation_teams` whenever the organisation base permission is below `admin`.
-- **Unchecked repository invitations** apply during `hayward apply --verify` unless `--check-invitations` is passed; `hayward audit --user` checks every active visible repository, and `hayward audit --repo` checks the target repository when it is not archived.
+- **Unchecked repository invitations** apply during `hayward apply --verify` unless `--check-invitations` is passed; `hayward audit --user` checks every active visible repository, and `hayward audit --repo` checks the target repository when it is not archived (reporting archived repositories honestly as skipped with `invitations_checked: false` and `invitations_skipped_reason: "archived"`).
 - **Hidden private repositories, secret teams invisible to the token, deploy keys, GitHub Apps, and enterprise owners** are not observed.
