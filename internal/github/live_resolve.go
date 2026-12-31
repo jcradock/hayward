@@ -79,7 +79,16 @@ func (c *Client) resolve(ctx context.Context, live *Live, org *config.Org, allIn
 			check[key] = true
 		}
 	}
+	type pendingLookup struct {
+		repoKey string
+		login   string
+		id      int64
+	}
+	var lookups []pendingLookup
 	for key, declared := range org.Repos {
+		if org.RepoManagement(declared) == config.Unmanaged {
+			continue
+		}
 		if alias := live.RepoAliases[key]; alias != "" {
 			key = alias
 		}
@@ -87,24 +96,40 @@ func (c *Client) resolve(ctx context.Context, live *Live, org *config.Org, allIn
 		if !exists {
 			continue
 		}
+		var directByID map[int64]string
 		for login, collaborator := range declared.Collaborators {
 			if collaborator.ExpiredAt(now) {
 				check[key] = true
 				continue
 			}
 			target := login
-			if current := byID[org.Members[login].ID]; current != "" && current != login {
+			if collaborator.ID != 0 {
+				if current := byID[collaborator.ID]; current != "" {
+					target = current
+				} else {
+					if directByID == nil {
+						directByID = make(map[int64]string, len(repo.Direct))
+						for dk, d := range repo.Direct {
+							if d.ID != 0 {
+								directByID[d.ID] = dk
+							}
+						}
+					}
+					if current := directByID[collaborator.ID]; current != "" {
+						target = current
+					}
+				}
+			} else if current := byID[org.Members[login].ID]; current != "" && current != login {
 				if _, conflict := org.Members[current]; conflict {
 					continue
 				}
 				target = current
 			}
-			if _, has := repo.Direct[target]; !has {
+			d, has := repo.Direct[target]
+			if !has || (collaborator.ID != 0 && d.ID != collaborator.ID) {
 				check[key] = true
 				if _, member := live.Members[target]; !member {
-					if err := c.resolveUser(ctx, live, collaborator.Login, reuse); err != nil {
-						return withOrg(org.Name, err)
-					}
+					lookups = append(lookups, pendingLookup{repoKey: key, login: collaborator.Login, id: collaborator.ID})
 				}
 			}
 		}
@@ -121,6 +146,23 @@ func (c *Client) resolve(ctx context.Context, live *Live, org *config.Org, allIn
 	}
 	for _, key := range slices.Sorted(maps.Keys(check)) {
 		if err := c.fetchRepoInvitations(ctx, live, org.Name, key, reuse); err != nil {
+			return withOrg(org.Name, err)
+		}
+	}
+	for _, lookup := range lookups {
+		if lookup.id != 0 {
+			matched := false
+			for _, inv := range live.RepoInvitations[lookup.repoKey] {
+				if inv.UserID == lookup.id {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				continue
+			}
+		}
+		if err := c.resolveUser(ctx, live, lookup.login, reuse); err != nil {
 			return withOrg(org.Name, err)
 		}
 	}
@@ -204,6 +246,7 @@ func (c *Client) fetchRepoInvitations(ctx context.Context, live *Live, org, key 
 		Expired     bool      `json:"expired"`
 		CreatedAt   time.Time `json:"created_at"`
 		Invitee     *struct {
+			ID    int64  `json:"id"`
 			Login string `json:"login"`
 		} `json:"invitee"`
 	}](ctx, c, "/repos/"+org+"/"+live.Repos[key].Name+"/invitations?per_page=100")
@@ -218,6 +261,7 @@ func (c *Client) fetchRepoInvitations(ctx context.Context, live *Live, org, key 
 		found := RepoInvitation{ID: invitation.ID, Permission: permission(invitation.Permissions), CreatedAt: invitation.CreatedAt}
 		if invitation.Invitee != nil {
 			found.Login = invitation.Invitee.Login
+			found.UserID = invitation.Invitee.ID
 		}
 		live.RepoInvitations[key] = append(live.RepoInvitations[key], found)
 	}

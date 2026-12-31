@@ -64,6 +64,20 @@ type Finding struct {
 	Text string
 }
 
+type collabStateKey struct {
+	repo string
+	user string
+}
+
+type collabState struct {
+	repoName   string
+	userLogin  string
+	userID     int64
+	permission string
+	expires    string
+	revoked    bool
+}
+
 type Plan struct {
 	Org                   string
 	DefaultRepoPermission string
@@ -78,6 +92,22 @@ type Plan struct {
 	renames               []renameRecord
 	waiting               []waitingRecord
 	identities            map[string]int64
+	managedRepoModes      map[string]config.Mode
+	collabStates          map[collabStateKey]collabState
+}
+
+func (p *Plan) recordRepoMode(repoKey string, mode config.Mode) {
+	if p.managedRepoModes == nil {
+		p.managedRepoModes = map[string]config.Mode{}
+	}
+	p.managedRepoModes[repoKey] = mode
+}
+
+func (p *Plan) recordCollabState(repoKey, userKey string, st collabState) {
+	if p.collabStates == nil {
+		p.collabStates = map[collabStateKey]collabState{}
+	}
+	p.collabStates[collabStateKey{repo: repoKey, user: userKey}] = st
 }
 
 func (p *Plan) Removals() int {
@@ -99,6 +129,7 @@ type builder struct {
 	live             *github.Live
 	plan             *Plan
 	users            map[string]string
+	userRenames      map[string]bool
 	conflicted       map[string]bool
 	teamLive         map[string]string
 	teamTarget       map[string]string
@@ -197,8 +228,26 @@ func (b *builder) lookupUserID(userKey, repoKey string) int64 {
 				return d.ID
 			}
 		}
+		for _, inv := range b.live.RepoInvitations[repoKey] {
+			if inv.UserID != 0 && config.Key(inv.Login) == userKey {
+				return inv.UserID
+			}
+		}
 	}
 	return 0
+}
+
+func (b *builder) recordUserRename(fromLogin, toLogin, fromKey, toKey string) {
+	pair := fromKey + "\x00" + toKey
+	if b.userRenames[pair] {
+		return
+	}
+	if b.userRenames == nil {
+		b.userRenames = map[string]bool{}
+	}
+	b.userRenames[pair] = true
+	b.plan.Renamed = append(b.plan.Renamed, fmt.Sprintf("user %s is now %s", fromLogin, toLogin))
+	b.plan.renames = append(b.plan.renames, renameRecord{Kind: "user", From: fromKey, To: toKey})
 }
 
 func (b *builder) hold(login string) bool {

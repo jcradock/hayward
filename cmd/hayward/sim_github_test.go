@@ -54,6 +54,7 @@ type simCollaborator struct {
 type simRepoInvitation struct {
 	id         int64
 	login      string
+	userID     int64
 	permission string
 	createdAt  time.Time
 }
@@ -447,6 +448,7 @@ func (s *simGitHub) handleLocked(method, path string, reqBody []byte) (int, stri
 			Permissions string    `json:"permissions"`
 			CreatedAt   time.Time `json:"created_at"`
 			Invitee     *struct {
+				ID    int64  `json:"id,omitempty"`
 				Login string `json:"login"`
 			} `json:"invitee"`
 		}
@@ -458,9 +460,18 @@ func (s *simGitHub) handleLocked(method, path string, reqBody []byte) (int, stri
 				CreatedAt:   inv.createdAt,
 			}
 			if inv.login != "" {
+				uid := inv.userID
+				if uid == 0 {
+					if m, ok := s.members[config.Key(inv.login)]; ok {
+						uid = m.id
+					} else if u, ok := s.externalUsers[config.Key(inv.login)]; ok {
+						uid = u.id
+					}
+				}
 				entry.Invitee = &struct {
+					ID    int64  `json:"id,omitempty"`
 					Login string `json:"login"`
-				}{Login: inv.login}
+				}{ID: uid, Login: inv.login}
 			}
 			out = append(out, entry)
 		}

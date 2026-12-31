@@ -1,6 +1,7 @@
 package access
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 	"time"
@@ -183,5 +184,328 @@ func TestTemporaryCollaboratorReviewIDAndLimits(t *testing.T) {
 	}
 	if comp := ComparePlans("base.yaml", planTemp, planPerm); len(comp.Changed) != 1 {
 		t.Fatalf("expected ComparePlans to flag temporary->permanent change, got %+v", comp)
+	}
+}
+
+func TestOrgInvitationCancelDoesNotSuppressDirectRevocation(t *testing.T) {
+	exp := mustDate(t, "2027-03-01")
+	now := time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC)
+	head := &config.Org{
+		Name:       "acme",
+		Management: config.Management{Members: config.Authoritative, Teams: config.Unmanaged, Repositories: config.Partial},
+		Members:    map[string]config.Member{"alice": {Login: "alice", ID: 1, Role: "admin", Admin: true}},
+		Repos: map[string]config.Repo{
+			"app": {
+				Name:                 "app",
+				Collaborators:        map[string]config.Collaborator{"bob": {Login: "bob", Permission: "push", Expires: exp}},
+				RevokedCollaborators: map[string]bool{"carol": true},
+			},
+		},
+	}
+	live := &github.Live{
+		Members: map[string]github.Member{
+			"alice": {Login: "alice", ID: 1, Admin: true},
+			"dave":  {Login: "dave", ID: 4},
+		},
+		Invitations: []github.Invitation{
+			{ID: 101, Login: "bob", Role: "direct_member"},
+			{ID: 102, Login: "carol", Role: "direct_member"},
+		},
+		Repos: map[string]*github.Repo{
+			"app": {
+				ID:   10,
+				Name: "app",
+				Direct: map[string]github.DirectAccess{
+					"bob":   {Login: "bob", ID: 2, Permission: "push"},
+					"carol": {Login: "carol", ID: 3, Permission: "pull"},
+					"dave":  {Login: "dave", ID: 4, Permission: "pull"},
+				},
+			},
+		},
+	}
+	head.Repos["app"].RevokedCollaborators["dave"] = true
+	plan := BuildWithOptions(head, live, BuildOptions{Now: now})
+	if len(plan.Blocked) != 0 {
+		t.Fatalf("unexpected blockers: %v", plan.Blocked)
+	}
+	var got []string
+	for _, c := range plan.Changes {
+		got = append(got, c.Op.String()+":"+c.User)
+	}
+	for _, want := range []string{"remove_member:bob", "remove_member:carol", "remove_member:dave", "remove_collaborator:bob", "remove_collaborator:carol"} {
+		if !strings.Contains(strings.Join(got, ","), want) {
+			t.Fatalf("missing %s in %v", want, got)
+		}
+	}
+	if strings.Contains(strings.Join(got, ","), "remove_collaborator:dave") {
+		t.Fatalf("active member removal should not emit redundant remove_collaborator: %v", got)
+	}
+}
+
+func TestTemporaryCollaboratorIDResolutionSafetyAndOffboarding(t *testing.T) {
+	exp := mustDate(t, "2027-03-01")
+	before := time.Date(2027, 2, 28, 12, 0, 0, 0, time.UTC)
+	after := time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC)
+
+	head := &config.Org{
+		Name:       "acme",
+		Management: config.Management{Members: config.Unmanaged, Teams: config.Unmanaged, Repositories: config.Partial},
+		Repos: map[string]config.Repo{
+			"app": {
+				Name: "app",
+				Collaborators: map[string]config.Collaborator{
+					"bob":   {Login: "bob", ID: 42, Permission: "push", Expires: exp},
+					"carol": {Login: "carol", ID: 43, Permission: "pull", Expires: exp},
+				},
+			},
+		},
+	}
+	live := &github.Live{
+		Repos: map[string]*github.Repo{
+			"app": {
+				ID:   10,
+				Name: "app",
+				Direct: map[string]github.DirectAccess{
+					"robert":    {Login: "robert", ID: 42, Permission: "push"},
+					"unrelated": {Login: "unrelated", ID: 99, Permission: "pull"},
+				},
+			},
+		},
+		RepoInvitations: map[string][]github.RepoInvitation{
+			"app": {
+				{ID: 71, Login: "caroline", UserID: 43, Permission: "pull", CreatedAt: time.Date(2027, 2, 1, 0, 0, 0, 0, time.UTC)},
+				{ID: 72, Login: "extra", UserID: 100, Permission: "push", CreatedAt: time.Date(2027, 2, 1, 0, 0, 0, 0, time.UTC)},
+			},
+		},
+	}
+
+	planBefore := BuildWithOptions(head, live, BuildOptions{Now: before})
+	if len(planBefore.Blocked) != 0 || len(planBefore.Changes) != 0 || len(planBefore.Renamed) != 2 || len(planBefore.Waiting) != 1 || !strings.Contains(planBefore.Waiting[0], "caroline") {
+		t.Fatalf("before expiry renamed ID-bound grants: changes=%+v blocked=%v renamed=%v waiting=%v", planBefore.Changes, planBefore.Blocked, planBefore.Renamed, planBefore.Waiting)
+	}
+	planNoID := BuildWithOptions(&config.Org{
+		Name:       "acme",
+		Management: head.Management,
+		Repos: map[string]config.Repo{
+			"app": {Name: "app", Collaborators: map[string]config.Collaborator{"robert": {Login: "robert", Permission: "push", Expires: exp}, "caroline": {Login: "caroline", Permission: "pull", Expires: exp}}},
+		},
+	}, live, BuildOptions{Now: before})
+	if planBefore.ReviewID() == planNoID.ReviewID() {
+		t.Fatal("binding id did not change review_id")
+	}
+
+	planAfter := BuildWithOptions(head, live, BuildOptions{Now: after})
+	if len(planAfter.Blocked) != 0 || len(planAfter.Changes) != 2 {
+		t.Fatalf("after expiry expected renamed direct revocation + invite cancel: changes=%+v blocked=%v", planAfter.Changes, planAfter.Blocked)
+	}
+	if planAfter.Changes[0].Op != RemoveCollaborator || planAfter.Changes[0].User != "robert" || planAfter.Changes[0].UserID != 42 {
+		t.Fatalf("unexpected direct revocation: %+v", planAfter.Changes[0])
+	}
+	if planAfter.Changes[1].Op != CancelRepoInvitation || planAfter.Changes[1].User != "caroline" || planAfter.Changes[1].UserID != 43 {
+		t.Fatalf("unexpected invite cancel: %+v", planAfter.Changes[1])
+	}
+
+	auditActive := AuditUserAt(head, live, "bob", before)
+	auditExpired := AuditUserAt(head, live, "bob", after)
+	if auditActive.User != "robert" || !auditActive.DeclaredInConfig || auditExpired.DeclaredInConfig {
+		t.Fatalf("audit ID-bound rename tracking failed: active=%+v expired=%+v", auditActive, auditExpired)
+	}
+
+	for name, tc := range map[string]struct {
+		head *config.Org
+		live *github.Live
+		now  time.Time
+	}{
+		"reclaimed active login": {
+			head: &config.Org{Name: "acme", Management: config.Management{Repositories: config.Partial}, Repos: map[string]config.Repo{"app": {Name: "app", Collaborators: map[string]config.Collaborator{"bob": {Login: "bob", ID: 42, Permission: "push", Expires: exp}}}}},
+			live: &github.Live{Repos: map[string]*github.Repo{"app": {ID: 10, Name: "app", Direct: map[string]github.DirectAccess{}}}, UserIDs: map[string]int64{"bob": 99}},
+			now:  before,
+		},
+		"missing user id before write": {
+			head: &config.Org{Name: "acme", Management: config.Management{Repositories: config.Partial}, Repos: map[string]config.Repo{"app": {Name: "app", Collaborators: map[string]config.Collaborator{"bob": {Login: "bob", ID: 42, Permission: "push", Expires: exp}}}}},
+			live: &github.Live{Repos: map[string]*github.Repo{"app": {ID: 10, Name: "app", Direct: map[string]github.DirectAccess{}}}, UserIDs: map[string]int64{}},
+			now:  before,
+		},
+		"reclaimed login on expired direct": {
+			head: &config.Org{Name: "acme", Management: config.Management{Repositories: config.Partial}, Repos: map[string]config.Repo{"app": {Name: "app", Collaborators: map[string]config.Collaborator{"bob": {Login: "bob", ID: 42, Permission: "push", Expires: exp}}}}},
+			live: &github.Live{Repos: map[string]*github.Repo{"app": {ID: 10, Name: "app", Direct: map[string]github.DirectAccess{"bob": {Login: "bob", ID: 99, Permission: "push"}}}}},
+			now:  after,
+		},
+		"missing live id on expired partial repo": {
+			head: &config.Org{Name: "acme", Management: config.Management{Repositories: config.Partial}, Repos: map[string]config.Repo{"app": {Name: "app", Collaborators: map[string]config.Collaborator{"bob": {Login: "bob", ID: 42, Permission: "push", Expires: exp}}}}},
+			live: &github.Live{Repos: map[string]*github.Repo{"app": {ID: 10, Name: "app", Direct: map[string]github.DirectAccess{"robert": {Login: "robert", Permission: "push"}}}}},
+			now:  after,
+		},
+		"renamed alias collision": {
+			head: &config.Org{Name: "acme", Management: config.Management{Repositories: config.Partial}, Repos: map[string]config.Repo{"app": {Name: "app", Collaborators: map[string]config.Collaborator{"bob": {Login: "bob", ID: 42, Permission: "push", Expires: exp}, "robert": {Login: "robert", Permission: "pull"}}}}},
+			live: &github.Live{Repos: map[string]*github.Repo{"app": {ID: 10, Name: "app", Direct: map[string]github.DirectAccess{"robert": {Login: "robert", ID: 42, Permission: "push"}}}}},
+			now:  after,
+		},
+	} {
+		p := BuildWithOptions(tc.head, tc.live, BuildOptions{Now: tc.now})
+		if len(p.Blocked) == 0 || len(p.Changes) != 0 {
+			t.Errorf("%s: expected blocker with 0 changes, got changes=%+v blocked=%v", name, p.Changes, p.Blocked)
+		}
+	}
+
+	convHead := &config.Org{
+		Name:       "acme",
+		Management: config.Management{Members: config.Authoritative, Teams: config.Unmanaged, Repositories: config.Partial},
+		Members:    map[string]config.Member{"alice": {Login: "alice", ID: 1, Role: "admin", Admin: true}},
+		Repos:      map[string]config.Repo{"app": {Name: "app", Collaborators: map[string]config.Collaborator{"bob": {Login: "bob", ID: 42, Permission: "push", Expires: exp}}}},
+	}
+	convLive := &github.Live{
+		Members: map[string]github.Member{"alice": {Login: "alice", ID: 1, Admin: true}, "robert": {Login: "robert", ID: 42}},
+		Repos:   map[string]*github.Repo{"app": {ID: 10, Name: "app", Direct: map[string]github.DirectAccess{"robert": {Login: "robert", ID: 42, Permission: "push"}}}},
+	}
+	convPlan := BuildWithOptions(convHead, convLive, BuildOptions{Now: before})
+	if len(convPlan.Changes) != 1 || convPlan.Changes[0].Op != ConvertMember || convPlan.Changes[0].User != "robert" {
+		t.Fatalf("renamed active ID-bound member should convert robert: %+v", convPlan.Changes)
+	}
+	postConv := &github.Live{
+		Members:         map[string]github.Member{"alice": {Login: "alice", ID: 1, Admin: true}},
+		Repos:           map[string]*github.Repo{"app": {ID: 10, Name: "app", Direct: map[string]github.DirectAccess{"robert": {Login: "robert", ID: 42, Permission: "push"}}}},
+		RepoInvitations: map[string][]github.RepoInvitation{"app": {}},
+	}
+	if v, err := VerifyPostApply(convHead, convPlan, postConv, BuildOptions{Now: before}, true); err != nil || !v.OK {
+		t.Fatalf("renamed active ID-bound converted member should pass offboarding: err=%v v=%+v", err, v)
+	}
+	if v, err := VerifyPostApply(convHead, convPlan, postConv, BuildOptions{Now: after}, true); err == nil || v.OK || len(v.Offboarding[0].Violations) == 0 {
+		t.Fatalf("expired ID-bound grant must fail offboarding: err=%v v=%+v", err, v)
+	}
+}
+
+func TestBaseComparisonTemporaryGrantExpiryChanges(t *testing.T) {
+	exp1, exp2 := mustDate(t, "2027-03-01"), mustDate(t, "2027-06-01")
+	now := time.Date(2027, 2, 28, 12, 0, 0, 0, time.UTC)
+
+	live := &github.Live{
+		Repos: map[string]*github.Repo{
+			"app": {
+				ID:   10,
+				Name: "app",
+				Direct: map[string]github.DirectAccess{
+					"bob":   {Login: "bob", ID: 42, Permission: "push"},
+					"carol": {Login: "carol", ID: 43, Permission: "pull"},
+					"dave":  {Login: "dave", ID: 44, Permission: "pull"},
+					"eve":   {Login: "eve", ID: 45, Permission: "pull"},
+				},
+			},
+		},
+	}
+	baseOrg := &config.Org{
+		Name:       "acme",
+		Management: config.Management{Repositories: config.Partial},
+		Repos: map[string]config.Repo{
+			"app": {
+				Name: "app",
+				Collaborators: map[string]config.Collaborator{
+					"bob":   {Login: "bob", ID: 42, Permission: "push", Expires: exp1},
+					"carol": {Login: "carol", Permission: "pull", Expires: exp1},
+					"dave":  {Login: "dave", Permission: "pull", Expires: exp1},
+					"eve":   {Login: "eve", Permission: "pull"},
+				},
+			},
+		},
+	}
+	headOrg := &config.Org{
+		Name:       "acme",
+		Management: config.Management{Repositories: config.Partial},
+		Repos: map[string]config.Repo{
+			"app": {
+				Name: "app",
+				Collaborators: map[string]config.Collaborator{
+					"bob":   {Login: "bob", Permission: "push"},
+					"carol": {Login: "carol", Permission: "pull", Expires: exp2},
+					"eve":   {Login: "eve", Permission: "pull", Expires: exp1},
+				},
+			},
+		},
+	}
+
+	basePlan := BuildWithOptions(baseOrg, live, BuildOptions{Now: now})
+	headPlan := BuildWithOptions(headOrg, live, BuildOptions{Now: now})
+	comp := ComparePlans("base.yaml", basePlan, headPlan)
+	if len(headPlan.Changes) != 0 || comp.Summary.Introduced != 0 || comp.Summary.TemporaryGrantChanges != 4 {
+		t.Fatalf("expected 0 writes and 4 expiry changes, got changes=%d summary=%+v", len(headPlan.Changes), comp.Summary)
+	}
+	wantKinds := map[string]TemporaryGrantChangeKind{
+		"bob":   TemporaryGrantMadePermanent,
+		"carol": TemporaryGrantExtended,
+		"dave":  TemporaryGrantDroppedManagement,
+		"eve":   TemporaryGrantAdded,
+	}
+	for _, ch := range comp.TemporaryGrants {
+		if wantKinds[ch.User] != ch.Kind {
+			t.Errorf("%s: got kind %q, want %q (%+v)", ch.User, ch.Kind, wantKinds[ch.User], ch)
+		}
+	}
+	var text bytes.Buffer
+	RenderComparisonWithOptions(&text, comp, RenderOptions{})
+	out := text.String()
+	for _, want := range []string{
+		"TEMPORARY GRANT EXPIRY CHANGES (4)",
+		"app: bob expiry removed (was 2027-03-01; now permanent)",
+		"app: carol expiry extended 2027-03-01 -> 2027-06-01",
+		"app: dave expiry removed (was 2027-03-01; management dropped, existing access preserved)",
+		"app: eve expires 2027-03-01 (was permanent)",
+		"Temporary grant expiry: 4 changes",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("comparison text missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "GitHub matches both the base and proposed configurations.") {
+		t.Fatalf("zero-op expiry change was hidden by both-in-sync message:\n%s", out)
+	}
+	if jsonComp := comp.ToJSON(); len(jsonComp.TemporaryGrants) != 4 || jsonComp.Summary.TemporaryGrantChanges != 4 {
+		t.Fatalf("unexpected JSON base comparison: %+v", jsonComp)
+	}
+
+	mixedBase := &config.Org{
+		Name:       "acme",
+		Management: config.Management{Teams: config.Partial, Repositories: config.Partial},
+		Teams:      map[string]config.Team{},
+		Repos: map[string]config.Repo{
+			"app": {
+				Name: "app",
+				Collaborators: map[string]config.Collaborator{
+					"bob":   {Login: "bob", Permission: "push", Expires: exp2},
+					"carol": {Login: "carol", Permission: "pull", Expires: exp2},
+					"dave":  {Login: "dave", Permission: "pull", Expires: exp1},
+				},
+			},
+		},
+	}
+	mixedHead := &config.Org{
+		Name:       "acme",
+		Management: config.Management{Teams: config.Partial, Repositories: config.Partial},
+		Teams:      map[string]config.Team{"ops": {Name: "Ops"}},
+		Repos: map[string]config.Repo{
+			"app": {
+				Name:                 "app",
+				Collaborators:        map[string]config.Collaborator{"bob": {Login: "bob", Permission: "push"}, "carol": {Login: "carol", Permission: "pull", Expires: exp1}},
+				RevokedCollaborators: map[string]bool{"dave": true},
+			},
+		},
+	}
+	mixedComp := ComparePlans("base.yaml", BuildWithOptions(mixedBase, live, BuildOptions{Now: now}), BuildWithOptions(mixedHead, live, BuildOptions{Now: now}))
+	if mixedComp.Summary.Introduced != 2 || mixedComp.Summary.TemporaryGrantChanges != 3 {
+		t.Fatalf("mixed plan summary mismatch: %+v", mixedComp.Summary)
+	}
+	text.Reset()
+	RenderComparisonWithOptions(&text, mixedComp, RenderOptions{})
+	mixedOut := text.String()
+	for _, want := range []string{
+		"PROPOSED CONFIG CHANGES",
+		"create team ops",
+		"TEMPORARY GRANT EXPIRY CHANGES (3)",
+		"app: bob expiry removed (was 2027-06-01; now permanent)",
+		"app: carol expiry shortened 2027-06-01 -> 2027-03-01",
+		"app: dave temporary grant revoked (was 2027-03-01)",
+	} {
+		if !strings.Contains(mixedOut, want) {
+			t.Errorf("mixed comparison missing %q:\n%s", want, mixedOut)
+		}
 	}
 }

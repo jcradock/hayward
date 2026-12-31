@@ -76,6 +76,7 @@ type DirectAccess struct {
 type RepoInvitation struct {
 	ID         int64
 	Login      string
+	UserID     int64
 	Permission string
 	CreatedAt  time.Time
 }

@@ -1,6 +1,7 @@
 package access
 
 import (
+	"cmp"
 	"fmt"
 	"io"
 	"slices"
@@ -58,16 +59,39 @@ type WarningComparison struct {
 	Resolved    []string `json:"resolved"`
 }
 
+type TemporaryGrantChangeKind string
+
+const (
+	TemporaryGrantAdded             TemporaryGrantChangeKind = "added"
+	TemporaryGrantExtended          TemporaryGrantChangeKind = "extended"
+	TemporaryGrantShortened         TemporaryGrantChangeKind = "shortened"
+	TemporaryGrantMadePermanent     TemporaryGrantChangeKind = "made_permanent"
+	TemporaryGrantDroppedManagement TemporaryGrantChangeKind = "dropped_management"
+	TemporaryGrantRevoked           TemporaryGrantChangeKind = "revoked"
+)
+
+type TemporaryGrantChange struct {
+	Kind          TemporaryGrantChangeKind `json:"kind"`
+	Repo          string                   `json:"repo"`
+	User          string                   `json:"user"`
+	UserID        int64                    `json:"user_id,omitempty"`
+	BeforeExpires string                   `json:"before_expires,omitempty"`
+	AfterExpires  string                   `json:"after_expires,omitempty"`
+	BeforeState   string                   `json:"before_state,omitempty"`
+	AfterState    string                   `json:"after_state,omitempty"`
+}
+
 type ComparisonSummary struct {
-	BaseInSync         bool `json:"base_in_sync"`
-	Introduced         int  `json:"introduced"`
-	Changed            int  `json:"changed"`
-	Cancelled          int  `json:"cancelled"`
-	PreExisting        int  `json:"pre_existing"`
-	Risky              int  `json:"risky"`
-	BlockedIntroduced  int  `json:"blocked_introduced"`
-	BlockedPreExisting int  `json:"blocked_pre_existing"`
-	BlockedResolved    int  `json:"blocked_resolved"`
+	BaseInSync            bool `json:"base_in_sync"`
+	Introduced            int  `json:"introduced"`
+	Changed               int  `json:"changed"`
+	Cancelled             int  `json:"cancelled"`
+	PreExisting           int  `json:"pre_existing"`
+	Risky                 int  `json:"risky"`
+	TemporaryGrantChanges int  `json:"temporary_grant_changes,omitempty"`
+	BlockedIntroduced     int  `json:"blocked_introduced"`
+	BlockedPreExisting    int  `json:"blocked_pre_existing"`
+	BlockedResolved       int  `json:"blocked_resolved"`
 }
 
 type PlanComparison struct {
@@ -78,6 +102,7 @@ type PlanComparison struct {
 	Changed            []ChangedOperation
 	Cancelled          []Change
 	PreExisting        []Change
+	TemporaryGrants    []TemporaryGrantChange
 	EffectiveAccess    EffectiveAccessComparison
 	Warnings           WarningComparison
 	Blocked            BlockedComparison
@@ -103,6 +128,7 @@ type JSONBaseComparison struct {
 	Changed         []JSONChangedOperation    `json:"changed"`
 	Cancelled       []JSONChange              `json:"cancelled"`
 	PreExisting     []JSONChange              `json:"pre_existing"`
+	TemporaryGrants []TemporaryGrantChange    `json:"temporary_grants,omitempty"`
 	EffectiveAccess EffectiveAccessComparison `json:"effective_access"`
 	Warnings        *WarningComparison        `json:"warnings,omitempty"`
 	Blocked         BlockedComparison         `json:"blocked"`
@@ -159,6 +185,7 @@ func ComparePlans(baseConfig string, basePlan, headPlan *Plan) *PlanComparison {
 		}
 	}
 
+	comp.TemporaryGrants = compareTemporaryGrants(basePlan, headPlan)
 	comp.EffectiveAccess = compareEffectiveAccess(basePlan, headPlan)
 	comp.Warnings = compareWarnings(basePlan.Warnings, headPlan.Warnings)
 	comp.Blocked = compareBlocked(basePlan.Blocked, headPlan.Blocked)
@@ -178,17 +205,100 @@ func ComparePlans(baseConfig string, basePlan, headPlan *Plan) *PlanComparison {
 		}
 	}
 	comp.Summary = ComparisonSummary{
-		BaseInSync:         basePlan.Summarize().InSync,
-		Introduced:         len(comp.Introduced),
-		Changed:            len(comp.Changed),
-		Cancelled:          len(comp.Cancelled),
-		PreExisting:        len(comp.PreExisting),
-		Risky:              risky,
-		BlockedIntroduced:  len(comp.Blocked.Introduced),
-		BlockedPreExisting: len(comp.Blocked.PreExisting),
-		BlockedResolved:    len(comp.Blocked.Resolved),
+		BaseInSync:            basePlan.Summarize().InSync,
+		Introduced:            len(comp.Introduced),
+		Changed:               len(comp.Changed),
+		Cancelled:             len(comp.Cancelled),
+		PreExisting:           len(comp.PreExisting),
+		Risky:                 risky,
+		TemporaryGrantChanges: len(comp.TemporaryGrants),
+		BlockedIntroduced:     len(comp.Blocked.Introduced),
+		BlockedPreExisting:    len(comp.Blocked.PreExisting),
+		BlockedResolved:       len(comp.Blocked.Resolved),
 	}
 	return comp
+}
+
+func classifyCollabGrantState(plan *Plan, key collabStateKey) (state, expires, repoName, userLogin string, userID int64) {
+	if plan == nil {
+		return "unmanaged", "", key.repo, key.user, 0
+	}
+	if st, ok := plan.collabStates[key]; ok {
+		repoName = firstNonEmpty(st.repoName, key.repo)
+		userLogin = firstNonEmpty(st.userLogin, key.user)
+		if st.revoked {
+			return "revoked", "", repoName, userLogin, st.userID
+		}
+		if st.expires != "" {
+			return "temporary", st.expires, repoName, userLogin, st.userID
+		}
+		return "permanent", "", repoName, userLogin, st.userID
+	}
+	if mode, managed := plan.managedRepoModes[key.repo]; managed && mode == config.Authoritative {
+		return "revoked", "", key.repo, key.user, 0
+	}
+	return "unmanaged", "", key.repo, key.user, 0
+}
+
+func compareTemporaryGrants(basePlan, headPlan *Plan) []TemporaryGrantChange {
+	if len(basePlan.Scope.TemporaryGrants) == 0 && len(headPlan.Scope.TemporaryGrants) == 0 {
+		return nil
+	}
+	keys := map[collabStateKey]bool{}
+	for _, tg := range basePlan.Scope.TemporaryGrants {
+		keys[collabStateKey{repo: tg.Repo, user: tg.User}] = true
+	}
+	for _, tg := range headPlan.Scope.TemporaryGrants {
+		keys[collabStateKey{repo: tg.Repo, user: tg.User}] = true
+	}
+	var out []TemporaryGrantChange
+	for k := range keys {
+		bState, bExp, bRepo, bUser, bID := classifyCollabGrantState(basePlan, k)
+		hState, hExp, hRepo, hUser, hID := classifyCollabGrantState(headPlan, k)
+		if bState == "temporary" && hState == "temporary" && bExp == hExp {
+			continue
+		}
+		repoName := firstNonEmpty(hRepo, bRepo, k.repo)
+		userLogin := firstNonEmpty(hUser, bUser, k.user)
+		userID := hID
+		if userID == 0 {
+			userID = bID
+		}
+		ch := TemporaryGrantChange{
+			Repo:          repoName,
+			User:          userLogin,
+			UserID:        userID,
+			BeforeExpires: bExp,
+			AfterExpires:  hExp,
+			BeforeState:   bState,
+			AfterState:    hState,
+		}
+		switch {
+		case bState == "temporary" && hState == "temporary":
+			if hExp > bExp {
+				ch.Kind = TemporaryGrantExtended
+			} else {
+				ch.Kind = TemporaryGrantShortened
+			}
+		case hState == "temporary":
+			ch.Kind = TemporaryGrantAdded
+		case hState == "permanent":
+			ch.Kind = TemporaryGrantMadePermanent
+		case hState == "revoked":
+			ch.Kind = TemporaryGrantRevoked
+		default:
+			ch.Kind = TemporaryGrantDroppedManagement
+		}
+		out = append(out, ch)
+	}
+	slices.SortFunc(out, func(a, b TemporaryGrantChange) int {
+		return cmp.Or(
+			strings.Compare(config.Key(a.Repo), config.Key(b.Repo)),
+			strings.Compare(config.Key(a.User), config.Key(b.User)),
+			strings.Compare(string(a.Kind), string(b.Kind)),
+		)
+	})
+	return out
 }
 
 func diffStrings(base, head []string) []string {
@@ -667,14 +777,20 @@ func (c *PlanComparison) ToJSON() *JSONBaseComparison {
 		}
 	}
 
+	var tempGrants []TemporaryGrantChange
+	if len(c.TemporaryGrants) > 0 {
+		tempGrants = slices.Clone(c.TemporaryGrants)
+	}
+
 	return &JSONBaseComparison{
-		BaseConfig:   c.BaseConfig,
-		BaseReviewID: c.BasePlan.ReviewID(),
-		Summary:      c.Summary,
-		Introduced:   introduced,
-		Changed:      changed,
-		Cancelled:    cancelled,
-		PreExisting:  preExisting,
+		BaseConfig:      c.BaseConfig,
+		BaseReviewID:    c.BasePlan.ReviewID(),
+		Summary:         c.Summary,
+		Introduced:      introduced,
+		Changed:         changed,
+		Cancelled:       cancelled,
+		PreExisting:     preExisting,
+		TemporaryGrants: tempGrants,
 		EffectiveAccess: EffectiveAccessComparison{
 			Summary:     c.EffectiveAccess.Summary,
 			Introduced:  normalizeEffectiveChanges(c.EffectiveAccess.Introduced),
@@ -725,7 +841,7 @@ func RenderComparisonWithOptions(w io.Writer, comp *PlanComparison, opts RenderO
 		fmt.Fprintf(w, "%s\n", paint(c, baseColor, fmt.Sprintf("Organisation base permission: %s (active members)", head.DefaultRepoPermission)))
 	}
 
-	if headSummary.InSync && baseSummary.InSync {
+	if headSummary.InSync && baseSummary.InSync && len(comp.TemporaryGrants) == 0 {
 		fmt.Fprintf(w, "\n%s\n", paint(c, ansiGreen, "GitHub matches both the base and proposed configurations."))
 		return
 	}
@@ -751,9 +867,11 @@ func RenderComparisonWithOptions(w io.Writer, comp *PlanComparison, opts RenderO
 			}
 			return fmt.Sprintf("base plan differed: %s", strings.Join(changed.Details, ", "))
 		})
-	} else if len(comp.Cancelled) == 0 && len(comp.Blocked.Introduced) == 0 && len(comp.Blocked.Resolved) == 0 && !hasBaseOnlyFindings {
+	} else if len(comp.Cancelled) == 0 && len(comp.Blocked.Introduced) == 0 && len(comp.Blocked.Resolved) == 0 && !hasBaseOnlyFindings && len(comp.TemporaryGrants) == 0 {
 		fmt.Fprintf(w, "\n%s\n", paint(c, ansiDim, "No changes introduced by the proposed configuration."))
 	}
+
+	renderTemporaryGrantChanges(w, comp.TemporaryGrants, c)
 
 	if len(comp.Cancelled) > 0 {
 		cancelled := make([]string, len(comp.Cancelled))
@@ -791,6 +909,44 @@ func RenderComparisonWithOptions(w io.Writer, comp *PlanComparison, opts RenderO
 	}
 
 	renderComparisonSummary(w, comp, headSummary, c)
+}
+
+func renderTemporaryGrantChanges(w io.Writer, changes []TemporaryGrantChange, c bool) {
+	if len(changes) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "\n%s\n", paint(c, ansiBold, fmt.Sprintf("TEMPORARY GRANT EXPIRY CHANGES (%d)", len(changes))))
+	for _, ch := range changes {
+		var sign, code, line string
+		switch ch.Kind {
+		case TemporaryGrantAdded:
+			sign, code = "+", ansiGreen
+			switch ch.BeforeState {
+			case "permanent":
+				line = fmt.Sprintf("%s: %s expires %s (was permanent)", ch.Repo, ch.User, ch.AfterExpires)
+			case "revoked":
+				line = fmt.Sprintf("%s: %s expires %s (was revoked)", ch.Repo, ch.User, ch.AfterExpires)
+			default:
+				line = fmt.Sprintf("%s: %s expires %s (newly managed)", ch.Repo, ch.User, ch.AfterExpires)
+			}
+		case TemporaryGrantExtended:
+			sign, code = "!", ansiYellow
+			line = fmt.Sprintf("%s: %s expiry extended %s -> %s", ch.Repo, ch.User, ch.BeforeExpires, ch.AfterExpires)
+		case TemporaryGrantShortened:
+			sign, code = "~", ansiCyan
+			line = fmt.Sprintf("%s: %s expiry shortened %s -> %s", ch.Repo, ch.User, ch.BeforeExpires, ch.AfterExpires)
+		case TemporaryGrantMadePermanent:
+			sign, code = "!", ansiBoldRed
+			line = fmt.Sprintf("%s: %s expiry removed (was %s; now permanent)", ch.Repo, ch.User, ch.BeforeExpires)
+		case TemporaryGrantDroppedManagement:
+			sign, code = "!", ansiYellow
+			line = fmt.Sprintf("%s: %s expiry removed (was %s; management dropped, existing access preserved)", ch.Repo, ch.User, ch.BeforeExpires)
+		case TemporaryGrantRevoked:
+			sign, code = "-", ansiRed
+			line = fmt.Sprintf("%s: %s temporary grant revoked (was %s)", ch.Repo, ch.User, ch.BeforeExpires)
+		}
+		fmt.Fprintf(w, "  %s %s\n", paint(c, code, sign), line)
+	}
 }
 
 func summarizeChanges(changes []Change, classify func(Change) Classification) Summary {
@@ -841,6 +997,9 @@ func renderComparisonSummary(w io.Writer, comp *PlanComparison, headSummary Summ
 		proposedLine += "; " + paint(color, ansiBoldRed, fmt.Sprintf("%d risky", cs.Risky))
 	}
 	fmt.Fprintf(w, "  Proposed config: %s\n", proposedLine)
+	if cs.TemporaryGrantChanges > 0 {
+		fmt.Fprintf(w, "  Temporary grant expiry: %s\n", plural(cs.TemporaryGrantChanges, "change", "changes"))
+	}
 
 	preRisky := 0
 	for _, ch := range comp.PreExisting {

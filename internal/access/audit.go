@@ -125,11 +125,22 @@ func AuditUserAt(head *config.Org, live *github.Live, login string, now time.Tim
 	ctx := newAuditContext(head, live, now)
 	key := config.Key(login)
 	audit := ctx.auditUser(login)
-	if id := head.Members[key].ID; id != 0 && ctx.state.logins[key] == "" && audit.PendingOrgInvitation == nil && len(audit.PendingRepoInvitations) == 0 {
-		for _, member := range live.Members {
-			if member.ID == id {
-				audit = ctx.auditUser(member.Login)
-				break
+	if ctx.state.logins[key] == "" && audit.PendingOrgInvitation == nil && len(audit.PendingRepoInvitations) == 0 {
+		id := head.Members[key].ID
+		if id == 0 {
+			for _, repo := range head.Repos {
+				if head.RepoManagement(repo) == config.Unmanaged {
+					continue
+				}
+				if collab, ok := repo.Collaborators[key]; ok && collab.ID != 0 {
+					id = collab.ID
+					break
+				}
+			}
+		}
+		if id != 0 {
+			if renamed := findLiveLoginByID(live, id); renamed != "" {
+				audit = ctx.auditUser(renamed)
 			}
 		}
 	}
@@ -141,6 +152,30 @@ func AuditUserAt(head *config.Org, live *github.Live, login string, now time.Tim
 		OK:                    true,
 		UserAudit:             audit,
 	}
+}
+
+func findLiveLoginByID(live *github.Live, id int64) string {
+	for _, member := range live.Members {
+		if member.ID == id {
+			return member.Login
+		}
+	}
+	for _, rk := range slices.Sorted(maps.Keys(live.Repos)) {
+		repo := live.Repos[rk]
+		for _, dk := range slices.Sorted(maps.Keys(repo.Direct)) {
+			if d := repo.Direct[dk]; d.ID == id {
+				return d.Login
+			}
+		}
+	}
+	for _, rk := range slices.Sorted(maps.Keys(live.RepoInvitations)) {
+		for _, inv := range live.RepoInvitations[rk] {
+			if inv.UserID == id && inv.Login != "" {
+				return inv.Login
+			}
+		}
+	}
+	return ""
 }
 
 func (c *auditContext) auditUser(login string) UserAudit {
@@ -310,12 +345,35 @@ func (c *auditContext) auditUser(login string) UserAudit {
 	notes = append(notes, "Repository visibility is not read; public repositories remain readable regardless of account grants.")
 	notes = append(notes, "Observed from visible organisation members, teams, repositories, and checked invitations; hidden private repositories, secret teams invisible to this token, deploy keys, GitHub Apps, and enterprise owners are not observed.")
 
+	userID := member.ID
+	if userID == 0 {
+		for _, repo := range c.live.Repos {
+			if d, ok := repo.Direct[uk]; ok && d.ID != 0 {
+				userID = d.ID
+				break
+			}
+		}
+	}
+	if userID == 0 {
+		for _, invs := range c.live.RepoInvitations {
+			for _, inv := range invs {
+				if inv.UserID != 0 && config.Key(inv.Login) == uk {
+					userID = inv.UserID
+					break
+				}
+			}
+			if userID != 0 {
+				break
+			}
+		}
+	}
+
 	return UserAudit{
 		User:                   canonical,
 		ActiveMember:           activeMember,
 		OrgRole:                orgRole,
 		BasePermission:         basePerm,
-		DeclaredInConfig:       userDeclaredInConfig(c.head, uk, member.ID, c.now),
+		DeclaredInConfig:       userDeclaredInConfig(c.head, uk, userID, c.now),
 		Teams:                  teams,
 		OrgRoles:               orgRoles,
 		PendingOrgInvitation:   pendingOrg,
@@ -347,8 +405,20 @@ func userDeclaredInConfig(head *config.Org, uk string, memberID int64, now time.
 		}
 	}
 	for _, repo := range head.Repos {
+		if head.RepoManagement(repo) == config.Unmanaged {
+			continue
+		}
 		if collab, ok := repo.Collaborators[uk]; ok && !collab.ExpiredAt(now) {
-			return true
+			if collab.ID == 0 || (memberID != 0 && collab.ID == memberID) {
+				return true
+			}
+		}
+		if memberID != 0 {
+			for _, collab := range repo.Collaborators {
+				if !collab.ExpiredAt(now) && collab.ID == memberID {
+					return true
+				}
+			}
 		}
 	}
 	return false
