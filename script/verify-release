@@ -84,10 +84,15 @@ def rebuild(src, tag, commit, env):
     subprocess.run(["git", "clone", "-q", "--no-hardlinks", "--no-checkout", str(ROOT), str(src)],
                    check=True, env=env)
     subprocess.run(["git", "checkout", "-q", "--detach", commit], cwd=src, env=env, check=True)
-    workflow = (src / ".github/workflows/release.yml").read_text()
-    versions = set(re.findall(r"^ +version: v([0-9]+[.][0-9]+[.][0-9]+) *$", workflow, re.M))
-    require(len(versions) == 1, "Cannot identify pinned GoReleaser version")
-    version = versions.pop()
+    pin = src / ".goreleaser-version"
+    if pin.exists():
+        version = pin.read_text().strip().removeprefix("v")
+        require(re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+", version), "Invalid GoReleaser version")
+    else:
+        workflow = (src / ".github/workflows/release.yml").read_text()
+        versions = set(re.findall(r"^ +version: v([0-9]+[.][0-9]+[.][0-9]+) *$", workflow, re.M))
+        require(len(versions) == 1, "Cannot identify pinned GoReleaser version")
+        version = versions.pop()
     env["MISE_GORELEASER_VERSION"] = version
     env["GORELEASER_CURRENT_TAG"] = tag
     info = output("goreleaser", "--version", cwd=src, env=env)
