@@ -230,23 +230,197 @@ func activePermChanged(have, retained, want string) (current string, changed boo
 	return current, current != want
 }
 
-func (b *builder) resolveRepoCollaborators(repo *config.Repo) bool {
+func hasCollaboratorID(collaborators map[string]config.Collaborator) bool {
+	for _, grant := range collaborators {
+		if grant.ID != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *builder) resolveRepoCollaborators(live *github.Repo, invited map[string]github.RepoInvitation, repo *config.Repo) bool {
 	grants := make(map[string]config.Collaborator, len(repo.Collaborators))
 	revoked := make(map[string]bool, len(repo.RevokedCollaborators))
+	var directByID, invitedByID map[int64]string
+	var duplicateLiveID map[int64]bool
+	hasMissingLiveID := false
+	if hasCollaboratorID(repo.Collaborators) {
+		b.ensureMemberByID()
+		directByID = make(map[int64]string, len(live.Direct))
+		for key, d := range live.Direct {
+			if d.ID == 0 {
+				hasMissingLiveID = true
+				continue
+			}
+			if prev, dup := directByID[d.ID]; dup && prev != key {
+				if duplicateLiveID == nil {
+					duplicateLiveID = map[int64]bool{}
+				}
+				duplicateLiveID[d.ID] = true
+			}
+			directByID[d.ID] = key
+		}
+		invitedByID = make(map[int64]string, len(invited))
+		for key, inv := range invited {
+			if inv.UserID == 0 {
+				hasMissingLiveID = true
+				continue
+			}
+			if prev, dup := invitedByID[inv.UserID]; dup && prev != key {
+				if duplicateLiveID == nil {
+					duplicateLiveID = map[int64]bool{}
+				}
+				duplicateLiveID[inv.UserID] = true
+			}
+			invitedByID[inv.UserID] = key
+		}
+	}
+	ok := true
 	for _, login := range slices.Sorted(maps.Keys(repo.Collaborators)) {
 		grant := repo.Collaborators[login]
 		if b.conflicted[login] {
 			return false
 		}
-		target := b.user(login)
-		if _, duplicate := grants[target]; duplicate {
-			b.blocked("repository %s: conflicting collaborator aliases for renamed user %s", repo.Name, target)
-			return false
+		if grant.ID == 0 {
+			target := b.user(login)
+			if _, duplicate := grants[target]; duplicate {
+				b.blocked("repository %s: conflicting collaborator aliases for renamed user %s", live.Name, target)
+				ok = false
+				continue
+			}
+			if target != login {
+				grant.Login = b.live.Members[target].Login
+			}
+			grants[target] = grant
+			continue
 		}
-		if target != login {
-			grant.Login = b.live.Members[target].Login
+		if b.duplicateMemberID[grant.ID] || duplicateLiveID[grant.ID] {
+			b.blocked("repository %s: conflicting live accounts for collaborator %s (id %d)", live.Name, grant.Login, grant.ID)
+			ok = false
+			continue
 		}
-		grants[target] = grant
+		idTarget, idLogin := "", ""
+		liveConflict := false
+		recordMatch := func(k, display string) {
+			if k == "" {
+				return
+			}
+			if idTarget != "" && idTarget != k {
+				liveConflict = true
+				return
+			}
+			idTarget, idLogin = k, display
+		}
+		if k, found := b.memberByID[grant.ID]; found {
+			recordMatch(k, b.live.Members[k].Login)
+		}
+		if k, found := directByID[grant.ID]; found {
+			recordMatch(k, live.Direct[k].Login)
+		}
+		if k, found := invitedByID[grant.ID]; found {
+			recordMatch(k, invited[k].Login)
+		}
+		if liveConflict {
+			b.blocked("repository %s: conflicting live logins for collaborator %s (id %d)", live.Name, grant.Login, grant.ID)
+			ok = false
+			continue
+		}
+		if renamed, hasMemberRename := b.users[login]; hasMemberRename && idTarget != "" && renamed != idTarget {
+			b.blocked("repository %s: collaborator %s (id %d) conflicts with renamed member %s", live.Name, grant.Login, grant.ID, renamed)
+			ok = false
+			continue
+		}
+		verifyLiveKey := func(k string, checkMember bool) bool {
+			if checkMember {
+				if m, exists := b.live.Members[k]; exists {
+					if m.ID == 0 {
+						b.blocked("repository %s: cannot verify collaborator %s against id %d: missing account id", live.Name, m.Login, grant.ID)
+						return false
+					}
+					if m.ID != grant.ID {
+						b.blocked("repository %s: collaborator %s has id %d, expected %d", live.Name, m.Login, m.ID, grant.ID)
+						return false
+					}
+				}
+			}
+			if d, exists := live.Direct[k]; exists {
+				if d.ID == 0 {
+					b.blocked("repository %s: cannot verify direct collaborator %s against id %d: missing account id", live.Name, d.Login, grant.ID)
+					return false
+				}
+				if d.ID != grant.ID {
+					b.blocked("repository %s: direct collaborator %s has id %d, expected %d", live.Name, d.Login, d.ID, grant.ID)
+					return false
+				}
+			}
+			if inv, exists := invited[k]; exists {
+				if inv.UserID == 0 {
+					b.blocked("repository %s: cannot verify pending invitation for %s against id %d: missing account id", live.Name, inv.Login, grant.ID)
+					return false
+				}
+				if inv.UserID != grant.ID {
+					b.blocked("repository %s: pending invitation for %s has id %d, expected %d", live.Name, inv.Login, inv.UserID, grant.ID)
+					return false
+				}
+			}
+			return true
+		}
+		if !verifyLiveKey(login, idTarget == login || (idTarget == "" && !grant.ExpiredAt(b.now))) {
+			ok = false
+			continue
+		}
+		if idTarget != "" && idTarget != login && !verifyLiveKey(idTarget, true) {
+			ok = false
+			continue
+		}
+		if idTarget != "" {
+			if idTarget != login {
+				if _, alsoDeclared := repo.Collaborators[idTarget]; alsoDeclared || repo.RevokedCollaborators[idTarget] {
+					b.blocked("repository %s: collaborator %s (id %d) was renamed to %s, which is also declared", live.Name, grant.Login, grant.ID, idLogin)
+					ok = false
+					continue
+				}
+				b.recordUserRename(grant.Login, idLogin, login, idTarget)
+				grant.Login = idLogin
+			}
+			if _, duplicate := grants[idTarget]; duplicate {
+				b.blocked("repository %s: conflicting collaborator aliases for renamed user %s", live.Name, idTarget)
+				ok = false
+				continue
+			}
+			grants[idTarget] = grant
+			continue
+		}
+		if hasMissingLiveID {
+			b.blocked("repository %s: cannot verify collaborator %s (id %d): missing account id on live collaborator or invitation", live.Name, grant.Login, grant.ID)
+			ok = false
+			continue
+		}
+		if !grant.ExpiredAt(b.now) {
+			if b.live.MissingUsers[login] {
+				b.blocked("collaborator %s (id %d) on %s does not exist on GitHub, probably renamed or deleted", grant.Login, grant.ID, live.Name)
+				ok = false
+				continue
+			}
+			resolvedID := b.live.UserIDs[login]
+			if resolvedID == 0 {
+				b.blocked("repository %s: collaborator %s could not be verified against id %d: missing GitHub account id", live.Name, grant.Login, grant.ID)
+				ok = false
+				continue
+			}
+			if resolvedID != grant.ID {
+				b.blocked("repository %s: collaborator %s now belongs to account id %d, expected %d", live.Name, grant.Login, resolvedID, grant.ID)
+				ok = false
+				continue
+			}
+		}
+		if _, duplicate := grants[login]; duplicate {
+			b.blocked("repository %s: conflicting collaborator aliases for renamed user %s", live.Name, login)
+			ok = false
+			continue
+		}
+		grants[login] = grant
 	}
 	for _, login := range slices.Sorted(maps.Keys(repo.RevokedCollaborators)) {
 		if b.conflicted[login] {
@@ -254,10 +428,14 @@ func (b *builder) resolveRepoCollaborators(repo *config.Repo) bool {
 		}
 		target := b.user(login)
 		if _, granted := grants[target]; granted || revoked[target] {
-			b.blocked("repository %s: conflicting collaborator aliases for renamed user %s", repo.Name, target)
-			return false
+			b.blocked("repository %s: conflicting collaborator aliases for renamed user %s", live.Name, target)
+			ok = false
+			continue
 		}
 		revoked[target] = true
+	}
+	if !ok {
+		return false
 	}
 	repo.Collaborators, repo.RevokedCollaborators = grants, revoked
 	return true
@@ -287,8 +465,11 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 		invited[config.Key(invitation.Login)] = invitation
 	}
 	partial := b.head.RepoManagement(head) == config.Partial
-	if managed && (len(b.users) > 0 || len(b.conflicted) > 0) && !b.resolveRepoCollaborators(&head) {
+	if managed && (len(b.users) > 0 || len(b.conflicted) > 0 || hasCollaboratorID(head.Collaborators)) && !b.resolveRepoCollaborators(live, invited, &head) {
 		return
+	}
+	if managed {
+		b.plan.recordManagedRepo(key, live.Name, b.head.RepoManagement(head), head)
 	}
 	activeGrant := func(login string) bool {
 		want, ok := head.Collaborators[login]
@@ -314,6 +495,7 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 			b.plan.Scope.TemporaryGrants = append(b.plan.Scope.TemporaryGrants, TemporaryGrantScope{
 				Repo:    key,
 				User:    login,
+				UserID:  want.ID,
 				Expires: want.Expires.String(),
 			})
 		}
@@ -355,7 +537,7 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 					suffix = fmt.Sprintf(" (expires %s)", want.Expires.String())
 				}
 				b.plan.Waiting = append(b.plan.Waiting, fmt.Sprintf("%s has not accepted access to %s, sent %s%s", want.Login, live.Name, invitation.CreatedAt.Format("2 Jan"), suffix))
-				b.plan.waiting = append(b.plan.waiting, waitingRecord{Kind: "repo", User: login, Repo: key, Permission: invitation.Permission, Expires: want.Expires.String()})
+				b.plan.waiting = append(b.plan.waiting, waitingRecord{Kind: "repo", User: login, UserID: invitation.UserID, Repo: key, Permission: invitation.Permission, Expires: want.Expires.String()})
 				continue
 			}
 		}
@@ -433,7 +615,7 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 		case partial && !revoked:
 			b.undeclared("repository invitations", "%s: %s is invited with %s", live.Name, invitation.Login, invitation.Permission)
 		case revoked || !b.hold(invitation.Login):
-			b.change(Change{Op: CancelRepoInvitation, User: invitation.Login, Repo: live.Name, InvitationID: invitation.ID, Expires: expiredDate(login), Removal: true}, "cancel the invitation for %s to %s%s", invitation.Login, live.Name, expiredSuffix(login))
+			b.change(Change{Op: CancelRepoInvitation, User: invitation.Login, UserID: invitation.UserID, Repo: live.Name, InvitationID: invitation.ID, Expires: expiredDate(login), Removal: true}, "cancel the invitation for %s to %s%s", invitation.Login, live.Name, expiredSuffix(login))
 		}
 	}
 }

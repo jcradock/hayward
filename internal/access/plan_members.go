@@ -32,8 +32,7 @@ func (b *builder) members() {
 				continue
 			}
 			b.users[key] = current
-			b.plan.Renamed = append(b.plan.Renamed, fmt.Sprintf("user %s is now %s", member.Login, b.live.Members[current].Login))
-			b.plan.renames = append(b.plan.renames, renameRecord{Kind: "user", From: key, To: current})
+			b.recordUserRename(member.Login, b.live.Members[current].Login, key, current)
 		}
 		target := b.user(member.Login)
 		if conflicted[target] {
@@ -47,11 +46,26 @@ func (b *builder) members() {
 	guests := map[string]bool{}
 	if !b.onlyInvites {
 		for _, repo := range b.head.Repos {
+			if b.head.RepoManagement(repo) == config.Unmanaged {
+				continue
+			}
 			for key, collaborator := range repo.Collaborators {
 				if collaborator.ExpiredAt(b.now) {
 					continue
 				}
 				target := b.user(key)
+				if collaborator.ID != 0 {
+					if current, exists := byID[collaborator.ID]; exists {
+						if other, collision := b.live.Members[key]; current != key && collision && other.ID != collaborator.ID {
+							conflicted[key] = true
+							conflicted[current] = true
+							continue
+						}
+						target = current
+					} else if m, collision := b.live.Members[key]; collision && (m.ID == 0 || m.ID != collaborator.ID) {
+						continue
+					}
+				}
 				if conflicted[key] || conflicted[target] {
 					continue
 				}
@@ -74,7 +88,6 @@ func (b *builder) members() {
 			continue
 		}
 		if !b.hold(invitation.Login) {
-			b.leaving[key] = true
 			b.seats++
 			b.change(Change{Op: RemoveMember, User: invitation.Login, InvitationID: invitation.ID, Removal: true}, "cancel the invitation for %s", invitation.Login)
 		}

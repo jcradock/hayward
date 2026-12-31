@@ -75,6 +75,7 @@ type auditContext struct {
 	live           *github.Live
 	state          *accessState
 	declaredRepos  map[string]bool
+	declaredUsers  declaredUserSet
 	emailOnlyOrg   int
 	emailOnlyRepo  int
 	uncheckedRepos int
@@ -86,13 +87,15 @@ func newAuditContext(head *config.Org, live *github.Live, now time.Time) *auditC
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	now = now.UTC()
 	ctx := &auditContext{
 		head:          head,
 		live:          live,
 		state:         newAccessState(live),
 		declaredRepos: map[string]bool{},
+		declaredUsers: buildDeclaredUserSet(head, now),
 		rolesChecked:  head.ManagesRoles(),
-		now:           now.UTC(),
+		now:           now,
 	}
 	for key := range head.Repos {
 		ctx.declaredRepos[firstNonEmpty(live.RepoAliases[key], key)] = true
@@ -125,11 +128,22 @@ func AuditUserAt(head *config.Org, live *github.Live, login string, now time.Tim
 	ctx := newAuditContext(head, live, now)
 	key := config.Key(login)
 	audit := ctx.auditUser(login)
-	if id := head.Members[key].ID; id != 0 && ctx.state.logins[key] == "" && audit.PendingOrgInvitation == nil && len(audit.PendingRepoInvitations) == 0 {
-		for _, member := range live.Members {
-			if member.ID == id {
-				audit = ctx.auditUser(member.Login)
-				break
+	if ctx.state.logins[key] == "" && audit.PendingOrgInvitation == nil && len(audit.PendingRepoInvitations) == 0 {
+		id := head.Members[key].ID
+		if id == 0 {
+			for _, repo := range head.Repos {
+				if head.RepoManagement(repo) == config.Unmanaged {
+					continue
+				}
+				if collab, ok := repo.Collaborators[key]; ok && collab.ID != 0 {
+					id = collab.ID
+					break
+				}
+			}
+		}
+		if id != 0 {
+			if renamed := findLiveLoginByID(live, id); renamed != "" {
+				audit = ctx.auditUser(renamed)
 			}
 		}
 	}
@@ -141,6 +155,30 @@ func AuditUserAt(head *config.Org, live *github.Live, login string, now time.Tim
 		OK:                    true,
 		UserAudit:             audit,
 	}
+}
+
+func findLiveLoginByID(live *github.Live, id int64) string {
+	for _, member := range live.Members {
+		if member.ID == id {
+			return member.Login
+		}
+	}
+	for _, rk := range slices.Sorted(maps.Keys(live.Repos)) {
+		repo := live.Repos[rk]
+		for _, dk := range slices.Sorted(maps.Keys(repo.Direct)) {
+			if d := repo.Direct[dk]; d.ID == id {
+				return d.Login
+			}
+		}
+	}
+	for _, rk := range slices.Sorted(maps.Keys(live.RepoInvitations)) {
+		for _, inv := range live.RepoInvitations[rk] {
+			if inv.UserID == id && inv.Login != "" {
+				return inv.Login
+			}
+		}
+	}
+	return ""
 }
 
 func (c *auditContext) auditUser(login string) UserAudit {
@@ -310,12 +348,35 @@ func (c *auditContext) auditUser(login string) UserAudit {
 	notes = append(notes, "Repository visibility is not read; public repositories remain readable regardless of account grants.")
 	notes = append(notes, "Observed from visible organisation members, teams, repositories, and checked invitations; hidden private repositories, secret teams invisible to this token, deploy keys, GitHub Apps, and enterprise owners are not observed.")
 
+	userID := member.ID
+	if userID == 0 {
+		for _, repo := range c.live.Repos {
+			if d, ok := repo.Direct[uk]; ok && d.ID != 0 {
+				userID = d.ID
+				break
+			}
+		}
+	}
+	if userID == 0 {
+		for _, invs := range c.live.RepoInvitations {
+			for _, inv := range invs {
+				if inv.UserID != 0 && config.Key(inv.Login) == uk {
+					userID = inv.UserID
+					break
+				}
+			}
+			if userID != 0 {
+				break
+			}
+		}
+	}
+
 	return UserAudit{
 		User:                   canonical,
 		ActiveMember:           activeMember,
 		OrgRole:                orgRole,
 		BasePermission:         basePerm,
-		DeclaredInConfig:       userDeclaredInConfig(c.head, uk, member.ID, c.now),
+		DeclaredInConfig:       c.declaredUsers.has(uk, userID),
 		Teams:                  teams,
 		OrgRoles:               orgRoles,
 		PendingOrgInvitation:   pendingOrg,
@@ -328,30 +389,66 @@ func (c *auditContext) auditUser(login string) UserAudit {
 	}
 }
 
-func userDeclaredInConfig(head *config.Org, uk string, memberID int64, now time.Time) bool {
-	if _, ok := head.Members[uk]; ok {
-		return true
+type declaredUserSet struct {
+	logins map[string]bool
+	ids    map[int64]bool
+}
+
+func buildDeclaredUserSet(head *config.Org, now time.Time) declaredUserSet {
+	var s declaredUserSet
+	if head == nil {
+		return s
 	}
-	for _, m := range head.Members {
-		if memberID != 0 && m.ID == memberID {
-			return true
+	addLogin := func(login string) {
+		if s.logins == nil {
+			s.logins = map[string]bool{}
 		}
+		s.logins[config.Key(login)] = true
 	}
-	matches := func(l string) bool { return config.Key(l) == uk }
+	addID := func(id int64) {
+		if id == 0 {
+			return
+		}
+		if s.ids == nil {
+			s.ids = map[int64]bool{}
+		}
+		s.ids[id] = true
+	}
+	for uk, m := range head.Members {
+		addLogin(uk)
+		addID(m.ID)
+	}
 	for _, team := range head.Teams {
 		if head.TeamMemberManagement(team) == config.Unmanaged {
 			continue
 		}
-		if slices.ContainsFunc(team.Members, matches) || slices.ContainsFunc(team.Maintainers, matches) {
-			return true
+		for _, l := range team.Members {
+			addLogin(l)
+		}
+		for _, l := range team.Maintainers {
+			addLogin(l)
 		}
 	}
 	for _, repo := range head.Repos {
-		if collab, ok := repo.Collaborators[uk]; ok && !collab.ExpiredAt(now) {
-			return true
+		if head.RepoManagement(repo) == config.Unmanaged {
+			continue
+		}
+		for uk, collab := range repo.Collaborators {
+			if collab.ExpiredAt(now) {
+				continue
+			}
+			if collab.ID != 0 {
+				addID(collab.ID)
+			} else {
+				addLogin(uk)
+			}
 		}
 	}
-	return false
+	return s
+}
+
+func (s declaredUserSet) has(uk string, id int64) bool {
+	return s.logins[uk] || (id != 0 && s.ids[id])
 }
 
 type auditRouteEvaluation struct {

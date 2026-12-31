@@ -191,21 +191,25 @@ func TestResolveExpiredCollaboratorSkipsUserLookup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	org := &config.Org{
-		Name:       "acme",
-		Management: config.Management{Repositories: config.Partial},
-		Repos: map[string]config.Repo{
-			"app": {Name: "app", Collaborators: map[string]config.Collaborator{"gone": {Login: "gone", Permission: "push", Expires: exp}}},
-		},
-	}
 	for _, tc := range []struct {
 		name        string
+		id          int64
+		invJSON     string
 		now         time.Time
 		wantMissing bool
+		wantUserID  int64
 	}{
-		{"expired", time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC), false},
-		{"active", time.Date(2027, 2, 28, 23, 59, 59, 0, time.UTC), true},
+		{"expired", 0, `[{"id":7,"permissions":"write","invitee":{"id":42,"login":"gone"}}]`, time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC), false, 42},
+		{"active", 0, `[{"id":7,"permissions":"write","invitee":{"id":42,"login":"gone"}}]`, time.Date(2027, 2, 28, 23, 59, 59, 0, time.UTC), true, 42},
+		{"active id matched renamed invite", 42, `[{"id":7,"permissions":"write","invitee":{"id":42,"login":"renamed"}}]`, time.Date(2027, 2, 28, 23, 59, 59, 0, time.UTC), false, 42},
 	} {
+		org := &config.Org{
+			Name:       "acme",
+			Management: config.Management{Repositories: config.Partial},
+			Repos: map[string]config.Repo{
+				"app": {Name: "app", Collaborators: map[string]config.Collaborator{"gone": {Login: "gone", ID: tc.id, Permission: "push", Expires: exp}}},
+			},
+		}
 		var paths []string
 		client, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 			paths = append(paths, r.URL.Path)
@@ -214,14 +218,15 @@ func TestResolveExpiredCollaboratorSkipsUserLookup(t *testing.T) {
 				fmt.Fprint(w, `{}`)
 				return
 			}
-			fmt.Fprint(w, `[{"id":7,"permissions":"write","invitee":{"login":"gone"}}]`)
+			fmt.Fprint(w, tc.invJSON)
 		})
 		live := &Live{Repos: map[string]*Repo{"app": {Name: "app", Direct: map[string]DirectAccess{}}}, MissingUsers: map[string]bool{}, UserIDs: map[string]int64{}, RepoInvitations: map[string][]RepoInvitation{}}
 		if err := client.ResolveWithOptions(t.Context(), live, org, ResolveOptions{Now: tc.now}); err != nil {
 			t.Fatal(err)
 		}
-		if live.MissingUsers["gone"] != tc.wantMissing || len(live.RepoInvitations["app"]) != 1 || (!tc.wantMissing && strings.Join(paths, " ") != "/repos/acme/app/invitations") {
-			t.Fatalf("%s: missing=%v invs=%v paths=%v", tc.name, live.MissingUsers, live.RepoInvitations, paths)
+		invs := live.RepoInvitations["app"]
+		if live.MissingUsers["gone"] != tc.wantMissing || len(invs) != 1 || invs[0].UserID != tc.wantUserID || (!tc.wantMissing && strings.Join(paths, " ") != "/repos/acme/app/invitations") {
+			t.Fatalf("%s: missing=%v invs=%+v paths=%v", tc.name, live.MissingUsers, invs, paths)
 		}
 	}
 }

@@ -191,6 +191,7 @@
           "additionalProperties": false,
           "required": ["permission", "expires"],
           "properties": {
+            "id": { "type": "integer", "minimum": 1 },
             "permission": { "$ref": "#/$defs/permission" },
             "expires": { "$ref": "#/$defs/utc_date" }
           }

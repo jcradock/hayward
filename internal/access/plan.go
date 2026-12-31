@@ -64,6 +64,12 @@ type Finding struct {
 	Text string
 }
 
+type managedRepoRef struct {
+	name string
+	mode config.Mode
+	repo config.Repo
+}
+
 type Plan struct {
 	Org                   string
 	DefaultRepoPermission string
@@ -78,6 +84,14 @@ type Plan struct {
 	renames               []renameRecord
 	waiting               []waitingRecord
 	identities            map[string]int64
+	managedRepos          map[string]managedRepoRef
+}
+
+func (p *Plan) recordManagedRepo(repoKey, name string, mode config.Mode, repo config.Repo) {
+	if p.managedRepos == nil {
+		p.managedRepos = map[string]managedRepoRef{}
+	}
+	p.managedRepos[repoKey] = managedRepoRef{name: name, mode: mode, repo: repo}
 }
 
 func (p *Plan) Removals() int {
@@ -95,25 +109,29 @@ func (p *Plan) AdminExposures() int {
 }
 
 type builder struct {
-	head             *config.Org
-	live             *github.Live
-	plan             *Plan
-	users            map[string]string
-	conflicted       map[string]bool
-	teamLive         map[string]string
-	teamTarget       map[string]string
-	blockedTeams     map[string]bool
-	blockedLiveTeams map[string]bool
-	known            map[string]bool
-	missing          []string
-	held             map[string]bool
-	leaving          map[string]bool
-	converted        map[string]bool
-	managedRepos     map[string]config.Repo
-	seats            int
-	limited          bool
-	onlyInvites      bool
-	now              time.Time
+	head              *config.Org
+	live              *github.Live
+	plan              *Plan
+	users             map[string]string
+	userRenames       map[string]bool
+	memberByID        map[int64]string
+	duplicateMemberID map[int64]bool
+	memberByIDReady   bool
+	conflicted        map[string]bool
+	teamLive          map[string]string
+	teamTarget        map[string]string
+	blockedTeams      map[string]bool
+	blockedLiveTeams  map[string]bool
+	known             map[string]bool
+	missing           []string
+	held              map[string]bool
+	leaving           map[string]bool
+	converted         map[string]bool
+	managedRepos      map[string]config.Repo
+	seats             int
+	limited           bool
+	onlyInvites       bool
+	now               time.Time
 }
 
 func Build(head *config.Org, live *github.Live) *Plan {
@@ -197,8 +215,49 @@ func (b *builder) lookupUserID(userKey, repoKey string) int64 {
 				return d.ID
 			}
 		}
+		for _, inv := range b.live.RepoInvitations[repoKey] {
+			if inv.UserID != 0 && config.Key(inv.Login) == userKey {
+				return inv.UserID
+			}
+		}
 	}
 	return 0
+}
+
+func (b *builder) ensureMemberByID() {
+	if b.memberByIDReady {
+		return
+	}
+	b.memberByIDReady = true
+	if len(b.live.Members) == 0 {
+		return
+	}
+	b.memberByID = make(map[int64]string, len(b.live.Members))
+	for key, m := range b.live.Members {
+		if m.ID == 0 {
+			continue
+		}
+		if prev, dup := b.memberByID[m.ID]; dup && prev != key {
+			if b.duplicateMemberID == nil {
+				b.duplicateMemberID = map[int64]bool{}
+			}
+			b.duplicateMemberID[m.ID] = true
+		}
+		b.memberByID[m.ID] = key
+	}
+}
+
+func (b *builder) recordUserRename(fromLogin, toLogin, fromKey, toKey string) {
+	pair := fromKey + "\x00" + toKey
+	if b.userRenames[pair] {
+		return
+	}
+	if b.userRenames == nil {
+		b.userRenames = map[string]bool{}
+	}
+	b.userRenames[pair] = true
+	b.plan.Renamed = append(b.plan.Renamed, fmt.Sprintf("user %s is now %s", fromLogin, toLogin))
+	b.plan.renames = append(b.plan.renames, renameRecord{Kind: "user", From: fromKey, To: toKey})
 }
 
 func (b *builder) hold(login string) bool {

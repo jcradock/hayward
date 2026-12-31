@@ -35,6 +35,7 @@ type TeamMemberModeScope struct {
 type TemporaryGrantScope struct {
 	Repo    string `json:"repo"`
 	User    string `json:"user"`
+	UserID  int64  `json:"user_id,omitempty"`
 	Expires string `json:"expires"`
 }
 
@@ -47,6 +48,7 @@ type renameRecord struct {
 type waitingRecord struct {
 	Kind       string `json:"kind"`
 	User       string `json:"user"`
+	UserID     int64  `json:"user_id,omitempty"`
 	Repo       string `json:"repo,omitempty"`
 	Permission string `json:"permission"`
 	Expires    string `json:"expires,omitempty"`
@@ -170,7 +172,7 @@ func (p *Plan) ReviewID() string {
 	if len(scope.TemporaryGrants) > 0 {
 		scope.TemporaryGrants = slices.Clone(scope.TemporaryGrants)
 		slices.SortFunc(scope.TemporaryGrants, func(a, b TemporaryGrantScope) int {
-			return cmp.Or(strings.Compare(a.Repo, b.Repo), strings.Compare(a.User, b.User), strings.Compare(a.Expires, b.Expires))
+			return cmp.Or(strings.Compare(a.Repo, b.Repo), strings.Compare(a.User, b.User), cmp.Compare(a.UserID, b.UserID), strings.Compare(a.Expires, b.Expires))
 		})
 	}
 	renames := slices.Clone(p.renames)
@@ -179,7 +181,7 @@ func (p *Plan) ReviewID() string {
 	})
 	waiting := slices.Clone(p.waiting)
 	slices.SortFunc(waiting, func(a, b waitingRecord) int {
-		return cmp.Or(strings.Compare(a.Kind, b.Kind), strings.Compare(a.User, b.User), strings.Compare(a.Repo, b.Repo), strings.Compare(a.Permission, b.Permission), strings.Compare(a.Expires, b.Expires))
+		return cmp.Or(strings.Compare(a.Kind, b.Kind), strings.Compare(a.User, b.User), cmp.Compare(a.UserID, b.UserID), strings.Compare(a.Repo, b.Repo), strings.Compare(a.Permission, b.Permission), strings.Compare(a.Expires, b.Expires))
 	})
 	hash := sha256.New()
 	encoder := json.NewEncoder(hash)

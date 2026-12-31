@@ -182,6 +182,7 @@ func (d Date) ExpiredAt(now time.Time) bool {
 
 type Collaborator struct {
 	Login      string
+	ID         int64
 	Permission string
 	Expires    Date
 }
@@ -193,6 +194,7 @@ func (c Collaborator) ExpiredAt(now time.Time) bool {
 type collaboratorGrant struct {
 	Permission string
 	Expires    Date
+	ID         int64
 }
 
 func (g *collaboratorGrant) UnmarshalYAML(node *yaml.Node) error {
@@ -207,11 +209,13 @@ func (g *collaboratorGrant) UnmarshalYAML(node *yaml.Node) error {
 		}
 		g.Permission = node.Value
 		g.Expires = Date{}
+		g.ID = 0
 		return nil
 	case yaml.MappingNode:
 		var raw struct {
 			Permission string    `yaml:"permission"`
 			Expires    yaml.Node `yaml:"expires"`
+			ID         int64     `yaml:"id"`
 		}
 		if err := node.Load(&raw, yaml.WithKnownFields()); err != nil {
 			return err
@@ -228,8 +232,14 @@ func (g *collaboratorGrant) UnmarshalYAML(node *yaml.Node) error {
 		if err != nil {
 			return err
 		}
+		if idNode, hasID := mappingField(node, "id"); hasID {
+			if idNode.Kind != yaml.ScalarNode || idNode.ShortTag() != "!!int" || raw.ID <= 0 {
+				return errors.New("collaborator grant id must be a positive integer")
+			}
+		}
 		g.Permission = permNode.Value
 		g.Expires = expires
+		g.ID = raw.ID
 		return nil
 	default:
 		return errors.New("collaborator grant must be a permission string or mapping")
@@ -505,10 +515,20 @@ func (o *Org) merge(f fragment) error {
 				r.RevokedTeams[slug] = true
 			}
 		}
+		var collabIDs map[int64]bool
 		for login, v := range g.Collaborators {
 			key := Key(login)
-			if _, ok := r.Collaborators[key]; ok || r.RevokedCollaborators[key] || !identifier.MatchString(login) || (v.Permission != "none" && permissions[v.Permission] == "") || (v.Permission == "none" && v.Expires.IsSet()) {
+			if _, ok := r.Collaborators[key]; ok || r.RevokedCollaborators[key] || !identifier.MatchString(login) || (v.Permission != "none" && permissions[v.Permission] == "") || (v.Permission == "none" && (v.Expires.IsSet() || v.ID != 0)) || v.ID < 0 {
 				return fmt.Errorf("%s: invalid or duplicate collaborator %s", name, login)
+			}
+			if v.ID != 0 {
+				if collabIDs[v.ID] {
+					return fmt.Errorf("%s: duplicate collaborator id %d", name, v.ID)
+				}
+				if collabIDs == nil {
+					collabIDs = map[int64]bool{}
+				}
+				collabIDs[v.ID] = true
 			}
 			if v.Permission == "none" {
 				if r.RevokedCollaborators == nil {
@@ -517,7 +537,7 @@ func (o *Org) merge(f fragment) error {
 				r.RevokedCollaborators[key] = true
 				continue
 			}
-			r.Collaborators[key] = Collaborator{Login: login, Permission: permissions[v.Permission], Expires: v.Expires}
+			r.Collaborators[key] = Collaborator{Login: login, ID: v.ID, Permission: permissions[v.Permission], Expires: v.Expires}
 		}
 		if mode == Unmanaged {
 			r = Repo{Name: name, Management: Unmanaged}
@@ -595,11 +615,39 @@ func (o *Org) validate() error {
 		}
 		o.Teams[slug] = t
 	}
-	for _, r := range o.Repos {
+	accountLogin := map[int64]string{}
+	accountID := map[string]int64{}
+	if o.Management.Members != Unmanaged {
+		for key, m := range o.Members {
+			if m.ID != 0 {
+				accountLogin[m.ID] = key
+				accountID[key] = m.ID
+			}
+		}
+	}
+	for _, repoKey := range slices.Sorted(maps.Keys(o.Repos)) {
+		r := o.Repos[repoKey]
 		for slug := range r.Teams {
 			if _, ok := o.Teams[slug]; !ok && o.Management.Teams == Authoritative && o.Management.Repositories != Unmanaged {
 				return fmt.Errorf("%s: undeclared team %s", r.Name, slug)
 			}
+		}
+		if o.RepoManagement(r) == Unmanaged {
+			continue
+		}
+		for _, userKey := range slices.Sorted(maps.Keys(r.Collaborators)) {
+			c := r.Collaborators[userKey]
+			if c.ID == 0 {
+				continue
+			}
+			if prevLogin, ok := accountLogin[c.ID]; ok && prevLogin != userKey {
+				return fmt.Errorf("%s: collaborator %s shares id %d with %s", r.Name, c.Login, c.ID, prevLogin)
+			}
+			if prevID, ok := accountID[userKey]; ok && prevID != c.ID {
+				return fmt.Errorf("%s: collaborator %s has conflicting id %d (expected %d)", r.Name, c.Login, c.ID, prevID)
+			}
+			accountLogin[c.ID] = userKey
+			accountID[userKey] = c.ID
 		}
 	}
 	return nil

@@ -92,7 +92,7 @@ func VerifyPostApply(head *config.Org, appliedPlan *Plan, postLive *github.Live,
 
 	var violationsCount, unverifiableCount int
 	if enforce && len(offboarding) > 0 {
-		allowedByUser := allowedRetainedDirectGrants(head, postLive, offboarding, now)
+		allowedByUser := allowedRetainedDirectGrants(head, appliedPlan, postLive, offboarding, now)
 		for i := range offboarding {
 			enforceOffboardingEntry(&offboarding[i], allowedByUser[config.Key(offboarding[i].User)])
 			violationsCount += len(offboarding[i].Violations)
@@ -130,13 +130,46 @@ func VerifyPostApply(head *config.Org, appliedPlan *Plan, postLive *github.Live,
 	return v, nil
 }
 
-func allowedRetainedDirectGrants(head *config.Org, postLive *github.Live, entries []OffboardingEntry, now time.Time) map[string]map[string]string {
+func allowedRetainedDirectGrants(head *config.Org, appliedPlan *Plan, postLive *github.Live, entries []OffboardingEntry, now time.Time) map[string]map[string]string {
 	allowed := map[string]map[string]string{}
 	if head == nil || head.Management.Repositories == config.Unmanaged {
 		return allowed
 	}
+	userIDByKey := map[string]int64{}
+	keyByID := map[int64]string{}
 	for _, e := range entries {
 		allowed[config.Key(e.User)] = map[string]string{}
+	}
+	recordID := func(uk string, id int64) {
+		if id == 0 || allowed[uk] == nil {
+			return
+		}
+		userIDByKey[uk] = id
+		keyByID[id] = uk
+	}
+	if appliedPlan != nil {
+		for _, c := range appliedPlan.Changes {
+			if (c.Op == ConvertMember || c.Op == RemoveMember) && c.UserID != 0 {
+				recordID(config.Key(c.User), c.UserID)
+			}
+		}
+	}
+	if postLive != nil {
+		for _, m := range postLive.Members {
+			recordID(config.Key(m.Login), m.ID)
+		}
+		for _, repo := range postLive.Repos {
+			for _, d := range repo.Direct {
+				recordID(config.Key(d.Login), d.ID)
+			}
+		}
+		for _, invs := range postLive.RepoInvitations {
+			for _, inv := range invs {
+				if inv.Login != "" {
+					recordID(config.Key(inv.Login), inv.UserID)
+				}
+			}
+		}
 	}
 	for repoKey, repo := range head.Repos {
 		if head.RepoManagement(repo) == config.Unmanaged {
@@ -151,6 +184,13 @@ func allowedRetainedDirectGrants(head *config.Org, postLive *github.Live, entrie
 				continue
 			}
 			uk := config.Key(userKey)
+			if collab.ID != 0 {
+				if matched, ok := keyByID[collab.ID]; ok {
+					uk = matched
+				} else if id := userIDByKey[uk]; id == 0 || id != collab.ID {
+					continue
+				}
+			}
 			if grants := allowed[uk]; grants != nil {
 				grants[rk] = collab.Permission
 			}

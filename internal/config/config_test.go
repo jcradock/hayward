@@ -161,24 +161,30 @@ teams:
 
 func TestTemporaryCollaborators(t *testing.T) {
 	o, err := load(`
+members:
+  bob: {id: 42}
+  alice: {role: admin}
 repositories:
   app:
     collaborators:
       alice: read
-      bob: {permission: write, expires: 2027-03-01}
-      carol: {permission: admin, expires: "2028-02-29"}
+      bob: {permission: write, expires: 2027-03-01, id: 42}
+      carol: {permission: admin, expires: "2028-02-29", id: 7}
       eve: {<<: {permission: maintain}, expires: 0001-01-01}
       frank: none
+  web:
+    collaborators:
+      bob: {permission: read, expires: 2027-04-01, id: 42}
   ignored:
     management: unmanaged
-    collaborators: {bob: {permission: write, expires: 2027-03-01}}
+    collaborators: {bob: {permission: write, expires: 2027-03-01, id: 999}}
 `, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	app := o.Repos["app"]
 	bob := app.Collaborators["bob"]
-	if app.Collaborators["alice"].Expires.IsSet() || bob.Permission != "push" || bob.Expires.String() != "2027-03-01" || app.Collaborators["carol"].Expires.String() != "2028-02-29" || !app.RevokedCollaborators["frank"] || len(o.Repos["ignored"].Collaborators) != 0 {
+	if app.Collaborators["alice"].Expires.IsSet() || bob.Permission != "push" || bob.ID != 42 || bob.Expires.String() != "2027-03-01" || app.Collaborators["carol"].Expires.String() != "2028-02-29" || app.Collaborators["carol"].ID != 7 || !app.RevokedCollaborators["frank"] || len(o.Repos["ignored"].Collaborators) != 0 {
 		t.Fatalf("unexpected parsed repos: %+v", o.Repos)
 	}
 	plusTwo := time.FixedZone("UTC+2", 2*3600)
@@ -192,11 +198,16 @@ repositories:
 	for _, body := range []string{
 		"repositories: {app: {collaborators: {bob: {}}}}",
 		"repositories: {app: {collaborators: {bob: {permission: write}}}}",
+		"repositories: {app: {collaborators: {bob: {permission: write, id: 42}}}}",
 		"repositories: {app: {collaborators: {bob: {expires: 2027-03-01}}}}",
 		"repositories: {app: {collaborators: {bob: {permission: none, expires: 2027-03-01}}}}",
 		"repositories: {app: {collaborators: {bob: {permission: push, expires: 2027-03-01}}}}",
 		"repositories: {app: {collaborators: {bob: {permission: write, expires: null}}}}",
 		`repositories: {app: {collaborators: {bob: {permission: write, expires: ""}}}}`,
+		"repositories: {app: {collaborators: {bob: {permission: write, expires: 2027-03-01, id: 0}}}}",
+		"repositories: {app: {collaborators: {bob: {permission: write, expires: 2027-03-01, id: -5}}}}",
+		`repositories: {app: {collaborators: {bob: {permission: write, expires: 2027-03-01, id: "42"}}}}`,
+		"repositories: {app: {collaborators: {bob: {permission: write, expires: 2027-03-01, id: null}}}}",
 		"repositories: {app: {collaborators: {bob: {permission: write, expires: 2027-03-01, extra: true}}}}",
 		"repositories: {app: {collaborators: {bob: {permission: write, expires: 2027-03-01T00:00:00Z}}}}",
 		`repositories: {app: {collaborators: {bob: {permission: write, expires: "2027-3-1"}}}}`,
@@ -207,7 +218,12 @@ repositories:
 		"repositories: {app: {collaborators: {bob: {permission: write, expires: 2027-04-31}}}}",
 		"repositories: {app: {collaborators: {bob: null}}}",
 		"repositories: {app: {collaborators: {bob: {<<: {permission: write, expires: 2027-03-01}, expires: null}}}}",
+		"repositories: {app: {collaborators: {bob: {<<: {permission: write, expires: 2027-03-01}, id: null}}}}",
 		"repositories: {app: {collaborators: {Bob: {permission: write, expires: 2027-03-01}, bob: read}}}",
+		"repositories: {app: {collaborators: {bob: {permission: write, expires: 2027-03-01, id: 42}, robert: {permission: read, expires: 2027-04-01, id: 42}}}}",
+		"repositories: {app: {collaborators: {bob: {permission: write, expires: 2027-03-01, id: 42}}}, web: {collaborators: {bob: {permission: read, expires: 2027-04-01, id: 99}}}}",
+		"repositories: {app: {collaborators: {bob: {permission: write, expires: 2027-03-01, id: 42}}}, web: {collaborators: {robert: {permission: read, expires: 2027-04-01, id: 42}}}}",
+		"members: {alice: {role: admin}, bob: {id: 42}}\nrepositories: {app: {collaborators: {bob: {permission: write, expires: 2027-03-01, id: 99}}}}",
 		"repositories: {app: {management: unmanaged, collaborators: {bob: {permission: write, expires: 2027-02-29}}}}",
 		"teams: {core: {name: Core}}\nrepositories: {app: {teams: {core: {permission: write, expires: 2027-03-01}}}}",
 		"defaults: {repositories: {teams: {core: {permission: write, expires: 2027-03-01}}}}",
