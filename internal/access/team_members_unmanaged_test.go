@@ -107,7 +107,8 @@ func TestUnmanagedTeamMembers(t *testing.T) {
 		core.Management.Members = config.Unmanaged
 		core.Members = nil
 		head.Teams["core"] = core
-		if Build(head, live).ReviewID() != Build(head, live).ReviewID() {
+		first := Build(head, live).ReviewID()
+		if Build(head, live).ReviewID() != first {
 			t.Fatal("review_id not deterministic with multiple unmanaged teams")
 		}
 

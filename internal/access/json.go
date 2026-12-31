@@ -166,10 +166,7 @@ func BuildJSONReport(plan *Plan, opts JSONOptions, apply *JSONApply, runErr erro
 
 	undeclared := make([]JSONFinding, 0, len(plan.Undeclared))
 	for _, finding := range plan.Undeclared {
-		undeclared = append(undeclared, JSONFinding{
-			Kind: finding.Kind,
-			Text: finding.Text,
-		})
+		undeclared = append(undeclared, JSONFinding(finding))
 	}
 
 	effectiveChanges := make([]EffectiveAccessChange, len(plan.EffectiveAccess.Changes))
@@ -197,19 +194,8 @@ func BuildJSONReport(plan *Plan, opts JSONOptions, apply *JSONApply, runErr erro
 		Verify:                opts.Verify,
 		EnforceOffboarding:    opts.EnforceOffboarding,
 		Limits:                limits,
-		Summary: JSONSummary{
-			TotalChanges:  summary.TotalChanges,
-			Additions:     summary.Additions,
-			Modifications: summary.Modifications,
-			Removals:      summary.Removals,
-			Risky:         summary.Risky,
-			Blocked:       summary.Blocked,
-			Renamed:       summary.Renamed,
-			Waiting:       summary.Waiting,
-			Undeclared:    summary.Undeclared,
-			InSync:        summary.InSync,
-		},
-		Changes: changes,
+		Summary:               JSONSummary(summary),
+		Changes:               changes,
 		EffectiveAccess: EffectiveAccess{
 			Summary: plan.EffectiveAccess.Summary,
 			Changes: effectiveChanges,

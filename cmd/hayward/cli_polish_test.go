@@ -118,7 +118,7 @@ func TestCLIJSONPreviewApplyAndErrors(t *testing.T) {
 	writes := 0
 	failCreate := false
 	http.DefaultTransport = checkedTransport(t, func(r *http.Request) (*http.Response, error) {
-		body := "{}"
+		var body string
 		status := http.StatusOK
 		switch r.Method + " " + r.URL.Path {
 		case "GET /orgs/acme":
@@ -284,7 +284,7 @@ func TestCLINoColorAndSummary(t *testing.T) {
 	t.Cleanup(func() { http.DefaultTransport = old })
 
 	http.DefaultTransport = checkedTransport(t, func(r *http.Request) (*http.Response, error) {
-		body := "{}"
+		var body string
 		switch r.Method + " " + r.URL.Path {
 		case "GET /orgs/acme":
 			body = `{"plan":{"name":"free"}}`

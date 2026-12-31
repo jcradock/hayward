@@ -22,6 +22,14 @@ echo 'Testing the release script offline'
 ./script/test-release
 echo 'Checking Go code and running the race detector'
 go vet ./...
+echo 'Linting Go code'
+golangci_lint_version=$(tr -d '[:space:]' < .golangci-lint-version)
+golangci_lint=(go run "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@${golangci_lint_version}")
+if command -v golangci-lint >/dev/null 2>&1 && [[ $(golangci-lint version --short 2>/dev/null || true) == "${golangci_lint_version#v}" ]]; then
+  golangci_lint=(golangci-lint)
+fi
+"${golangci_lint[@]}" config verify
+"${golangci_lint[@]}" run ./...
 go test -race -count=1 ./...
 go build -o "$tmp/hayward" ./cmd/hayward
 echo 'Checks passed'
