@@ -219,25 +219,31 @@ func ComparePlans(baseConfig string, basePlan, headPlan *Plan) *PlanComparison {
 	return comp
 }
 
+type collabStateKey struct {
+	repo string
+	user string
+}
+
 func classifyCollabGrantState(plan *Plan, key collabStateKey) (state, expires, repoName, userLogin string, userID int64) {
 	if plan == nil {
 		return "unmanaged", "", key.repo, key.user, 0
 	}
-	if st, ok := plan.collabStates[key]; ok {
-		repoName = firstNonEmpty(st.repoName, key.repo)
-		userLogin = firstNonEmpty(st.userLogin, key.user)
-		if st.revoked {
-			return "revoked", "", repoName, userLogin, st.userID
-		}
-		if st.expires != "" {
-			return "temporary", st.expires, repoName, userLogin, st.userID
-		}
-		return "permanent", "", repoName, userLogin, st.userID
+	ref, managed := plan.managedRepos[key.repo]
+	if !managed {
+		return "unmanaged", "", key.repo, key.user, 0
 	}
-	if mode, managed := plan.managedRepoModes[key.repo]; managed && mode == config.Authoritative {
-		return "revoked", "", key.repo, key.user, 0
+	repoName = firstNonEmpty(ref.name, ref.repo.Name, key.repo)
+	if c, ok := ref.repo.Collaborators[key.user]; ok {
+		userLogin = firstNonEmpty(c.Login, key.user)
+		if c.Expires.IsSet() {
+			return "temporary", c.Expires.String(), repoName, userLogin, c.ID
+		}
+		return "permanent", "", repoName, userLogin, c.ID
 	}
-	return "unmanaged", "", key.repo, key.user, 0
+	if ref.repo.RevokedCollaborators[key.user] || ref.mode == config.Authoritative {
+		return "revoked", "", repoName, key.user, 0
+	}
+	return "unmanaged", "", repoName, key.user, 0
 }
 
 func compareTemporaryGrants(basePlan, headPlan *Plan) []TemporaryGrantChange {

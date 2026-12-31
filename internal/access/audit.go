@@ -75,6 +75,7 @@ type auditContext struct {
 	live           *github.Live
 	state          *accessState
 	declaredRepos  map[string]bool
+	declaredUsers  declaredUserSet
 	emailOnlyOrg   int
 	emailOnlyRepo  int
 	uncheckedRepos int
@@ -86,13 +87,15 @@ func newAuditContext(head *config.Org, live *github.Live, now time.Time) *auditC
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	now = now.UTC()
 	ctx := &auditContext{
 		head:          head,
 		live:          live,
 		state:         newAccessState(live),
 		declaredRepos: map[string]bool{},
+		declaredUsers: buildDeclaredUserSet(head, now),
 		rolesChecked:  head.ManagesRoles(),
-		now:           now.UTC(),
+		now:           now,
 	}
 	for key := range head.Repos {
 		ctx.declaredRepos[firstNonEmpty(live.RepoAliases[key], key)] = true
@@ -373,7 +376,7 @@ func (c *auditContext) auditUser(login string) UserAudit {
 		ActiveMember:           activeMember,
 		OrgRole:                orgRole,
 		BasePermission:         basePerm,
-		DeclaredInConfig:       userDeclaredInConfig(c.head, uk, userID, c.now),
+		DeclaredInConfig:       c.declaredUsers.has(uk, userID),
 		Teams:                  teams,
 		OrgRoles:               orgRoles,
 		PendingOrgInvitation:   pendingOrg,
@@ -386,42 +389,66 @@ func (c *auditContext) auditUser(login string) UserAudit {
 	}
 }
 
-func userDeclaredInConfig(head *config.Org, uk string, memberID int64, now time.Time) bool {
-	if _, ok := head.Members[uk]; ok {
-		return true
+type declaredUserSet struct {
+	logins map[string]bool
+	ids    map[int64]bool
+}
+
+func buildDeclaredUserSet(head *config.Org, now time.Time) declaredUserSet {
+	var s declaredUserSet
+	if head == nil {
+		return s
 	}
-	for _, m := range head.Members {
-		if memberID != 0 && m.ID == memberID {
-			return true
+	addLogin := func(login string) {
+		if s.logins == nil {
+			s.logins = map[string]bool{}
 		}
+		s.logins[config.Key(login)] = true
 	}
-	matches := func(l string) bool { return config.Key(l) == uk }
+	addID := func(id int64) {
+		if id == 0 {
+			return
+		}
+		if s.ids == nil {
+			s.ids = map[int64]bool{}
+		}
+		s.ids[id] = true
+	}
+	for uk, m := range head.Members {
+		addLogin(uk)
+		addID(m.ID)
+	}
 	for _, team := range head.Teams {
 		if head.TeamMemberManagement(team) == config.Unmanaged {
 			continue
 		}
-		if slices.ContainsFunc(team.Members, matches) || slices.ContainsFunc(team.Maintainers, matches) {
-			return true
+		for _, l := range team.Members {
+			addLogin(l)
+		}
+		for _, l := range team.Maintainers {
+			addLogin(l)
 		}
 	}
 	for _, repo := range head.Repos {
 		if head.RepoManagement(repo) == config.Unmanaged {
 			continue
 		}
-		if collab, ok := repo.Collaborators[uk]; ok && !collab.ExpiredAt(now) {
-			if collab.ID == 0 || (memberID != 0 && collab.ID == memberID) {
-				return true
+		for uk, collab := range repo.Collaborators {
+			if collab.ExpiredAt(now) {
+				continue
 			}
-		}
-		if memberID != 0 {
-			for _, collab := range repo.Collaborators {
-				if !collab.ExpiredAt(now) && collab.ID == memberID {
-					return true
-				}
+			if collab.ID != 0 {
+				addID(collab.ID)
+			} else {
+				addLogin(uk)
 			}
 		}
 	}
-	return false
+	return s
+}
+
+func (s declaredUserSet) has(uk string, id int64) bool {
+	return s.logins[uk] || (id != 0 && s.ids[id])
 }
 
 type auditRouteEvaluation struct {

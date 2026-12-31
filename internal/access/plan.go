@@ -64,18 +64,10 @@ type Finding struct {
 	Text string
 }
 
-type collabStateKey struct {
-	repo string
-	user string
-}
-
-type collabState struct {
-	repoName   string
-	userLogin  string
-	userID     int64
-	permission string
-	expires    string
-	revoked    bool
+type managedRepoRef struct {
+	name string
+	mode config.Mode
+	repo config.Repo
 }
 
 type Plan struct {
@@ -92,22 +84,14 @@ type Plan struct {
 	renames               []renameRecord
 	waiting               []waitingRecord
 	identities            map[string]int64
-	managedRepoModes      map[string]config.Mode
-	collabStates          map[collabStateKey]collabState
+	managedRepos          map[string]managedRepoRef
 }
 
-func (p *Plan) recordRepoMode(repoKey string, mode config.Mode) {
-	if p.managedRepoModes == nil {
-		p.managedRepoModes = map[string]config.Mode{}
+func (p *Plan) recordManagedRepo(repoKey, name string, mode config.Mode, repo config.Repo) {
+	if p.managedRepos == nil {
+		p.managedRepos = map[string]managedRepoRef{}
 	}
-	p.managedRepoModes[repoKey] = mode
-}
-
-func (p *Plan) recordCollabState(repoKey, userKey string, st collabState) {
-	if p.collabStates == nil {
-		p.collabStates = map[collabStateKey]collabState{}
-	}
-	p.collabStates[collabStateKey{repo: repoKey, user: userKey}] = st
+	p.managedRepos[repoKey] = managedRepoRef{name: name, mode: mode, repo: repo}
 }
 
 func (p *Plan) Removals() int {
@@ -125,26 +109,29 @@ func (p *Plan) AdminExposures() int {
 }
 
 type builder struct {
-	head             *config.Org
-	live             *github.Live
-	plan             *Plan
-	users            map[string]string
-	userRenames      map[string]bool
-	conflicted       map[string]bool
-	teamLive         map[string]string
-	teamTarget       map[string]string
-	blockedTeams     map[string]bool
-	blockedLiveTeams map[string]bool
-	known            map[string]bool
-	missing          []string
-	held             map[string]bool
-	leaving          map[string]bool
-	converted        map[string]bool
-	managedRepos     map[string]config.Repo
-	seats            int
-	limited          bool
-	onlyInvites      bool
-	now              time.Time
+	head              *config.Org
+	live              *github.Live
+	plan              *Plan
+	users             map[string]string
+	userRenames       map[string]bool
+	memberByID        map[int64]string
+	duplicateMemberID map[int64]bool
+	memberByIDReady   bool
+	conflicted        map[string]bool
+	teamLive          map[string]string
+	teamTarget        map[string]string
+	blockedTeams      map[string]bool
+	blockedLiveTeams  map[string]bool
+	known             map[string]bool
+	missing           []string
+	held              map[string]bool
+	leaving           map[string]bool
+	converted         map[string]bool
+	managedRepos      map[string]config.Repo
+	seats             int
+	limited           bool
+	onlyInvites       bool
+	now               time.Time
 }
 
 func Build(head *config.Org, live *github.Live) *Plan {
@@ -235,6 +222,29 @@ func (b *builder) lookupUserID(userKey, repoKey string) int64 {
 		}
 	}
 	return 0
+}
+
+func (b *builder) ensureMemberByID() {
+	if b.memberByIDReady {
+		return
+	}
+	b.memberByIDReady = true
+	if len(b.live.Members) == 0 {
+		return
+	}
+	b.memberByID = make(map[int64]string, len(b.live.Members))
+	for key, m := range b.live.Members {
+		if m.ID == 0 {
+			continue
+		}
+		if prev, dup := b.memberByID[m.ID]; dup && prev != key {
+			if b.duplicateMemberID == nil {
+				b.duplicateMemberID = map[int64]bool{}
+			}
+			b.duplicateMemberID[m.ID] = true
+		}
+		b.memberByID[m.ID] = key
+	}
 }
 
 func (b *builder) recordUserRename(fromLogin, toLogin, fromKey, toKey string) {

@@ -45,9 +45,6 @@ func (b *builder) repos() {
 		if wanted && b.head.RepoManagement(repo) == config.Unmanaged {
 			continue
 		}
-		if wanted {
-			b.plan.recordRepoMode(key, b.head.RepoManagement(repo))
-		}
 		if wanted && !live.Archived {
 			b.managedRepos[key] = repo
 		}
@@ -245,22 +242,11 @@ func hasCollaboratorID(collaborators map[string]config.Collaborator) bool {
 func (b *builder) resolveRepoCollaborators(live *github.Repo, invited map[string]github.RepoInvitation, repo *config.Repo) bool {
 	grants := make(map[string]config.Collaborator, len(repo.Collaborators))
 	revoked := make(map[string]bool, len(repo.RevokedCollaborators))
-	var memberByID, directByID, invitedByID map[int64]string
+	var directByID, invitedByID map[int64]string
 	var duplicateLiveID map[int64]bool
 	hasMissingLiveID := false
 	if hasCollaboratorID(repo.Collaborators) {
-		memberByID = make(map[int64]string, len(b.live.Members))
-		for key, m := range b.live.Members {
-			if m.ID != 0 {
-				if prev, dup := memberByID[m.ID]; dup && prev != key {
-					if duplicateLiveID == nil {
-						duplicateLiveID = map[int64]bool{}
-					}
-					duplicateLiveID[m.ID] = true
-				}
-				memberByID[m.ID] = key
-			}
-		}
+		b.ensureMemberByID()
 		directByID = make(map[int64]string, len(live.Direct))
 		for key, d := range live.Direct {
 			if d.ID == 0 {
@@ -309,7 +295,7 @@ func (b *builder) resolveRepoCollaborators(live *github.Repo, invited map[string
 			grants[target] = grant
 			continue
 		}
-		if duplicateLiveID[grant.ID] {
+		if b.duplicateMemberID[grant.ID] || duplicateLiveID[grant.ID] {
 			b.blocked("repository %s: conflicting live accounts for collaborator %s (id %d)", live.Name, grant.Login, grant.ID)
 			ok = false
 			continue
@@ -326,7 +312,7 @@ func (b *builder) resolveRepoCollaborators(live *github.Repo, invited map[string
 			}
 			idTarget, idLogin = k, display
 		}
-		if k, found := memberByID[grant.ID]; found {
+		if k, found := b.memberByID[grant.ID]; found {
 			recordMatch(k, b.live.Members[k].Login)
 		}
 		if k, found := directByID[grant.ID]; found {
@@ -345,29 +331,48 @@ func (b *builder) resolveRepoCollaborators(live *github.Repo, invited map[string
 			ok = false
 			continue
 		}
-		if idTarget != login {
-			if d, exists := live.Direct[login]; exists {
+		verifyLiveKey := func(k string, checkMember bool) bool {
+			if checkMember {
+				if m, exists := b.live.Members[k]; exists {
+					if m.ID == 0 {
+						b.blocked("repository %s: cannot verify collaborator %s against id %d: missing account id", live.Name, m.Login, grant.ID)
+						return false
+					}
+					if m.ID != grant.ID {
+						b.blocked("repository %s: collaborator %s has id %d, expected %d", live.Name, m.Login, m.ID, grant.ID)
+						return false
+					}
+				}
+			}
+			if d, exists := live.Direct[k]; exists {
 				if d.ID == 0 {
 					b.blocked("repository %s: cannot verify direct collaborator %s against id %d: missing account id", live.Name, d.Login, grant.ID)
-				} else if d.ID != grant.ID {
-					b.blocked("repository %s: direct collaborator %s has id %d, expected %d", live.Name, d.Login, d.ID, grant.ID)
+					return false
 				}
 				if d.ID != grant.ID {
-					ok = false
-					continue
+					b.blocked("repository %s: direct collaborator %s has id %d, expected %d", live.Name, d.Login, d.ID, grant.ID)
+					return false
 				}
 			}
-			if inv, exists := invited[login]; exists {
+			if inv, exists := invited[k]; exists {
 				if inv.UserID == 0 {
 					b.blocked("repository %s: cannot verify pending invitation for %s against id %d: missing account id", live.Name, inv.Login, grant.ID)
-				} else if inv.UserID != grant.ID {
-					b.blocked("repository %s: pending invitation for %s has id %d, expected %d", live.Name, inv.Login, inv.UserID, grant.ID)
+					return false
 				}
 				if inv.UserID != grant.ID {
-					ok = false
-					continue
+					b.blocked("repository %s: pending invitation for %s has id %d, expected %d", live.Name, inv.Login, inv.UserID, grant.ID)
+					return false
 				}
 			}
+			return true
+		}
+		if !verifyLiveKey(login, idTarget == login || (idTarget == "" && !grant.ExpiredAt(b.now))) {
+			ok = false
+			continue
+		}
+		if idTarget != "" && idTarget != login && !verifyLiveKey(idTarget, true) {
+			ok = false
+			continue
 		}
 		if idTarget != "" {
 			if idTarget != login {
@@ -393,18 +398,6 @@ func (b *builder) resolveRepoCollaborators(live *github.Repo, invited map[string
 			continue
 		}
 		if !grant.ExpiredAt(b.now) {
-			if m, exists := b.live.Members[login]; exists {
-				if m.ID == 0 {
-					b.blocked("repository %s: cannot verify collaborator %s against id %d: missing account id", live.Name, m.Login, grant.ID)
-					ok = false
-					continue
-				}
-				if m.ID != grant.ID {
-					b.blocked("repository %s: collaborator %s has id %d, expected %d", live.Name, m.Login, m.ID, grant.ID)
-					ok = false
-					continue
-				}
-			}
 			if b.live.MissingUsers[login] {
 				b.blocked("collaborator %s (id %d) on %s does not exist on GitHub, probably renamed or deleted", grant.Login, grant.ID, live.Name)
 				ok = false
@@ -476,22 +469,7 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 		return
 	}
 	if managed {
-		for login, want := range head.Collaborators {
-			b.plan.recordCollabState(key, login, collabState{
-				repoName:   live.Name,
-				userLogin:  want.Login,
-				userID:     want.ID,
-				permission: want.Permission,
-				expires:    want.Expires.String(),
-			})
-		}
-		for login := range head.RevokedCollaborators {
-			b.plan.recordCollabState(key, login, collabState{
-				repoName:  live.Name,
-				userLogin: login,
-				revoked:   true,
-			})
-		}
+		b.plan.recordManagedRepo(key, live.Name, b.head.RepoManagement(head), head)
 	}
 	activeGrant := func(login string) bool {
 		want, ok := head.Collaborators[login]

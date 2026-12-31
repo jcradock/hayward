@@ -197,6 +197,7 @@ func AuditRepoWithOptions(head *config.Org, live *github.Live, name string, opts
 		}
 	}
 
+	declaredUsers := buildDeclaredUserSet(head, opts.Now)
 	users := make([]AuditRepoUserAccess, 0, len(userKeys))
 	explicitActiveMembers := 0
 	for uk := range userKeys {
@@ -226,7 +227,7 @@ func AuditRepoWithOptions(head *config.Org, live *github.Live, name string, opts
 			ActiveMember:        activeMember,
 			OutsideCollaborator: !activeMember,
 			OrgRole:             orgRole,
-			DeclaredInConfig:    userDeclaredInConfig(head, uk, userID, opts.Now),
+			DeclaredInConfig:    declaredUsers.has(uk, userID),
 			Permission:          eval.permission,
 			Sources:             eval.sources,
 			Uncertainties:       eval.uncertainties,

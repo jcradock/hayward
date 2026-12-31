@@ -311,35 +311,44 @@ func TestTemporaryCollaboratorIDResolutionSafetyAndOffboarding(t *testing.T) {
 		t.Fatalf("audit ID-bound rename tracking failed: active=%+v expired=%+v", auditActive, auditExpired)
 	}
 
+	bobHead := &config.Org{
+		Name:       "acme",
+		Management: config.Management{Members: config.Unmanaged, Teams: config.Unmanaged, Repositories: config.Partial},
+		Repos:      map[string]config.Repo{"app": {Name: "app", Collaborators: map[string]config.Collaborator{"bob": {Login: "bob", ID: 42, Permission: "push", Expires: exp}}}},
+	}
+	aliasHead := &config.Org{
+		Name:       "acme",
+		Management: config.Management{Members: config.Unmanaged, Teams: config.Unmanaged, Repositories: config.Partial},
+		Repos:      map[string]config.Repo{"app": {Name: "app", Collaborators: map[string]config.Collaborator{"bob": {Login: "bob", ID: 42, Permission: "push", Expires: exp}, "robert": {Login: "robert", Permission: "pull"}}}},
+	}
 	for name, tc := range map[string]struct {
 		head *config.Org
 		live *github.Live
 		now  time.Time
 	}{
 		"reclaimed active login": {
-			head: &config.Org{Name: "acme", Management: config.Management{Repositories: config.Partial}, Repos: map[string]config.Repo{"app": {Name: "app", Collaborators: map[string]config.Collaborator{"bob": {Login: "bob", ID: 42, Permission: "push", Expires: exp}}}}},
-			live: &github.Live{Repos: map[string]*github.Repo{"app": {ID: 10, Name: "app", Direct: map[string]github.DirectAccess{}}}, UserIDs: map[string]int64{"bob": 99}},
-			now:  before,
+			bobHead, &github.Live{Repos: map[string]*github.Repo{"app": {ID: 10, Name: "app", Direct: map[string]github.DirectAccess{}}}, UserIDs: map[string]int64{"bob": 99}}, before,
 		},
 		"missing user id before write": {
-			head: &config.Org{Name: "acme", Management: config.Management{Repositories: config.Partial}, Repos: map[string]config.Repo{"app": {Name: "app", Collaborators: map[string]config.Collaborator{"bob": {Login: "bob", ID: 42, Permission: "push", Expires: exp}}}}},
-			live: &github.Live{Repos: map[string]*github.Repo{"app": {ID: 10, Name: "app", Direct: map[string]github.DirectAccess{}}}, UserIDs: map[string]int64{}},
-			now:  before,
+			bobHead, &github.Live{Repos: map[string]*github.Repo{"app": {ID: 10, Name: "app", Direct: map[string]github.DirectAccess{}}}, UserIDs: map[string]int64{}}, before,
 		},
 		"reclaimed login on expired direct": {
-			head: &config.Org{Name: "acme", Management: config.Management{Repositories: config.Partial}, Repos: map[string]config.Repo{"app": {Name: "app", Collaborators: map[string]config.Collaborator{"bob": {Login: "bob", ID: 42, Permission: "push", Expires: exp}}}}},
-			live: &github.Live{Repos: map[string]*github.Repo{"app": {ID: 10, Name: "app", Direct: map[string]github.DirectAccess{"bob": {Login: "bob", ID: 99, Permission: "push"}}}}},
-			now:  after,
+			bobHead, &github.Live{Repos: map[string]*github.Repo{"app": {ID: 10, Name: "app", Direct: map[string]github.DirectAccess{"bob": {Login: "bob", ID: 99, Permission: "push"}}}}}, after,
+		},
+		"member id 42 but direct id 2 on same login": {
+			bobHead, &github.Live{Members: map[string]github.Member{"bob": {Login: "bob", ID: 42}}, Repos: map[string]*github.Repo{"app": {ID: 10, Name: "app", Direct: map[string]github.DirectAccess{"bob": {Login: "bob", ID: 2, Permission: "push"}}}}}, after,
+		},
+		"member id 42 but direct id 2 on renamed target": {
+			bobHead, &github.Live{Members: map[string]github.Member{"robert": {Login: "robert", ID: 42}}, Repos: map[string]*github.Repo{"app": {ID: 10, Name: "app", Direct: map[string]github.DirectAccess{"robert": {Login: "robert", ID: 2, Permission: "push"}}}}}, after,
+		},
+		"member id 42 but missing invitee id on renamed target": {
+			bobHead, &github.Live{Members: map[string]github.Member{"robert": {Login: "robert", ID: 42}}, Repos: map[string]*github.Repo{"app": {ID: 10, Name: "app", Direct: map[string]github.DirectAccess{}}}, RepoInvitations: map[string][]github.RepoInvitation{"app": {{ID: 71, Login: "robert", Permission: "push"}}}}, after,
 		},
 		"missing live id on expired partial repo": {
-			head: &config.Org{Name: "acme", Management: config.Management{Repositories: config.Partial}, Repos: map[string]config.Repo{"app": {Name: "app", Collaborators: map[string]config.Collaborator{"bob": {Login: "bob", ID: 42, Permission: "push", Expires: exp}}}}},
-			live: &github.Live{Repos: map[string]*github.Repo{"app": {ID: 10, Name: "app", Direct: map[string]github.DirectAccess{"robert": {Login: "robert", Permission: "push"}}}}},
-			now:  after,
+			bobHead, &github.Live{Repos: map[string]*github.Repo{"app": {ID: 10, Name: "app", Direct: map[string]github.DirectAccess{"robert": {Login: "robert", Permission: "push"}}}}}, after,
 		},
 		"renamed alias collision": {
-			head: &config.Org{Name: "acme", Management: config.Management{Repositories: config.Partial}, Repos: map[string]config.Repo{"app": {Name: "app", Collaborators: map[string]config.Collaborator{"bob": {Login: "bob", ID: 42, Permission: "push", Expires: exp}, "robert": {Login: "robert", Permission: "pull"}}}}},
-			live: &github.Live{Repos: map[string]*github.Repo{"app": {ID: 10, Name: "app", Direct: map[string]github.DirectAccess{"robert": {Login: "robert", ID: 42, Permission: "push"}}}}},
-			now:  after,
+			aliasHead, &github.Live{Repos: map[string]*github.Repo{"app": {ID: 10, Name: "app", Direct: map[string]github.DirectAccess{"robert": {Login: "robert", ID: 42, Permission: "push"}}}}}, after,
 		},
 	} {
 		p := BuildWithOptions(tc.head, tc.live, BuildOptions{Now: tc.now})
