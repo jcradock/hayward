@@ -28,7 +28,7 @@ def record(folder):
 
 
 def render(scenes, cast):
-    print(json.dumps({"version": 2, "width": 77, "height": 23}), file=cast)
+    print(json.dumps({"version": 2, "width": 100, "height": 19}), file=cast)
     elapsed = 0
 
     def emit(text, delay):
@@ -36,9 +36,9 @@ def render(scenes, cast):
         print(json.dumps([round(elapsed, 2), "o", text]), file=cast)
         elapsed += delay
 
-    for scene, hold in zip(scenes, [1, 2, 0.5, 1.8, 6, FINAL_HOLD], strict=True):
+    for scene, hold in zip(scenes, [1, 2, FINAL_HOLD], strict=True):
         command, _, output = scene.partition("\r\n")
-        if command in ("hayward plan", "hayward apply --verify"):
+        if command.startswith("hayward plan"):
             emit("\033[2J\033[H", 0.1)
         emit("\033[1;34m$\033[0m ", 0.1)
         for i in range(0, len(command), 2):
