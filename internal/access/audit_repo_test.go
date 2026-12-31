@@ -199,3 +199,19 @@ func TestAuditRepoEdgeCases(t *testing.T) {
 		t.Fatalf("truncation mismatch:\ncompact:\n%s\nfull:\n%s", compact.String(), full.String())
 	}
 }
+
+func TestAuditRepoTemporaryGrant(t *testing.T) {
+	expiry, err := config.ParseDate("2027-03-01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := &config.Org{Repos: map[string]config.Repo{"api": {Collaborators: map[string]config.Collaborator{"guest": {Permission: "push", Expires: expiry}}}}}
+	live := &github.Live{Repos: map[string]*github.Repo{"api": {Direct: map[string]github.DirectAccess{"guest": {Login: "guest", Permission: "push"}}}}}
+	boundary := time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC)
+	for _, now := range []time.Time{boundary.Add(-time.Second), boundary} {
+		report, err := AuditRepoWithOptions(head, live, "api", AuditRepoOptions{Now: now})
+		if err != nil || len(report.Users) != 1 || report.Users[0].DeclaredInConfig != now.Before(boundary) {
+			t.Fatalf("observed grant at %v: %+v, %v", now, report.Users, err)
+		}
+	}
+}

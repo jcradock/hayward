@@ -7,12 +7,14 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/jcradock/hayward/internal/config"
 	"github.com/jcradock/hayward/internal/github"
 )
 
 type AuditRepoOptions struct {
+	Now                time.Time
 	CompactBaseMembers bool
 }
 
@@ -128,6 +130,9 @@ func AuditRepoWithOptions(head *config.Org, live *github.Live, name string, opts
 	if head == nil {
 		head = &config.Org{}
 	}
+	if opts.Now.IsZero() {
+		opts.Now = time.Now().UTC()
+	}
 	rk, repo := resolveLiveRepo(live, name)
 	if repo == nil {
 		return JSONRepoAuditReport{}, fmt.Errorf("repository %q was not found in %s", name, head.Name)
@@ -221,7 +226,7 @@ func AuditRepoWithOptions(head *config.Org, live *github.Live, name string, opts
 			ActiveMember:        activeMember,
 			OutsideCollaborator: !activeMember,
 			OrgRole:             orgRole,
-			DeclaredInConfig:    userDeclaredInConfig(head, uk, userID),
+			DeclaredInConfig:    userDeclaredInConfig(head, uk, userID, opts.Now),
 			Permission:          eval.permission,
 			Sources:             eval.sources,
 			Uncertainties:       eval.uncertainties,

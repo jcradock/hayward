@@ -23,15 +23,27 @@ func (l *Live) CloneForResolve() *Live {
 	return &clone
 }
 
+type ResolveOptions struct {
+	AllInvitations bool
+	Now            time.Time
+	Reuse          *Live
+	Recheck        []string
+}
+
 func (c *Client) Resolve(ctx context.Context, live *Live, org *config.Org, allInvitations bool, recheck ...string) error {
-	return c.resolve(ctx, live, org, allInvitations, nil, recheck...)
+	return c.ResolveWithOptions(ctx, live, org, ResolveOptions{AllInvitations: allInvitations, Recheck: recheck})
 }
 
-func (c *Client) ResolveReuse(ctx context.Context, live *Live, org *config.Org, allInvitations bool, reuse *Live, recheck ...string) error {
-	return c.resolve(ctx, live, org, allInvitations, reuse, recheck...)
+func (c *Client) ResolveWithOptions(ctx context.Context, live *Live, org *config.Org, opts ResolveOptions) error {
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	now = now.UTC()
+	return c.resolve(ctx, live, org, opts.AllInvitations, opts.Reuse, now, opts.Recheck...)
 }
 
-func (c *Client) resolve(ctx context.Context, live *Live, org *config.Org, allInvitations bool, reuse *Live, recheck ...string) error {
+func (c *Client) resolve(ctx context.Context, live *Live, org *config.Org, allInvitations bool, reuse *Live, now time.Time, recheck ...string) error {
 	for _, key := range slices.Sorted(maps.Keys(org.Repos)) {
 		if err := c.resolveRepo(ctx, live, org.Name, key, org.Repos[key].Name, reuse); err != nil {
 			return withOrg(org.Name, err)
@@ -76,6 +88,10 @@ func (c *Client) resolve(ctx context.Context, live *Live, org *config.Org, allIn
 			continue
 		}
 		for login, collaborator := range declared.Collaborators {
+			if collaborator.ExpiredAt(now) {
+				check[key] = true
+				continue
+			}
 			target := login
 			if current := byID[org.Members[login].ID]; current != "" && current != login {
 				if _, conflict := org.Members[current]; conflict {

@@ -293,6 +293,7 @@ func changesEqual(a, b Change) bool {
 		a.UserID != b.UserID ||
 		config.Key(a.Repo) != config.Key(b.Repo) ||
 		a.Permission != b.Permission ||
+		a.Expires != b.Expires ||
 		a.InvitationID != b.InvitationID ||
 		!slices.Equal(a.Teams, b.Teams) {
 		return false

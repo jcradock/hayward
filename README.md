@@ -61,7 +61,9 @@ defaults:
 repositories:
   api:
     teams: {engineering: write}
-    collaborators: {guest: read}
+    collaborators:
+      guest: read
+      contractor: {permission: write, expires: 2027-03-01}
   private-tools:
     teams: {engineering: none}
 ```

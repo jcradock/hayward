@@ -16,6 +16,8 @@ import (
 	"github.com/jcradock/hayward/internal/github"
 )
 
+var nowUTC = func() time.Time { return time.Now().UTC() }
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
