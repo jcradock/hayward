@@ -176,8 +176,6 @@ func (d Date) IsSet() bool { return d.value != "" }
 
 func (d Date) String() string { return d.value }
 
-func (d Date) Time() time.Time { return d.at }
-
 func (d Date) ExpiredAt(now time.Time) bool {
 	return d.IsSet() && !now.UTC().Before(d.at)
 }

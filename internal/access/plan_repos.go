@@ -290,35 +290,36 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 	if managed && (len(b.users) > 0 || len(b.conflicted) > 0) && !b.resolveRepoCollaborators(&head) {
 		return
 	}
-	activeGrants := head.Collaborators
-	var expiredGrants map[string]config.Date
-	for _, grant := range head.Collaborators {
-		if grant.ExpiredAt(b.now) {
-			activeGrants = make(map[string]config.Collaborator, len(head.Collaborators))
-			expiredGrants = map[string]config.Date{}
-			for login, g := range head.Collaborators {
-				if g.ExpiredAt(b.now) {
-					expiredGrants[login] = g.Expires
-				} else {
-					activeGrants[login] = g
-				}
-			}
-			break
-		}
-	}
-	isRevoked := func(login string) bool {
-		return head.RevokedCollaborators[login] || expiredGrants[login].IsSet()
+	activeGrant := func(login string) bool {
+		want, ok := head.Collaborators[login]
+		return ok && !want.ExpiredAt(b.now)
 	}
 	expiredDate := func(login string) string {
-		return expiredGrants[login].String()
-	}
-	expiredSuffix := func(login string) string {
-		if d := expiredGrants[login]; d.IsSet() {
-			return fmt.Sprintf(" (expired %s)", d.String())
+		if want, ok := head.Collaborators[login]; ok && want.ExpiredAt(b.now) {
+			return want.Expires.String()
 		}
 		return ""
 	}
-	for login, want := range activeGrants {
+	isRevoked := func(login string) bool {
+		return head.RevokedCollaborators[login] || expiredDate(login) != ""
+	}
+	expiredSuffix := func(login string) string {
+		if d := expiredDate(login); d != "" {
+			return fmt.Sprintf(" (expired %s)", d)
+		}
+		return ""
+	}
+	for login, want := range head.Collaborators {
+		if managed && want.Expires.IsSet() {
+			b.plan.Scope.TemporaryGrants = append(b.plan.Scope.TemporaryGrants, TemporaryGrantScope{
+				Repo:    key,
+				User:    login,
+				Expires: want.Expires.String(),
+			})
+		}
+		if want.ExpiredAt(b.now) {
+			continue
+		}
 		have, active := live.Direct[login]
 		if active && have.Overall {
 			continue
@@ -373,7 +374,7 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 		}, "give collaborator %s %s on %s%s", want.Login, want.Permission, live.Name, wasAndExpires(retained, want.Permission, want.Expires))
 	}
 	for login, have := range live.Direct {
-		_, wanted := activeGrants[login]
+		wanted := activeGrant(login)
 		revoked := isRevoked(login)
 		if managed && have.Overall && (!partial || wanted || revoked) {
 			b.blocked("repository %s: cannot verify direct access for %s (classic tokens require admin:org)", live.Name, have.Login)
@@ -400,7 +401,7 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 		}
 	}
 	for login := range b.converted {
-		if _, wanted := activeGrants[login]; wanted {
+		if activeGrant(login) {
 			continue
 		}
 		if _, alreadyDirect := live.Direct[login]; alreadyDirect {
@@ -422,7 +423,7 @@ func (b *builder) repoCollaborators(key string, live *github.Repo, head config.R
 		}
 	}
 	for login, invitation := range invited {
-		if _, wanted := activeGrants[login]; wanted {
+		if activeGrant(login) {
 			continue
 		}
 		revoked := isRevoked(login)

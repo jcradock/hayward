@@ -34,10 +34,6 @@ func (c *Client) Resolve(ctx context.Context, live *Live, org *config.Org, allIn
 	return c.ResolveWithOptions(ctx, live, org, ResolveOptions{AllInvitations: allInvitations, Recheck: recheck})
 }
 
-func (c *Client) ResolveReuse(ctx context.Context, live *Live, org *config.Org, allInvitations bool, reuse *Live, recheck ...string) error {
-	return c.ResolveWithOptions(ctx, live, org, ResolveOptions{AllInvitations: allInvitations, Reuse: reuse, Recheck: recheck})
-}
-
 func (c *Client) ResolveWithOptions(ctx context.Context, live *Live, org *config.Org, opts ResolveOptions) error {
 	now := opts.Now
 	if now.IsZero() {
